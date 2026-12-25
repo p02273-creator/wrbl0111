@@ -148,3 +148,40 @@ test('the Sheet adapter refuses a wrong secret', async () => {
   const reply = JSON.parse(google.context.doPost({ postData: { contents: JSON.stringify({ op: 'read', secret: 'wrong' }) } }));
   assert.deepEqual(reply, { ok: false, error: 'secret' });
 });
+
+test('a member sees only their own data and nothing else', async () => {
+  const { admin, staff, txn } = await start();
+  await ok('addMembers', { members: [{ name: 'สมมติ สอง', room: 'ป.5/2' }] }, admin);
+  await txn('deposit', '100');
+  await api('addTxn', { type: 'deposit', amount: '777', memberId: 'M002', note: 'ลับ' }, staff);
+  assert.equal((await api('saveMemberLogin', { id: 'M001', pin: '615273' }, staff)).ok, false);
+  await ok('saveMemberLogin', { id: 'M001', pin: '615273' }, admin);
+  await ok('saveMemberLogin', { id: 'M002', pin: '847261' }, admin);
+  const one = (await ok('login', { name: 'M001', pin: '615273' })).token;
+
+  const home = await ok('load', {}, one);
+  assert.equal(home.user.role, 'member');
+  assert.equal(home.member.id, 'M001');
+  assert.equal(home.member.savings, 10000);
+  assert.ok(home.txns.length && home.txns.every((t) => t.memberId === 'M001'));
+  const json = JSON.stringify(home);
+  for (const secret of ['M002', 'สมมติ สอง', '77700', 'ลับ']) assert.ok(!json.includes(secret), secret);
+  assert.deepEqual(Object.keys(home).sort(), ['member', 'today', 'txns', 'user']);
+
+  // ทุกคำสั่งอื่นต้องถูกปฏิเสธ รวมถึงการขอประวัติของสมาชิกอีกคน
+  const allowed = new Set(['login', 'createFirstAdmin', 'logout', 'load']);
+  const actions = ['addTxn', 'closeDay', 'report', 'memberHistory', 'voidTxn', 'reopenDay', 'addMembers',
+    'updateMember', 'listUsers', 'saveUser', 'deleteUser', 'saveMemberLogin'];
+  for (const action of actions) {
+    assert.ok(!allowed.has(action));
+    const res = await api(action, { id: 'M002', memberId: 'M002', month: '2026-12', type: 'deposit', amount: '1', name: 'x', pin: '615273' }, one);
+    assert.equal(res.ok, false, action);
+  }
+  assert.equal((await api('memberHistory', { id: 'M002' }, one)).ok, false);
+  assert.equal(google.rows('รายการเงิน').length, 2);
+
+  // ตั้ง PIN ใหม่ให้สมาชิก เซสชันเดิมใช้ไม่ได้ และเจ้าหน้าที่เขียนทับบัญชีสมาชิกไม่ได้
+  await ok('saveMemberLogin', { id: 'M001', pin: '905817' }, admin);
+  assert.equal((await api('load', {}, one)).ok, false);
+  assert.equal((await api('saveUser', { name: 'M001', pin: '739104', role: 'staff' }, admin)).ok, false);
+});
