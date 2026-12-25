@@ -120,8 +120,15 @@ async function store(env, body) {
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: JSON.stringify({ ...body, secret: env.API_SECRET })
     });
-    reply = await res.json();
-  } catch {
+    const text = await res.text();
+    try {
+      reply = JSON.parse(text);
+    } catch {
+      console.error('Apps Script reply is not JSON: status=' + res.status + ' type=' + res.headers.get('content-type') + ' redirected=' + res.redirected + ' html=' + /^\s*<(!doctype|html)/i.test(text));
+      throw new Error('bad reply');
+    }
+  } catch (err) {
+    console.error('Apps Script call failed: ' + (env.APPS_SCRIPT_URL ? '' : 'APPS_SCRIPT_URL missing; ') + (env.API_SECRET ? '' : 'API_SECRET missing; ') + (err && err.message));
     fail('เชื่อมต่อ Google Sheets ไม่ได้ กรุณากดอีกครั้ง ระบบจะไม่บันทึกซ้ำ');
   }
   if (reply.ok) return reply.data;
