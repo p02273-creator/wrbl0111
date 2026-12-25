@@ -58,8 +58,8 @@ beforeEach(() => {
   };
 });
 
-async function api(action, data = {}, token = '', requestId = randomUUID()) {
-  const request = new Request('https://site.example/api', { method: 'POST', body: JSON.stringify({ action, data, token, requestId }) });
+async function api(action, data = {}, token = '', requestId = randomUUID(), ip = '203.0.113.1') {
+  const request = new Request('https://site.example/api', { method: 'POST', headers: { 'CF-Connecting-IP': ip }, body: JSON.stringify({ action, data, token, requestId }) });
   return (await worker.fetch(request, env)).json();
 }
 async function ok(...args) {
@@ -184,4 +184,22 @@ test('a member sees only their own data and nothing else', async () => {
   await ok('saveMemberLogin', { id: 'M001', pin: '905817' }, admin);
   assert.equal((await api('load', {}, one)).ok, false);
   assert.equal((await api('saveUser', { name: 'M001', pin: '739104', role: 'staff' }, admin)).ok, false);
+});
+
+test('a stranger who knows the username cannot lock the teacher out', async () => {
+  await start();
+  for (let i = 0; i < 6; i++) await api('login', { name: 'ครู', pin: '000001' }, '', randomUUID(), '198.51.100.9');
+  assert.match((await api('login', { name: 'ครู', pin: '000001' }, '', randomUUID(), '198.51.100.9')).error, /15 นาที/);
+  assert.equal((await api('login', { name: 'ครู', pin: '482913' }, '', randomUUID(), '203.0.113.50')).ok, true);
+});
+
+test('wrong PINs from many machines still lock the name', async () => {
+  await start();
+  for (let i = 0; i < 30; i++) await api('login', { name: 'ครู', pin: '000001' }, '', randomUUID(), `192.0.2.${i}`);
+  assert.match((await api('login', { name: 'ครู', pin: '482913' }, '', randomUUID(), '203.0.113.77')).error, /15 นาที/);
+});
+
+test('many correct logins do not lock anyone', async () => {
+  await start();
+  for (let i = 0; i < 40; i++) assert.equal((await api('login', { name: 'ครู', pin: '482913' })).ok, true);
 });

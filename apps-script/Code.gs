@@ -129,16 +129,18 @@ function rows_(key) {
 
 function read_(req) {
   var cache = CacheService.getScriptCache();
-  var fails = 0;
+  var locked = false;
   // นับก่อนตรวจ PIN เพื่อไม่ให้ยิงพร้อมกันหลายคำขอแล้วเดาได้เกินจำนวน
-  if (req.attempt) {
-    fails = Number(cache.get('fail:' + req.attempt) || 0);
-    if (fails < MAX_FAILS) cache.put('fail:' + req.attempt, String(fails + 1), LOCKOUT_SECONDS);
-  }
+  // attempts คือรายการ [คีย์, จำนวนครั้งสูงสุด] ถ้าตัวใดเต็มจะล็อก
+  (req.attempts || []).forEach(function (a) {
+    var n = Number(cache.get('fail:' + a[0]) || 0);
+    if (n >= Number(a[1])) locked = true;
+    else cache.put('fail:' + a[0], String(n + 1), LOCKOUT_SECONDS);
+  });
   var done = req.requestKey ? cache.get(req.requestKey) : null;
   return {
     version: version_(),
-    fails: fails,
+    locked: locked,
     done: done ? JSON.parse(done) : null,
     revoked: Boolean(req.revokedKey && cache.get(req.revokedKey)),
     members: rows_('members'),
