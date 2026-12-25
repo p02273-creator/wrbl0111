@@ -145,7 +145,19 @@
 
   /* ---------- โครงหน้า ---------- */
 
+  function renderMember() {
+    const m = state.member;
+    $('top').replaceChildren(
+      h('div', { className: 'bar' }, h('h1', {}, config.schoolName), h('button', { onclick: showAccount }, m.name)),
+      h('div', { className: 'cash' }, `${m.room} · ${m.id}`, h('strong', {}, 'เงินฝาก ' + baht(m.savings)), 'หุ้น ' + baht(m.shares)));
+    $('tabs').hidden = true;
+    $('main').replaceChildren(h('section', {}, h('h2', {}, 'รายการของฉัน'),
+      txnList(state.txns, 'ยังไม่มีรายการ'),
+      h('p', { className: 'hint' }, 'ดูได้อย่างเดียว ถ้ายอดไม่ตรงให้แจ้งครู')));
+  }
+
   function render() {
+    if (state.user.role === 'member') return renderMember();
     $('top').replaceChildren(
       h('div', { className: 'bar' }, h('h1', {}, config.schoolName),
         h('button', { onclick: showAccount }, state.user.name)),
@@ -403,7 +415,7 @@
   /* ---------- บัญชีผู้ใช้ ---------- */
 
   function showAccount() {
-    openDialog(state.user.name, h('p', {}, isAdmin() ? 'ครูผู้ดูแล' : 'เจ้าหน้าที่'),
+    openDialog(state.user.name, h('p', {}, { admin: 'ครูผู้ดูแล', member: 'สมาชิก' }[state.user.role] || 'เจ้าหน้าที่'),
       isAdmin() && h('button', { onclick: showUsers }, 'จัดการผู้ใช้'),
       h('button', { onclick: async () => {
         call('logout').catch(() => {});
@@ -420,19 +432,27 @@
     const pin = pinInput('user-pin', 'new-password');
     const role = h('select', { id: 'user-role' }, h('option', { value: 'staff' }, 'เจ้าหน้าที่ บันทึกและปิดยอด'), h('option', { value: 'admin' }, 'ครูผู้ดูแล ทำได้ทุกอย่าง'));
     const draw = (users) => list.replaceChildren(...users.map((u) => h('li', { className: 'row' },
-      h('span', {}, h('b', {}, u.name), h('small', {}, u.role === 'admin' ? 'ครูผู้ดูแล' : 'เจ้าหน้าที่')),
+      h('span', {}, h('b', {}, u.name), h('small', {}, { admin: 'ครูผู้ดูแล', member: 'สมาชิก' }[u.role] || 'เจ้าหน้าที่')),
       u.name === state.user.name ? h('span', { className: 'hint' }, 'คุณ') : h('button', { className: 'link danger', onclick: (e) => {
         const button = e.currentTarget;
         if (button.textContent === 'ลบ') { button.textContent = 'ยืนยันลบ'; return; }
         busy(button, error, async () => draw(await call('deleteUser', { name: u.name })));
       } }, 'ลบ'))));
+    const who = h('select', { id: 'login-member' }, state.members.filter((m) => m.active).map((m) => h('option', { value: m.id }, `${m.name} ${m.room} (${m.id})`)));
+    const memberPin = pinInput('login-member-pin', 'new-password');
+    const memberForm = [h('h2', {}, 'บัญชีสมาชิก (ดูยอดตัวเอง)'),
+      form([field('สมาชิก', who), field('PIN ตัวเลข 6 หลักขึ้นไป', memberPin), h('p', { className: 'hint' }, 'ชื่อผู้ใช้ของสมาชิกคือรหัสสมาชิก เช่น M001')], 'ตั้งบัญชีสมาชิก', async () => {
+        draw(await call('saveMemberLogin', { id: who.value, pin: memberPin.value }));
+        memberPin.value = '';
+        toast('ตั้งบัญชีสมาชิกแล้ว');
+      })];
     openDialog('ผู้ใช้', list, error, h('h2', {}, 'เพิ่ม หรือตั้ง PIN ใหม่'),
       form([field('ชื่อผู้ใช้', name), field('PIN ตัวเลข 6 หลักขึ้นไป', pin), field('สิทธิ์', role)], 'บันทึกผู้ใช้', async () => {
         const self = name.value.trim() === state.user.name;
         draw(await call('saveUser', { name: name.value, pin: pin.value, role: role.value }));
         name.value = pin.value = '';
         toast(self ? 'เปลี่ยน PIN แล้ว กรุณาเข้าสู่ระบบใหม่' : 'บันทึกผู้ใช้แล้ว');
-      }));
+      }), ...memberForm);
     try { draw(await call('listUsers')); } catch (err) { error.textContent = err.message; }
   }
 
