@@ -1,469 +1,205 @@
-'use strict';
-{
-  const config = window.WRBL;
-  const $ = (id) => document.getElementById(id);
-  const TYPES = [
-    { key: 'deposit', label: 'ฝากเงิน', member: true },
-    { key: 'withdraw', label: 'ถอนเงิน', member: true },
-    { key: 'buyShare', label: 'ซื้อหุ้น', member: true },
-    { key: 'refundShare', label: 'คืนหุ้น', member: true },
-    { key: 'income', label: 'รายรับอื่น' },
-    { key: 'expense', label: 'รายจ่าย' },
-    { key: 'opening', label: 'เงินสดตั้งต้น', admin: true }
-  ];
-  const TABS = [['record', 'บันทึก'], ['members', 'สมาชิก'], ['close', 'ปิดยอด'], ['report', 'รายงาน']];
+// ทดสอบ Worker คู่กับ Code.gs ตัวจริง โดยจำลองเฉพาะบริการของ Google
+import { test, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createHmac, randomUUID } from 'node:crypto';
+import vm from 'node:vm';
+import worker from '../worker/index.js';
 
-  let token = readToken();
-  let state = null;
-  let tab = 'record';
-  let draft = emptyDraft();
-  let pending = null;
+const source = readFileSync(new URL('../apps-script/Code.gs', import.meta.url), 'utf8');
+const env = { APPS_SCRIPT_URL: 'https://script.example/exec' };
+let google, beforeCommit;
 
-  function emptyDraft() { return { type: 'deposit', memberId: '', amount: '', note: '' }; }
-  function readToken() { try { return sessionStorage.getItem('wrbl-token') || ''; } catch { return ''; } }
-  function saveToken(value) {
-    token = value;
-    try { value ? sessionStorage.setItem('wrbl-token', value) : sessionStorage.removeItem('wrbl-token'); } catch { /* ใช้ต่อได้จนกว่าจะปิดหน้า */ }
-  }
-
-  /* ---------- ตัวช่วย ---------- */
-
-  // สร้างองค์ประกอบโดยใส่ข้อมูลเป็นข้อความเสมอ ชื่อหรือหมายเหตุจึงแทรกโค้ดไม่ได้
-  function h(tag, props = {}, ...children) {
-    const el = document.createElement(tag);
-    for (const [key, value] of Object.entries(props)) {
-      if (key.startsWith('on')) el.addEventListener(key.slice(2), value);
-      else if (key in el && key !== 'list') el[key] = value;
-      else el.setAttribute(key, value);
-    }
-    el.append(...children.flat().filter((c) => c !== null && c !== undefined && c !== false));
-    return el;
-  }
-  const money = (satang) => (satang / 100).toLocaleString('th-TH', { minimumFractionDigits: satang % 100 ? 2 : 0, maximumFractionDigits: 2 });
-  const baht = (satang) => money(satang) + ' บาท';
-  const signed = (satang) => (satang > 0 ? '+' : '') + money(satang);
-  const thaiDate = (iso, options = { day: 'numeric', month: 'short', year: '2-digit' }) =>
-    new Date(iso + 'T12:00:00').toLocaleDateString('th-TH', options);
-  const isAdmin = () => state.user.role === 'admin';
-  const field = (label, input) => h('label', {}, label, input);
-  const cleanAmount = (value) => value.replace(/,/g, '').trim();
-  const validAmount = (value) => /^\d+(\.\d{1,2})?$/.test(cleanAmount(value));
-  const toSatang = (value) => Math.round(Number(cleanAmount(value)) * 100);
-
-  function toast(message) {
-    $('toast').textContent = message;
-    clearTimeout(toast.timer);
-    toast.timer = setTimeout(() => { $('toast').textContent = ''; }, 3500);
-  }
-
-  async function fetchSend(body) {
-    // ใช้ text/plain เพราะ Apps Script ไม่ตอบคำขอ preflight ของเบราว์เซอร์
-    const res = await fetch(config.apiUrl, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body) });
-    return res.json();
-  }
-
-  async function call(action, data = {}) {
-    // ส่งข้อมูลชุดเดิมซ้ำหลังเน็ตหลุด จะใช้รหัสคำขอเดิม เพื่อไม่ให้บันทึกซ้ำ
-    const signature = JSON.stringify([action, data]);
-    if (!pending || pending.signature !== signature) pending = { signature, id: crypto.randomUUID() };
-    let res;
-    try {
-      res = await (config.send || fetchSend)({ action, data, token, requestId: pending.id });
-    } catch {
-      throw new Error('เชื่อมต่อไม่ได้ ตรวจอินเทอร์เน็ตแล้วกดอีกครั้ง ระบบจะไม่บันทึกซ้ำ');
-    }
-    pending = null;
-    if (res.ok) return res.data;
-    if (res.code === 'LOGIN') { saveToken(''); state = null; $('dialog').close(); showLogin(res.error); }
-    throw new Error(res.error);
-  }
-
-  // ปิดปุ่มระหว่างรอ และแสดงข้อผิดพลาดไว้ข้างปุ่ม
-  async function busy(button, errorEl, work) {
-    const label = button.textContent;
-    button.disabled = true;
-    button.textContent = 'กำลังทำรายการ';
-    errorEl.textContent = '';
-    try { await work(); } catch (err) { errorEl.textContent = err.message; } finally {
-      button.disabled = false;
-      button.textContent = label;
-    }
-  }
-
-  function form(children, submitLabel, onSubmit) {
-    const error = h('p', { className: 'error', role: 'alert' });
-    const button = h('button', { className: 'primary' }, submitLabel);
-    return h('form', { noValidate: true, onsubmit: (e) => { e.preventDefault(); if (!button.disabled) busy(button, error, onSubmit); } }, children, error, button);
-  }
-
-  function openDialog(title, ...children) {
-    const dialog = $('dialog');
-    dialog.replaceChildren(h('section', {}, h('h2', {}, title), ...children,
-      h('button', { type: 'button', onclick: () => dialog.close() }, 'ปิด')));
-    if (!dialog.open) dialog.showModal();
-  }
-
-  async function refresh() {
-    state = await call('load');
-    render();
-  }
-
-  /* ---------- เข้าสู่ระบบ ---------- */
-
-  function showSignedOut(...children) {
-    $('tabs').hidden = true;
-    $('top').replaceChildren(h('div', { className: 'bar' }, h('h1', {}, config.schoolName)));
-    $('main').replaceChildren(...children);
-  }
-
-  function pinInput(id, autocomplete) {
-    return h('input', { id, type: 'password', inputMode: 'numeric', autocomplete, maxLength: 12 });
-  }
-
-  function showLogin(message) {
-    const name = h('input', { id: 'login-name', autocomplete: 'username', maxLength: 30 });
-    const pin = pinInput('login-pin', 'current-password');
-    showSignedOut(h('section', {}, h('h2', {}, 'เข้าสู่ระบบ'), message && h('p', { className: 'error' }, message),
-      form([field('ชื่อผู้ใช้', name), field('PIN', pin)], 'เข้าสู่ระบบ', async () => {
-        saveToken((await call('login', { name: name.value, pin: pin.value })).token);
-        await refresh();
-      }),
-      h('button', { className: 'link', onclick: showFirstAdmin }, 'ใช้ครั้งแรก หรือมีรหัสติดตั้ง')));
-  }
-
-  function showFirstAdmin() {
-    const code = h('input', { id: 'setup-code', autocomplete: 'off', autocapitalize: 'characters' });
-    const name = h('input', { id: 'admin-name', autocomplete: 'username', maxLength: 30 });
-    const pin = pinInput('admin-pin', 'new-password');
-    showSignedOut(h('section', {}, h('h2', {}, 'ตั้งครูผู้ดูแลคนแรก'),
-      form([field('รหัสติดตั้งจาก Apps Script', code), field('ชื่อผู้ใช้', name), field('ตั้ง PIN ตัวเลข 6 หลักขึ้นไป', pin)], 'เริ่มใช้งาน', async () => {
-        saveToken((await call('createFirstAdmin', { code: code.value, name: name.value, pin: pin.value })).token);
-        await refresh();
-      }),
-      h('button', { className: 'link', onclick: () => showLogin() }, 'กลับไปหน้าเข้าสู่ระบบ')));
-  }
-
-  /* ---------- โครงหน้า ---------- */
-
-  function renderMember() {
-    const m = state.member;
-    $('top').replaceChildren(
-      h('div', { className: 'bar' }, h('h1', {}, config.schoolName), h('button', { onclick: showAccount }, m.name)),
-      h('div', { className: 'cash' }, `${m.room} · ${m.id}`, h('strong', {}, 'เงินฝาก ' + baht(m.savings)), 'หุ้น ' + baht(m.shares)));
-    $('tabs').hidden = true;
-    $('main').replaceChildren(h('section', {}, h('h2', {}, 'รายการของฉัน'),
-      txnList(state.txns, 'ยังไม่มีรายการ'),
-      h('p', { className: 'hint' }, 'ดูได้อย่างเดียว ถ้ายอดไม่ตรงให้แจ้งครู')));
-  }
-
-  function render() {
-    if (state.user.role === 'member') return renderMember();
-    $('top').replaceChildren(
-      h('div', { className: 'bar' }, h('h1', {}, config.schoolName),
-        h('button', { onclick: showAccount }, state.user.name)),
-      h('div', { className: 'cash' }, 'เงินสดที่ควรมีตอนนี้', h('strong', {}, baht(state.cash)),
-        thaiDate(state.today, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })));
-    $('tabs').hidden = false;
-    $('tabs').replaceChildren(...TABS.map(([key, label]) => h('button', {
-      onclick: () => { tab = key; render(); scrollTo(0, 0); }, ...(tab === key ? { 'aria-current': 'page' } : {})
-    }, label)));
-    $('main').replaceChildren(...{ record: recordView, members: membersView, close: closeView, report: reportView }[tab]());
-  }
-
-  function txnItem(t) {
-    return h('li', {}, h('button', { className: 'row', onclick: () => showTxn(t) },
-      h('span', { className: t.voidedBy ? 'void' : '' }, h('b', {}, t.label), t.name ? ' ' + t.name : '',
-        h('small', {}, [t.no, t.time + ' น.', t.note].filter(Boolean).join(' · '))),
-      h('b', { className: t.voidedBy ? 'void' : '' }, signed(t.cash))));
-  }
-
-  function txnList(list, empty) {
-    return list.length ? h('ul', { className: 'list' }, list.map(txnItem)) : h('p', { className: 'hint' }, empty);
-  }
-
-  /* ---------- บันทึกรายการ ---------- */
-
-  function memberPicker() {
-    const box = h('div');
-    const chosen = state.members.find((m) => m.id === draft.memberId);
-    if (chosen) {
-      box.append(h('div', { className: 'picked' },
-        h('span', {}, h('b', {}, chosen.name), h('small', { className: 'hint' }, ` ${chosen.room} ฝาก ${money(chosen.savings)} หุ้น ${money(chosen.shares)}`)),
-        h('button', { type: 'button', className: 'link', onclick: () => { draft.memberId = ''; box.replaceWith(memberPicker()); } }, 'เปลี่ยน')));
-      return box;
-    }
-    const results = h('ul', { className: 'list' });
-    const search = h('input', { id: 'member-search', type: 'search', placeholder: 'พิมพ์ชื่อ ชั้น หรือรหัส', autocomplete: 'off', oninput: update });
-    function update() {
-      const found = findMembers(search.value).filter((m) => m.active);
-      results.replaceChildren(...found.slice(0, 6).map((m) => h('li', {}, h('button', {
-        type: 'button', className: 'row', onclick: () => { draft.memberId = m.id; box.replaceWith(memberPicker()); }
-      }, h('b', {}, m.name), h('span', { className: 'hint' }, m.room + ' ' + m.id)))));
-      if (!found.length) results.append(h('li', { className: 'hint' }, state.members.length ? 'ไม่พบชื่อนี้' : 'ยังไม่มีสมาชิก เพิ่มได้ที่เมนูสมาชิก'));
-    }
-    update();
-    box.append(field('สมาชิก', search), results);
-    return box;
-  }
-
-  function findMembers(query) {
-    const q = query.trim().toLowerCase();
-    return state.members.filter((m) => `${m.name} ${m.room} ${m.id}`.toLowerCase().includes(q));
-  }
-
-  function recordView() {
-    if (state.closed) return [closedNotice(), todaySection()];
-    const type = TYPES.find((t) => t.key === draft.type);
-    const amount = h('input', { id: 'amount', className: 'money', inputMode: 'decimal', autocomplete: 'off', placeholder: '0', value: draft.amount, oninput: () => { draft.amount = amount.value; } });
-    const note = h('input', { id: 'note', maxLength: 100, value: draft.note, autocomplete: 'off', oninput: () => { draft.note = note.value; } });
-    return [form([
-      h('div', { className: 'types', role: 'group', 'aria-label': 'ประเภทรายการ' },
-        TYPES.filter((t) => !t.admin || (isAdmin() && state.cash === 0)).map((t) => h('button', {
-          type: 'button', 'aria-pressed': String(t.key === draft.type), onclick: () => { draft.type = t.key; render(); }
-        }, t.label))),
-      type.member && memberPicker(),
-      field('จำนวนเงิน (บาท)', amount),
-      h('div', { className: 'quick' }, [10, 20, 50, 100].map((n) => h('button', {
-        type: 'button', onclick: () => { amount.value = draft.amount = String(n); }
-      }, String(n)))),
-      field(type.member || type.admin ? 'หมายเหตุ (ไม่ใส่ก็ได้)' : 'เป็นค่าอะไร', note)
-    ], 'ตรวจก่อนบันทึก', async () => confirmTxn(type)), todaySection()];
-  }
-
-  function confirmTxn(type) {
-    const member = type.member && state.members.find((m) => m.id === draft.memberId);
-    if (type.member && !member) throw new Error('กรุณาเลือกสมาชิก');
-    if (!validAmount(draft.amount) || !toSatang(draft.amount)) throw new Error('กรุณาใส่จำนวนเงินให้ถูกต้อง');
-    if (!type.member && !type.admin && !draft.note.trim()) throw new Error('กรุณาเขียนว่าเป็นค่าอะไร');
-    const data = { type: type.key, memberId: member ? member.id : '', amount: cleanAmount(draft.amount), note: draft.note.trim() };
-    openDialog(type.label, h('p', { className: 'big' }, baht(toSatang(data.amount))),
-      member && h('p', {}, `${member.name} ${member.room}`), data.note && h('p', {}, data.note),
-      form([], 'บันทึก', async () => {
-        const saved = await call('addTxn', data);
-        draft = { ...emptyDraft(), type: type.key };
-        showReceipt(saved);
-        await reload();
-      }));
-  }
-
-  // บันทึกสำเร็จแล้ว ถ้าโหลดยอดใหม่ไม่ได้ต้องไม่บอกว่าบันทึกล้มเหลว
-  async function reload() {
-    try { await refresh(); } catch { toast('บันทึกแล้ว แต่ยังโหลดยอดใหม่ไม่ได้'); }
-  }
-
-  function receiptLines(t) {
-    return [
-      t.name && `สมาชิก: ${t.name} (${t.memberId})`, t.note && `หมายเหตุ: ${t.note}`,
-      t.voids && `ยกเลิกรายการเลขที่ ${t.voids}`, t.voidedBy && `ถูกยกเลิกด้วยเลขที่ ${t.voidedBy}`,
-      t.memberId && t.savingsAfter !== undefined && `คงเหลือ: เงินฝาก ${baht(t.savingsAfter)} หุ้น ${baht(t.sharesAfter)}`,
-      `${thaiDate(t.date)} เวลา ${t.time} น.`, `ผู้บันทึก: ${t.by}`
-    ].filter(Boolean);
-  }
-
-  function showReceipt(t) {
-    const lines = receiptLines(t);
-    openDialog('บันทึกแล้ว เลขที่ ' + t.no, h('p', {}, t.label), h('p', { className: 'big' }, baht(t.amount)),
-      lines.map((line) => h('p', {}, line)), copyButton([config.schoolName, `เลขที่ ${t.no}`, `${t.label} ${baht(t.amount)}`, ...lines].join('\n')));
-  }
-
-  function copyButton(text) {
-    const button = h('button', { type: 'button', onclick: async () => {
-      try { await navigator.clipboard.writeText(text); button.textContent = 'คัดลอกแล้ว'; } catch { button.textContent = 'คัดลอกไม่ได้ในเครื่องนี้'; }
-    } }, 'คัดลอกใบรับเงิน');
-    return button;
-  }
-
-  function showTxn(t) {
-    const canVoid = isAdmin() && !t.voids && !t.voidedBy && !state.closed;
-    const reason = h('input', { id: 'void-reason', maxLength: 100, autocomplete: 'off' });
-    openDialog(`${t.label} เลขที่ ${t.no}`, h('p', { className: 'big' }, baht(t.amount)),
-      receiptLines(t).map((line) => h('p', {}, line)),
-      canVoid && h('details', {}, h('summary', { className: 'danger' }, 'ยกเลิกรายการนี้'),
-        form([field('เหตุผล', reason)], 'ยืนยันยกเลิก', async () => {
-          const saved = await call('voidTxn', { no: t.no, reason: reason.value });
-          showReceipt(saved);
-          await reload();
-        })));
-  }
-
-  function todaySection() {
-    return h('section', {}, h('h2', {}, 'รายการวันนี้'), txnList(state.todayTxns, 'ยังไม่มีรายการ'));
-  }
-
-  /* ---------- สมาชิก ---------- */
-
-  function membersView() {
-    const list = h('ul', { className: 'list' });
-    const search = h('input', { id: 'members-search', type: 'search', placeholder: 'พิมพ์ชื่อ ชั้น หรือรหัส', autocomplete: 'off', oninput: update });
-    function update() {
-      list.replaceChildren(...findMembers(search.value).map((m) => h('li', {}, h('button', { className: 'row', onclick: () => showMember(m) },
-        h('span', {}, h('b', {}, m.name), h('small', {}, [m.id, m.room, m.active ? '' : 'ปิดบัญชี'].filter(Boolean).join(' · '))),
-        h('span', {}, h('b', {}, money(m.savings)), h('small', {}, 'หุ้น ' + money(m.shares)))))));
-    }
-    update();
-    return [h('section', {}, h('h2', {}, `สมาชิก ${state.members.filter((m) => m.active).length} คน`),
-      isAdmin() && h('button', { onclick: showAddMembers }, 'เพิ่มสมาชิก'),
-      state.members.length ? field('ค้นหา', search) : h('p', { className: 'hint' }, 'ยังไม่มีสมาชิก'), list)];
-  }
-
-  function showAddMembers() {
-    const text = h('textarea', { id: 'new-members', placeholder: 'สมชาย ใจดี, ป.5/1\nสมหญิง เรียนเก่ง, ป.6/2' });
-    openDialog('เพิ่มสมาชิก', h('p', { className: 'hint' }, 'หนึ่งคนต่อหนึ่งบรรทัด คั่นชื่อกับชั้นด้วยเครื่องหมายจุลภาค'),
-      form([field('รายชื่อ', text)], 'เพิ่ม', async () => {
-        const members = text.value.split('\n').map((line) => { const [name, room = ''] = line.split(/[,\t]/); return { name: name.trim(), room: room.trim() }; }).filter((m) => m.name);
-        const count = await call('addMembers', { members });
-        $('dialog').close();
-        toast(`เพิ่มแล้ว ${count} คน`);
-        await reload();
-      }));
-  }
-
-  async function showMember(m) {
-    const history = h('div', {}, h('p', { className: 'hint' }, 'กำลังโหลดรายการ'));
-    const name = h('input', { id: 'edit-name', value: m.name, maxLength: 60 });
-    const room = h('input', { id: 'edit-room', value: m.room, maxLength: 20 });
-    const status = h('select', { id: 'edit-status' }, h('option', { value: 'on' }, 'ใช้งาน'), h('option', { value: 'off' }, 'ปิดบัญชี'));
-    status.value = m.active ? 'on' : 'off';
-    openDialog(`${m.name} ${m.room}`,
-      h('div', { className: 'pair' }, h('p', {}, 'เงินฝาก', h('br'), h('b', {}, baht(m.savings))), h('p', {}, 'หุ้น', h('br'), h('b', {}, baht(m.shares)))),
-      isAdmin() && h('details', {}, h('summary', {}, 'แก้ไขข้อมูล'),
-        form([field('ชื่อ', name), field('ชั้น', room), field('สถานะ', status)], 'บันทึก', async () => {
-          await call('updateMember', { id: m.id, name: name.value, room: room.value, active: status.value === 'on' });
-          $('dialog').close();
-          toast('แก้ไขแล้ว');
-          await reload();
-        })),
-      history);
-    try {
-      const list = await call('memberHistory', { id: m.id });
-      history.replaceChildren(list.length ? h('ul', { className: 'list' }, list.map((t) => h('li', { className: 'row' },
-        h('span', { className: t.voidedBy ? 'void' : '' }, t.label, h('small', {}, `${thaiDate(t.date)} · ${t.no}`)), h('b', {}, signed(t.cash))))) : h('p', { className: 'hint' }, 'ยังไม่มีรายการ'));
-    } catch (err) { history.replaceChildren(h('p', { className: 'error' }, err.message)); }
-  }
-
-  /* ---------- ปิดยอด ---------- */
-
-  function closedNotice() {
-    const error = h('p', { className: 'error' });
-    return h('section', {}, h('h2', {}, 'วันนี้ปิดยอดแล้ว'),
-      h('p', {}, `นับเงินได้ ${baht(state.closed.counted)} ${state.closed.diff ? 'ผลต่าง ' + signed(state.closed.diff) + ' บาท' : 'ตรงกับระบบ'}`),
-      isAdmin() ? h('button', { onclick: (e) => busy(e.currentTarget, error, async () => { await call('reopenDay'); await refresh(); }) }, 'เปิดวันอีกครั้ง')
-        : h('p', { className: 'hint' }, 'ถ้าต้องแก้ไข ให้ครูผู้ดูแลเปิดวันอีกครั้ง'), error);
-  }
-
-  function closeView() {
-    const counted = h('input', { id: 'counted', className: 'money', inputMode: 'decimal', autocomplete: 'off', placeholder: '0', oninput: compare });
-    const note = h('input', { id: 'close-note', maxLength: 100, autocomplete: 'off' });
-    const result = h('p', { 'aria-live': 'polite' });
-    const noteField = field('สาเหตุที่เงินไม่ตรง', note);
-    noteField.hidden = true;
-    function compare() {
-      const valid = validAmount(counted.value);
-      const diff = valid ? toSatang(counted.value) - state.cash : 0;
-      noteField.hidden = !diff;
-      result.className = diff ? 'error' : 'total';
-      result.textContent = !valid ? '' : diff ? `เงิน${diff > 0 ? 'เกิน' : 'ขาด'} ${baht(Math.abs(diff))}` : 'เงินตรงพอดี';
-    }
-    return [
-      state.closed ? closedNotice() : h('section', {}, h('h2', {}, 'นับเงินก่อนเลิกงาน'),
-        form([field('เงินสดที่นับได้จริง (บาท)', counted), result, noteField], 'ปิดยอดวันนี้', async () => {
-          await call('closeDay', { counted: counted.value, note: note.value });
-          toast('ปิดยอดแล้ว');
-          await reload();
-        })),
-      h('section', {}, h('h2', {}, 'ปิดยอดที่ผ่านมา'), closingList(state.closings))
-    ];
-  }
-
-  function closingList(list) {
-    if (!list.length) return h('p', { className: 'hint' }, 'ยังไม่มีการปิดยอด');
-    return h('ul', { className: 'list' }, list.map((c) => h('li', { className: 'row' },
-      h('span', {}, h('b', {}, thaiDate(c.date)), h('small', {}, [c.by, c.closed ? '' : 'เปิดใหม่ภายหลัง', c.note].filter(Boolean).join(' · '))),
-      h('span', {}, money(c.counted), h('small', { className: c.diff ? 'error' : '' }, c.diff ? signed(c.diff) : 'ตรง')))));
-  }
-
-  /* ---------- รายงาน ---------- */
-
-  function reportView() {
-    const month = h('input', { id: 'report-month', type: 'month', value: state.today.slice(0, 7), max: state.today.slice(0, 7), onchange: loadReport });
-    const out = h('div');
-    let latest = 0;
-    async function loadReport() {
-      const turn = ++latest;
-      out.replaceChildren(h('p', { className: 'hint' }, 'กำลังรวมยอด'));
-      let content;
-      try { content = reportSection(await call('report', { month: month.value })); } catch (err) { content = h('p', { className: 'error' }, err.message); }
-      if (turn === latest) out.replaceChildren(content);
-    }
-    loadReport();
-    return [h('div', { className: 'noprint' }, field('เดือน', month)), out];
-  }
-
-  function reportSection(r) {
-    const line = (label, value, total) => h('li', { className: 'row' + (total ? ' total' : '') }, h('span', {}, label), h('span', {}, value));
-    return h('section', {},
-      h('h2', {}, 'สรุปเดือน' + thaiDate(r.month + '-01', { month: 'long', year: 'numeric' })),
-      h('ul', { className: 'list' }, line('เงินสดยกมา', money(r.cashBefore)),
-        r.totals.filter((t) => t.cash || t.key !== 'opening').map((t) => line(t.label, signed(t.cash))),
-        line('เงินสดสิ้นเดือน', baht(r.cashAfter), true)),
-      h('ul', { className: 'list' }, line('รายรับหักรายจ่าย', baht(r.net), true),
-        line('เงินฝากของสมาชิกทั้งหมด', baht(r.savings)), line('หุ้นทั้งหมด', baht(r.shares)), line('จำนวนรายการ', String(r.count))),
-      h('h2', {}, 'การปิดยอด'), closingList(r.closings),
-      !config.send && h('button', { className: 'noprint', onclick: () => print() }, 'พิมพ์รายงาน'));
-  }
-
-  /* ---------- บัญชีผู้ใช้ ---------- */
-
-  function showAccount() {
-    openDialog(state.user.name, h('p', {}, { admin: 'ครูผู้ดูแล', member: 'สมาชิก' }[state.user.role] || 'เจ้าหน้าที่'),
-      isAdmin() && h('button', { onclick: showUsers }, 'จัดการผู้ใช้'),
-      h('button', { onclick: async () => {
-        call('logout').catch(() => {});
-        saveToken(''); state = null; draft = emptyDraft(); tab = 'record';
-        $('dialog').close();
-        showLogin();
-      } }, 'ออกจากระบบ'));
-  }
-
-  async function showUsers() {
-    const list = h('ul', { className: 'list' }, h('li', { className: 'hint' }, 'กำลังโหลด'));
-    const error = h('p', { className: 'error' });
-    const name = h('input', { id: 'user-name', autocomplete: 'off', maxLength: 30 });
-    const pin = pinInput('user-pin', 'new-password');
-    const role = h('select', { id: 'user-role' }, h('option', { value: 'staff' }, 'เจ้าหน้าที่ บันทึกและปิดยอด'), h('option', { value: 'admin' }, 'ครูผู้ดูแล ทำได้ทุกอย่าง'));
-    const draw = (users) => list.replaceChildren(...users.map((u) => h('li', { className: 'row' },
-      h('span', {}, h('b', {}, u.name), h('small', {}, { admin: 'ครูผู้ดูแล', member: 'สมาชิก' }[u.role] || 'เจ้าหน้าที่')),
-      u.name === state.user.name ? h('span', { className: 'hint' }, 'คุณ') : h('button', { className: 'link danger', onclick: (e) => {
-        const button = e.currentTarget;
-        if (button.textContent === 'ลบ') { button.textContent = 'ยืนยันลบ'; return; }
-        busy(button, error, async () => draw(await call('deleteUser', { name: u.name })));
-      } }, 'ลบ'))));
-    const who = h('select', { id: 'login-member' }, state.members.filter((m) => m.active).map((m) => h('option', { value: m.id }, `${m.name} ${m.room} (${m.id})`)));
-    const memberPin = pinInput('login-member-pin', 'new-password');
-    const memberForm = [h('h2', {}, 'บัญชีสมาชิก (ดูยอดตัวเอง)'),
-      form([field('สมาชิก', who), field('PIN ตัวเลข 6 หลักขึ้นไป', memberPin), h('p', { className: 'hint' }, 'ชื่อผู้ใช้ของสมาชิกคือรหัสสมาชิก เช่น M001')], 'ตั้งบัญชีสมาชิก', async () => {
-        draw(await call('saveMemberLogin', { id: who.value, pin: memberPin.value }));
-        memberPin.value = '';
-        toast('ตั้งบัญชีสมาชิกแล้ว');
-      })];
-    openDialog('ผู้ใช้', list, error, h('h2', {}, 'เพิ่ม หรือตั้ง PIN ใหม่'),
-      form([field('ชื่อผู้ใช้', name), field('PIN ตัวเลข 6 หลักขึ้นไป', pin), field('สิทธิ์', role)], 'บันทึกผู้ใช้', async () => {
-        const self = name.value.trim() === state.user.name;
-        draw(await call('saveUser', { name: name.value, pin: pin.value, role: role.value }));
-        name.value = pin.value = '';
-        toast(self ? 'เปลี่ยน PIN แล้ว กรุณาเข้าสู่ระบบใหม่' : 'บันทึกผู้ใช้แล้ว');
-      }), ...memberForm);
-    try { draw(await call('listUsers')); } catch (err) { error.textContent = err.message; }
-  }
-
-  /* ---------- เริ่ม ---------- */
-
-  if (!config.apiUrl && !config.send) {
-    showSignedOut(h('section', {}, h('h2', {}, 'ยังไม่ได้เชื่อม Google Sheets'),
-      h('p', {}, 'ทำตามขั้นตอนในไฟล์ README.md แล้ววางลิงก์ Apps Script ในไฟล์ config.js')));
-  } else if (token) {
-    refresh().catch((err) => { if (token) showLogin(err.message); });
-  } else {
-    showLogin();
-  }
+function fakeGoogle() {
+  const props = new Map(), cache = new Map(), sheets = new Map();
+  const sheet = () => {
+    const cells = [];
+    const range = (row, col, n = 1, width = 1) => ({
+      getValues: () => Array.from({ length: n }, (_, i) => Array.from({ length: width }, (_, j) => cells[row - 1 + i]?.[col - 1 + j] ?? '')),
+      setValues(values) { values.forEach((r, i) => r.forEach((v, j) => { (cells[row - 1 + i] ||= [])[col - 1 + j] = v; })); return this; },
+      setNumberFormat() { return this; }, setNumberFormats() { return this; }, setFontWeight() { return this; }, setFormula() { return this; }
+    });
+    return { cells, getRange: (a, ...rest) => (typeof a === 'string' ? range(1, 1) : range(a, ...rest)), getLastRow: () => cells.length,
+      getMaxRows: () => 1000, insertRowsAfter() {}, setFrozenRows() {} };
+  };
+  const book = {
+    getId: () => 'book', setSpreadsheetTimeZone() {}, getSheetByName: (name) => sheets.get(name) || null,
+    insertSheet: (name) => sheets.set(name, sheet()).get(name)
+  };
+  const context = vm.createContext({
+    console: { log() {}, error: console.error },
+    SpreadsheetApp: { getActiveSpreadsheet: () => book, openById: () => book, flush() {} },
+    PropertiesService: { getScriptProperties: () => ({
+      getProperty: (k) => props.get(k) ?? null, setProperty: (k, v) => props.set(k, String(v)),
+      deleteProperty: (k) => props.delete(k), getProperties: () => Object.fromEntries(props) }) },
+    CacheService: { getScriptCache: () => ({ get: (k) => cache.get(k) ?? null, put: (k, v) => cache.set(k, v), remove: (k) => cache.delete(k) }) },
+    LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) },
+    ContentService: { MimeType: {}, createTextOutput: (s) => ({ setMimeType: () => s }) },
+    Utilities: { getUuid: randomUUID, formatDate: (d) => d.toISOString().slice(0, 10),
+      computeHmacSha256Signature: (v, k) => createHmac('sha256', k).update(v).digest(), base64Encode: (b) => Buffer.from(b).toString('base64') }
+  });
+  vm.runInContext(source, context);
+  return { context, props, sheets, rows: (name) => sheets.get(name).cells.slice(1) };
 }
+
+beforeEach(() => {
+  google = fakeGoogle();
+  google.context.setup();
+  env.API_SECRET = google.props.get('apiSecret');
+  beforeCommit = null;
+  globalThis.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    if (body.op === 'commit' && body.ops.some((o) => o.sheet === 'txns') && beforeCommit) {
+      const hook = beforeCommit;
+      beforeCommit = null;
+      await hook();
+    }
+    return new Response(google.context.doPost({ postData: { contents: options.body } }));
+  };
+});
+
+async function api(action, data = {}, token = '', requestId = randomUUID(), ip = '203.0.113.1') {
+  const request = new Request('https://site.example/api', { method: 'POST', headers: { 'CF-Connecting-IP': ip }, body: JSON.stringify({ action, data, token, requestId }) });
+  return (await worker.fetch(request, env)).json();
+}
+async function ok(...args) {
+  const res = await api(...args);
+  assert.equal(res.ok, true, res.error);
+  return res.data;
+}
+async function start() {
+  const admin = (await ok('createFirstAdmin', { code: google.props.get('setupCode'), name: 'ครู', pin: '482913' })).token;
+  await ok('saveUser', { name: 'เจ้าหน้าที่', pin: '739104', role: 'staff' }, admin);
+  const staff = (await ok('login', { name: 'เจ้าหน้าที่', pin: '739104' })).token;
+  await ok('addMembers', { members: [{ name: 'สมมติ หนึ่ง', room: 'ป.5/1' }] }, admin);
+  const txn = (type, amount, token = staff, id) => api('addTxn', { type, amount, memberId: 'M001' }, token, id);
+  return { admin, staff, txn };
+}
+
+test('balances, receipt numbers and void by reversing entry', async () => {
+  const { admin, txn } = await start();
+  const first = (await txn('deposit', '100.10')).data;
+  const second = (await txn('withdraw', '0.20')).data;
+  assert.equal(Number(second.no.slice(-4)), Number(first.no.slice(-4)) + 1);
+  assert.equal(second.savingsAfter, 9990);
+  await ok('voidTxn', { no: second.no, reason: 'ผิด' }, admin);
+  const state = await ok('load', {}, admin);
+  assert.equal(state.cash, 10010);
+  assert.equal(state.members[0].savings, 10010);
+  assert.equal(google.rows('รายการเงิน').length, 3);
+  assert.equal((await api('voidTxn', { no: second.no, reason: 'ซ้ำ' }, admin)).ok, false);
+});
+
+test('over-withdrawal and over-refund are blocked', async () => {
+  const { txn } = await start();
+  await txn('deposit', '50');
+  assert.equal((await txn('withdraw', '50.01')).ok, false);
+  assert.equal((await txn('refundShare', '1')).ok, false);
+  assert.equal(google.rows('รายการเงิน').length, 1);
+});
+
+test('closed day refuses entries until a teacher reopens', async () => {
+  const { admin, staff, txn } = await start();
+  await txn('deposit', '20');
+  await ok('closeDay', { counted: '20' }, staff);
+  assert.equal((await txn('deposit', '1')).ok, false);
+  assert.equal((await api('reopenDay', {}, staff)).ok, false);
+  await ok('reopenDay', {}, admin);
+  assert.equal((await txn('deposit', '1')).ok, true);
+});
+
+test('a repeated request ID saves once', async () => {
+  const { staff, txn } = await start();
+  const id = randomUUID();
+  const [a, b] = [await txn('deposit', '10', staff, id), await txn('deposit', '10', staff, id)];
+  assert.equal(a.data.no, b.data.no);
+  assert.equal(google.rows('รายการเงิน').length, 1);
+});
+
+test('a write that lands between check and save is checked again', async () => {
+  const { txn } = await start();
+  await txn('deposit', '100');
+  beforeCommit = () => txn('withdraw', '80');
+  assert.equal((await txn('withdraw', '80')).ok, false);
+  assert.equal(google.rows('รายการเงิน').length, 2);
+});
+
+test('staff cannot use teacher actions and nothing is returned without login', async () => {
+  const { staff } = await start();
+  for (const action of ['voidTxn', 'reopenDay', 'addMembers', 'updateMember', 'listUsers', 'saveUser', 'deleteUser']) {
+    assert.equal((await api(action, {}, staff)).ok, false, action);
+  }
+  for (const token of ['', 'x.y', staff.slice(0, -4) + 'AAAA']) {
+    const res = await api('load', {}, token);
+    assert.equal(res.code, 'LOGIN');
+    assert.equal(res.data, undefined);
+  }
+  await ok('logout', {}, staff);
+  assert.equal((await api('load', {}, staff)).code, 'LOGIN');
+});
+
+test('five wrong PINs lock the account', async () => {
+  await start();
+  for (let i = 0; i < 5; i++) assert.equal((await api('login', { name: 'ครู', pin: '000001' })).ok, false);
+  assert.match((await api('login', { name: 'ครู', pin: '482913' })).error, /15 นาที/);
+});
+
+test('the Sheet adapter refuses a wrong secret', async () => {
+  const reply = JSON.parse(google.context.doPost({ postData: { contents: JSON.stringify({ op: 'read', secret: 'wrong' }) } }));
+  assert.deepEqual(reply, { ok: false, error: 'secret' });
+});
+
+test('a stranger who knows the username cannot lock the teacher out', async () => {
+  await start();
+  for (let i = 0; i < 6; i++) await api('login', { name: 'ครู', pin: '000001' }, '', randomUUID(), '198.51.100.9');
+  assert.match((await api('login', { name: 'ครู', pin: '000001' }, '', randomUUID(), '198.51.100.9')).error, /15 นาที/);
+  assert.equal((await api('login', { name: 'ครู', pin: '482913' }, '', randomUUID(), '203.0.113.50')).ok, true);
+});
+
+test('wrong PINs from many machines still lock the name', async () => {
+  await start();
+  for (let i = 0; i < 30; i++) await api('login', { name: 'ครู', pin: '000001' }, '', randomUUID(), `192.0.2.${i}`);
+  assert.match((await api('login', { name: 'ครู', pin: '482913' }, '', randomUUID(), '203.0.113.77')).error, /15 นาที/);
+});
+
+test('many correct logins do not lock anyone', async () => {
+  await start();
+  for (let i = 0; i < 40; i++) assert.equal((await api('login', { name: 'ครู', pin: '482913' })).ok, true);
+});
+
+test('a member sees only their own data and nothing else', async () => {
+  const { admin, staff, txn } = await start();
+  await ok('addMembers', { members: [{ name: 'สมมติ สอง', room: 'ป.5/2' }] }, admin);
+  await txn('deposit', '100');
+  await api('addTxn', { type: 'deposit', amount: '777', memberId: 'M002', note: 'ลับ' }, staff);
+  assert.equal((await api('saveMemberLogin', { id: 'M001', pin: '615273' }, staff)).ok, false);
+  await ok('saveMemberLogin', { id: 'M001', pin: '615273' }, admin);
+  await ok('saveMemberLogin', { id: 'M002', pin: '847261' }, admin);
+  const one = (await ok('login', { name: 'M001', pin: '615273' })).token;
+
+  const home = await ok('load', {}, one);
+  assert.equal(home.user.role, 'member');
+  assert.equal(home.member.id, 'M001');
+  assert.equal(home.member.savings, 10000);
+  assert.ok(home.txns.length && home.txns.every((t) => t.memberId === 'M001'));
+  const json = JSON.stringify(home);
+  for (const secret of ['M002', 'สมมติ สอง', '77700', 'ลับ']) assert.ok(!json.includes(secret), secret);
+  assert.deepEqual(Object.keys(home).sort(), ['member', 'today', 'txns', 'user']);
+
+  // ทุกคำสั่งอื่นต้องถูกปฏิเสธ รวมถึงการขอประวัติของสมาชิกอีกคน
+  const allowed = new Set(['login', 'createFirstAdmin', 'logout', 'load']);
+  const actions = ['addTxn', 'closeDay', 'report', 'memberHistory', 'voidTxn', 'reopenDay', 'addMembers',
+    'updateMember', 'listUsers', 'saveUser', 'deleteUser', 'saveMemberLogin'];
+  for (const action of actions) {
+    assert.ok(!allowed.has(action));
+    const res = await api(action, { id: 'M002', memberId: 'M002', month: '2026-12', type: 'deposit', amount: '1', name: 'x', pin: '615273' }, one);
+    assert.equal(res.ok, false, action);
+  }
+  assert.equal((await api('memberHistory', { id: 'M002' }, one)).ok, false);
+  assert.equal(google.rows('รายการเงิน').length, 2);
+
+  // ตั้ง PIN ใหม่ให้สมาชิก เซสชันเดิมใช้ไม่ได้ และเจ้าหน้าที่เขียนทับบัญชีสมาชิกไม่ได้
+  await ok('saveMemberLogin', { id: 'M001', pin: '905817' }, admin);
+  assert.equal((await api('load', {}, one)).ok, false);
+  assert.equal((await api('saveUser', { name: 'M001', pin: '739104', role: 'staff' }, admin)).ok, false);
+});
