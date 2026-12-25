@@ -1,5 +1,5 @@
-// วางลิงก์ Web app จาก Apps Script (ลงท้ายด้วย /exec) ระหว่างเครื่องหมายคำพูด
+// หน้าเว็บส่งคำขอไปที่ Cloudflare Worker บนโดเมนเดียวกัน
 window.WRBL = {
-  apiUrl: '',
+  apiUrl: '/api',
   schoolName: 'สหกรณ์โรงเรียน'
 };

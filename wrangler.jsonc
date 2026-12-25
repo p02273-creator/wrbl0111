@@ -1,6 +1,7 @@
 {
   "name": "wrbl0111",
+  "main": "worker/index.js",
   "compatibility_date": "2026-12-24",
-  "assets": { "directory": "." },
+  "assets": { "directory": ".", "binding": "ASSETS", "run_worker_first": ["/api"] },
   "previews": {}
 }
