@@ -393,8 +393,8 @@
       history);
     try {
       const list = await call('memberHistory', { id: m.id });
-      history.replaceChildren(list.length ? h('ul', { className: 'list' }, list.map((t) => h('li', { className: 'row' },
-        h('span', { className: t.voidedBy ? 'void' : '' }, t.label, h('small', {}, `${thaiDate(t.date)} · ${t.no}`)), h('b', {}, signed(t.cash))))) : h('p', { className: 'hint' }, 'ยังไม่มีรายการ'));
+      history.replaceChildren(list.length ? h('ul', { className: 'list' }, list.map((t) => h('li', {}, h('button', { className: 'row', onclick: () => showTxn(t) },
+        h('span', { className: t.voidedBy ? 'void' : '' }, t.label, h('small', {}, `${thaiDate(t.date)} · ${t.no}`)), h('b', {}, signed(t.cash)))))) : h('p', { className: 'hint' }, 'ยังไม่มีรายการ'));
     } catch (err) { history.replaceChildren(h('p', { className: 'error' }, err.message)); }
   }
 
