@@ -25,8 +25,8 @@ const VOID_LABEL = 'ยกเลิกรายการ';
 const ACTIONS = {
   login: { fn: login, open: true },
   createFirstAdmin: { fn: createFirstAdmin, open: true },
-  logout: { fn: logout },
-  load: { fn: load },
+  logout: { fn: logout, member: true },
+  load: { fn: load, member: true },
   addTxn: { fn: addTxn, write: true },
   closeDay: { fn: closeDay, write: true },
   report: { fn: report },
@@ -37,7 +37,8 @@ const ACTIONS = {
   updateMember: { fn: updateMember, admin: true, write: true },
   listUsers: { fn: (data, ctx) => listUsers(ctx.db.users), admin: true },
   saveUser: { fn: saveUser, admin: true, write: true },
-  deleteUser: { fn: deleteUser, admin: true, write: true }
+  deleteUser: { fn: deleteUser, admin: true, write: true },
+  saveMemberLogin: { fn: saveMemberLogin, admin: true, write: true }
 };
 
 export default {
@@ -93,6 +94,8 @@ async function handle(req, env) {
     const user = db.users.find((u) => u.name === session.name);
     // salt เปลี่ยนทุกครั้งที่ตั้ง PIN ใหม่ การเข้าสู่ระบบเดิมจึงใช้ไม่ได้ทันที
     if (db.revoked || !user || user.salt !== session.salt) fail('กรุณาเข้าสู่ระบบใหม่', 'LOGIN');
+    // บัญชีสมาชิกใช้ได้เฉพาะคำสั่งที่ระบุ member: true ที่เหลือปฏิเสธทั้งหมด
+    if (user.role === 'member' && !action.member) fail('บัญชีสมาชิกดูได้เฉพาะยอดของตัวเอง');
     if (action.admin && user.role !== 'admin') fail('เฉพาะครูผู้ดูแลเท่านั้น');
     // กดซ้ำหรือเน็ตหลุดแล้วส่งใหม่ จะได้ผลเดิม ไม่บันทึกซ้ำ
     if (db.done) return db.done.result;
@@ -165,11 +168,11 @@ async function hashPin(pin, salt) {
   return out;
 }
 
-async function makeUser(name, role, pin) {
+async function makeUser(name, role, pin, memberId) {
   if (!/^\d{6,12}$/.test(pin)) fail('PIN ต้องเป็นตัวเลข 6 ถึง 12 หลัก');
   if (/^(\d)\1+$/.test(pin) || '01234567890123'.includes(pin)) fail('PIN นี้เดาง่ายเกินไป กรุณาเปลี่ยน');
   const salt = crypto.randomUUID();
-  return { name, role, salt, hash: await hashPin(pin, salt) };
+  return { name, role, salt, hash: await hashPin(pin, salt), ...(memberId ? { memberId } : {}) };
 }
 
 const userOp = (user) => ({ op: 'setProp', key: 'user:' + user.name, value: JSON.stringify(user) });
@@ -230,16 +233,28 @@ function logout(data, { ops, session }) {
 }
 
 function listUsers(users) {
-  return users.map((u) => ({ name: u.name, role: u.role }));
+  return users.map((u) => ({ name: u.name, role: u.role, ...(u.memberId ? { memberId: u.memberId } : {}) }));
 }
 
 async function saveUser(data, { db, user, ops }) {
   const name = required(text(data.name, 30), 'กรุณาใส่ชื่อผู้ใช้');
   const role = data.role === 'admin' ? 'admin' : 'staff';
+  if (db.users.some((u) => u.name === name && u.role === 'member')) fail('ชื่อนี้เป็นบัญชีสมาชิก กรุณาใช้ชื่ออื่น');
   if (name === user.name && role !== 'admin') fail('ลดสิทธิ์ของตัวเองไม่ได้');
   const saved = await makeUser(name, role, String(data.pin));
   ops.push(userOp(saved), auditOp(user, 'ตั้งผู้ใช้', name + ' / ' + (role === 'admin' ? 'ครูผู้ดูแล' : 'เจ้าหน้าที่')));
   return listUsers([...db.users.filter((u) => u.name !== name), saved]);
+}
+
+async function saveMemberLogin(data, { db, user, ops }) {
+  const member = findMember(db, data.id);
+  if (!member.active) fail('สมาชิกนี้ปิดบัญชีแล้ว');
+  // ชื่อผู้ใช้ของสมาชิกคือรหัสสมาชิก เช่น M001
+  const old = db.users.find((u) => u.name === member.id);
+  if (old && old.role !== 'member') fail('ชื่อนี้ถูกใช้เป็นบัญชีเจ้าหน้าที่แล้ว');
+  const saved = await makeUser(member.id, 'member', String(data.pin), member.id);
+  ops.push(userOp(saved), auditOp(user, 'ตั้งบัญชีสมาชิก', member.id));
+  return listUsers([...db.users.filter((u) => u.name !== member.id), saved]);
 }
 
 function deleteUser(data, { db, user, ops }) {
@@ -312,7 +327,20 @@ function publicTxn(t) {
 
 const publicMember = ({ row, ...m }) => m;
 
+function memberHome(db, user) {
+  const m = db.members.find((x) => x.id === user.memberId);
+  if (!m || !m.active) fail('ไม่พบบัญชีสมาชิก กรุณาแจ้งครูผู้ดูแล');
+  const own = db.txns.filter((t) => t.memberId === m.id);
+  // ส่งเฉพาะข้อมูลของสมาชิกคนนี้ ไม่ส่งเงินสดรวม รายชื่อสมาชิกอื่น หรือชื่อผู้บันทึก
+  return {
+    user: { name: user.name, role: 'member' }, today: now().date,
+    member: { id: m.id, name: m.name, room: m.room, savings: sum(own, 'savings'), shares: sum(own, 'shares') },
+    txns: own.map(({ by, ...t }) => publicTxn(t)).reverse().slice(0, 100)
+  };
+}
+
 function load(data, { db, user }) {
+  if (user.role === 'member') return memberHome(db, user);
   const today = now().date;
   const byId = new Map(db.members.map((m) => [m.id, m]));
   for (const t of db.txns) {
