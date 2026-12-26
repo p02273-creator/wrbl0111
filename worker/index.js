@@ -6,7 +6,8 @@
 
 const TZ = 'Asia/Bangkok';
 const SESSION_SECONDS = 6 * 60 * 60;
-const MAX_FAILS = 5;
+const MAX_FAILS = 5;       // ต่อชื่อผู้ใช้ต่อเครื่อง (IP)
+const MAX_FAILS_ANY = 30;  // ต่อชื่อผู้ใช้ จากทุกเครื่องรวมกัน
 const MAX_BAHT = 1000000;
 const RETRIES = 5;
 
@@ -47,7 +48,7 @@ export default {
     if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405 });
     let body;
     try {
-      body = { ok: true, data: await handle(await readRequest(request), env) };
+      body = { ok: true, data: await handle(await readRequest(request), env, request.headers.get('CF-Connecting-IP') || 'unknown') };
     } catch (err) {
       if (err.userMessage) body = { ok: false, error: err.userMessage, code: err.code || '' };
       else {
@@ -72,12 +73,12 @@ async function readRequest(request) {
   return req;
 }
 
-async function handle(req, env) {
+async function handle(req, env, ip) {
   const action = Object.hasOwn(ACTIONS, req.action) ? ACTIONS[req.action] : null;
   if (!action) fail('ไม่รู้จักคำสั่งนี้');
   if (!env.APPS_SCRIPT_URL || !env.API_SECRET) fail('ยังไม่ได้เชื่อม Google Sheets กรุณาแจ้งครูผู้ดูแล');
   const data = req.data && typeof req.data === 'object' ? req.data : {};
-  if (action.open) return action.fn(data, env);
+  if (action.open) return action.fn(data, env, ip);
 
   const session = await verifyToken(req.token, env);
   const read = { revokedKey: 'out:' + session.id };
@@ -207,22 +208,25 @@ async function verifyToken(token, env) {
   return saved;
 }
 
+// คนนอกที่รู้แค่ชื่อผู้ใช้ล็อกบัญชีของครูไม่ได้ เพราะนับต่อเครื่องก่อน ส่วนยอดรวมทุกเครื่องมีไว้กันการเดาจากหลายเครื่อง
+const attempts = (name, ip) => [[`${name}|${ip}`, MAX_FAILS], [name, MAX_FAILS_ANY]];
+
 function checkAttempt(db, correct) {
-  if (db.fails >= MAX_FAILS) fail('ใส่รหัสผิดหลายครั้ง กรุณารอ 15 นาที');
+  if (db.locked) fail('ใส่รหัสผิดหลายครั้ง กรุณารอ 15 นาที');
   if (!correct) fail('ชื่อหรือรหัสไม่ถูกต้อง');
 }
 
-async function login(data, env) {
+async function login(data, env, ip) {
   const name = text(data.name, 30);
-  const db = await readDb(env, { attempt: name });
+  const db = await readDb(env, { attempts: attempts(name, ip) });
   const user = db.users.find((u) => u.name === name);
   checkAttempt(db, Boolean(user) && await hashPin(String(data.pin), user.salt) === user.hash);
-  await store(env, { op: 'commit', ops: [{ op: 'cacheDel', key: 'fail:' + name }, auditOp(user, 'เข้าสู่ระบบ', '')] });
+  await store(env, { op: 'commit', ops: [{ op: 'cacheDel', key: `fail:${name}|${ip}` }, { op: 'cacheDel', key: 'fail:' + name }, auditOp(user, 'เข้าสู่ระบบ', '')] });
   return session(user, env);
 }
 
 async function createFirstAdmin(data, env) {
-  const db = await readDb(env, { attempt: '#setup' });
+  const db = await readDb(env, { attempts: [['#setup', MAX_FAILS]] });
   checkAttempt(db, Boolean(db.setupCode) && String(data.code).trim().toUpperCase() === db.setupCode);
   const name = required(text(data.name, 30), 'กรุณาใส่ชื่อผู้ใช้');
   const user = await makeUser(name, 'admin', String(data.pin));
