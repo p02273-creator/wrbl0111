@@ -12,6 +12,16 @@
     { key: 'opening', label: 'เงินสดตั้งต้น', admin: true }
   ];
   const TABS = [['record', 'บันทึก'], ['members', 'สมาชิก'], ['close', 'ปิดยอด'], ['report', 'รายงาน']];
+  // ไอคอนที่คนทั่วไปคุ้นเคย เป็นข้อความคงที่ในโค้ด ไม่ได้มาจากข้อมูลผู้ใช้
+  const svg = (inner) => `<svg viewBox="0 0 24 24" aria-hidden="true">${inner}</svg>`;
+  const ICONS = {
+    record: svg('<circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/>'),
+    members: svg('<circle cx="9" cy="8" r="3"/><path d="M3 19c0-3 3-5 6-5s6 2 6 5"/><circle cx="17" cy="9" r="2.5"/><path d="M16 14c3 0 5 1.5 5 4"/>'),
+    close: svg('<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>'),
+    report: svg('<path d="M5 20V10M12 20V4M19 20v-7"/>'),
+    user: svg('<circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 4-6 8-6s8 2 8 6"/>')
+  };
+  const icon = (key) => h('span', { className: 'ico', innerHTML: ICONS[key] });
 
   let token = readToken();
   let state = null;
@@ -45,7 +55,7 @@
   const thaiDate = (iso, options = { day: 'numeric', month: 'short', year: '2-digit' }) =>
     new Date(iso + 'T12:00:00').toLocaleDateString('th-TH', options);
   const isAdmin = () => state.user.role === 'admin';
-  const field = (label, input) => h('label', {}, label, input);
+  const field = (label, input, ...extra) => h('label', {}, label, input, ...extra);
   const cleanAmount = (value) => value.replace(/,/g, '').trim();
   const validAmount = (value) => /^\d+(\.\d{1,2})?$/.test(cleanAmount(value));
   const toSatang = (value) => Math.round(Number(cleanAmount(value)) * 100);
@@ -90,17 +100,43 @@
     }
   }
 
-  function form(children, submitLabel, onSubmit) {
+  function form(children, submitLabel, onSubmit, style = 'primary') {
     const error = h('p', { className: 'error', role: 'alert' });
-    const button = h('button', { className: 'primary' }, submitLabel);
+    const button = h('button', { className: style }, submitLabel);
     return h('form', { noValidate: true, onsubmit: (e) => { e.preventDefault(); if (!button.disabled) busy(button, error, onSubmit); } }, children, error, button);
   }
 
-  function openDialog(title, ...children) {
+  function openDialogWith(options, title, ...children) {
     const dialog = $('dialog');
     dialog.replaceChildren(h('section', {}, h('h2', {}, title), ...children,
-      h('button', { type: 'button', onclick: () => dialog.close() }, 'ปิด')));
+      h('button', { type: 'button', onclick: () => dialog.close() }, options.back || 'ปิด')));
     if (!dialog.open) dialog.showModal();
+  }
+
+  function openDialog(title, ...children) { openDialogWith({}, title, ...children); }
+
+  // กรอบโครงที่หน้าตาเหมือนเนื้อหาจริง ใช้แทนข้อความ "กำลังโหลด"
+  function skeleton(rows = 4) {
+    return h('div', { className: 'skeleton', 'aria-busy': 'true', 'aria-label': 'กำลังโหลด' },
+      Array.from({ length: rows }, (_, i) => h('span', { className: 'sk sk-line' + (i === rows - 1 ? ' short' : '') })));
+  }
+
+  function emptyState(text, actionLabel, onAction) {
+    return h('div', { className: 'empty' }, h('p', {}, text), actionLabel && h('button', { className: 'primary', onclick: onAction }, actionLabel));
+  }
+
+  function retryBox(message, onRetry) {
+    return h('div', { className: 'retry', role: 'alert' }, h('p', { className: 'error' }, message), h('button', { onclick: onRetry }, 'ลองอีกครั้ง'));
+  }
+
+  // ใช้หลังเซิร์ฟเวอร์ยืนยันว่าบันทึกแล้วเท่านั้น หน้าจอจึงเปลี่ยนทันที แล้วโหลดยอดจริงมาทับอีกครั้งเพื่อความถูกต้อง
+  function applySaved(t) {
+    state.cash += t.cash;
+    if (t.voids) { const old = state.todayTxns.find((x) => x.no === t.voids); if (old) old.voidedBy = t.no; }
+    if (t.date === state.today) state.todayTxns.unshift({ ...t });
+    const m = state.members.find((x) => x.id === t.memberId);
+    if (m && t.savingsAfter !== undefined) { m.savings = t.savingsAfter; m.shares = t.sharesAfter; }
+    render();
   }
 
   async function refresh() {
@@ -148,7 +184,7 @@
   function renderMember() {
     const m = state.member;
     $('top').replaceChildren(
-      h('div', { className: 'bar' }, h('h1', {}, config.schoolName), h('button', { onclick: showAccount }, m.name)),
+      h('div', { className: 'bar' }, h('h1', {}, config.schoolName), h('button', { onclick: showAccount, 'aria-label': 'บัญชีของฉัน' }, icon('user'), m.name)),
       h('div', { className: 'cash' }, `${m.room} · ${m.id}`, h('strong', {}, 'เงินฝาก ' + baht(m.savings)), 'หุ้น ' + baht(m.shares)));
     $('tabs').hidden = true;
     $('main').replaceChildren(h('section', {}, h('h2', {}, 'รายการของฉัน'),
@@ -160,13 +196,13 @@
     if (state.user.role === 'member') return renderMember();
     $('top').replaceChildren(
       h('div', { className: 'bar' }, h('h1', {}, config.schoolName),
-        h('button', { onclick: showAccount }, state.user.name)),
+        h('button', { onclick: showAccount, 'aria-label': 'บัญชีของฉัน' }, icon('user'), state.user.name)),
       h('div', { className: 'cash' }, 'เงินสดที่ควรมีตอนนี้', h('strong', {}, baht(state.cash)),
         thaiDate(state.today, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })));
     $('tabs').hidden = false;
     $('tabs').replaceChildren(...TABS.map(([key, label]) => h('button', {
       onclick: () => { tab = key; render(); scrollTo(0, 0); }, ...(tab === key ? { 'aria-current': 'page' } : {})
-    }, label)));
+    }, icon(key), label)));
     $('main').replaceChildren(...{ record: recordView, members: membersView, close: closeView, report: reportView }[tab]());
   }
 
@@ -214,20 +250,37 @@
   function recordView() {
     if (state.closed) return [closedNotice(), todaySection()];
     const type = TYPES.find((t) => t.key === draft.type);
-    const amount = h('input', { id: 'amount', className: 'money', inputMode: 'decimal', autocomplete: 'off', placeholder: '0', value: draft.amount, oninput: () => { draft.amount = amount.value; } });
-    const note = h('input', { id: 'note', maxLength: 100, value: draft.note, autocomplete: 'off', oninput: () => { draft.note = note.value; } });
+    const amount = h('input', { id: 'amount', className: 'money', inputMode: 'decimal', autocomplete: 'off', placeholder: '0', value: draft.amount, oninput: () => { draft.amount = amount.value; checkAmount(); }, onblur: () => checkAmount() });
+    const amountMsg = h('small', { className: 'field-msg', 'aria-live': 'polite' });
+    // ตรวจทันทีระหว่างพิมพ์ ส่วนเซิร์ฟเวอร์ยังตรวจซ้ำทุกครั้งตอนบันทึก
+    function checkAmount() {
+      const v = amount.value.trim();
+      let msg = '';
+      if (v && !validAmount(v)) msg = 'ใส่เป็นตัวเลข เช่น 50 หรือ 50.25';
+      else if (v && !toSatang(v)) msg = 'จำนวนเงินต้องมากกว่า 0';
+      else if (v) {
+        const m = state.members.find((x) => x.id === draft.memberId);
+        if (m && draft.type === 'withdraw' && toSatang(v) > m.savings) msg = `เกินเงินฝากที่มี (${baht(m.savings)})`;
+        if (m && draft.type === 'refundShare' && toSatang(v) > m.shares) msg = `เกินหุ้นที่มี (${baht(m.shares)})`;
+      }
+      amountMsg.textContent = msg;
+      amount.setAttribute('aria-invalid', String(Boolean(msg)));
+    }
+    const note = h('input', { id: 'note', maxLength: 100, value: draft.note, autocomplete: 'off', placeholder: type.member || type.admin ? '' : 'เช่น ค่าถุงพลาสติก', oninput: () => { draft.note = note.value; } });
     return [form([
       h('div', { className: 'types', role: 'group', 'aria-label': 'ประเภทรายการ' },
         TYPES.filter((t) => !t.admin || (isAdmin() && state.cash === 0)).map((t) => h('button', {
           type: 'button', 'aria-pressed': String(t.key === draft.type), onclick: () => { draft.type = t.key; render(); }
         }, t.label))),
       type.member && memberPicker(),
-      field('จำนวนเงิน (บาท)', amount),
+      field('จำนวนเงิน (บาท)', amount, amountMsg),
       h('div', { className: 'quick' }, [10, 20, 50, 100].map((n) => h('button', {
-        type: 'button', onclick: () => { amount.value = draft.amount = String(n); }
+        type: 'button', onclick: () => { amount.value = draft.amount = String(n); checkAmount(); }
       }, String(n)))),
-      field(type.member || type.admin ? 'หมายเหตุ (ไม่ใส่ก็ได้)' : 'เป็นค่าอะไร', note)
-    ], 'ตรวจก่อนบันทึก', async () => confirmTxn(type)), todaySection()];
+      type.member || type.admin
+        ? h('details', { open: Boolean(draft.note) }, h('summary', {}, 'เพิ่มหมายเหตุ (ไม่ใส่ก็ได้)'), field('หมายเหตุ', note))
+        : field('เป็นค่าอะไร', note)
+    ], 'ดูสรุปก่อนบันทึก', async () => confirmTxn(type)), todaySection()];
   }
 
   function confirmTxn(type) {
@@ -236,11 +289,12 @@
     if (!validAmount(draft.amount) || !toSatang(draft.amount)) throw new Error('กรุณาใส่จำนวนเงินให้ถูกต้อง');
     if (!type.member && !type.admin && !draft.note.trim()) throw new Error('กรุณาเขียนว่าเป็นค่าอะไร');
     const data = { type: type.key, memberId: member ? member.id : '', amount: cleanAmount(draft.amount), note: draft.note.trim() };
-    openDialog(type.label, h('p', { className: 'big' }, baht(toSatang(data.amount))),
+    openDialogWith({ back: 'กลับไปแก้ไข' }, type.label, h('p', { className: 'big' }, baht(toSatang(data.amount))),
       member && h('p', {}, `${member.name} ${member.room}`), data.note && h('p', {}, data.note),
       form([], 'บันทึก', async () => {
         const saved = await call('addTxn', data);
         draft = { ...emptyDraft(), type: type.key };
+        applySaved(saved);
         showReceipt(saved);
         await reload();
       }));
@@ -275,19 +329,22 @@
 
   function showTxn(t) {
     const canVoid = isAdmin() && !t.voids && !t.voidedBy && !state.closed;
-    const reason = h('input', { id: 'void-reason', maxLength: 100, autocomplete: 'off' });
+    const reason = h('input', { id: 'void-reason', maxLength: 100, autocomplete: 'off', placeholder: 'เช่น ใส่จำนวนเงินผิด' });
     openDialog(`${t.label} เลขที่ ${t.no}`, h('p', { className: 'big' }, baht(t.amount)),
       receiptLines(t).map((line) => h('p', {}, line)),
       canVoid && h('details', {}, h('summary', { className: 'danger' }, 'ยกเลิกรายการนี้'),
+        h('p', { className: 'hint' }, 'ระบบไม่ลบรายการเดิม แต่จะบันทึกรายการกลับยอดให้ พร้อมเหตุผล'),
         form([field('เหตุผล', reason)], 'ยืนยันยกเลิก', async () => {
           const saved = await call('voidTxn', { no: t.no, reason: reason.value });
+          applySaved(saved);
           showReceipt(saved);
           await reload();
-        })));
+        }, 'destructive')));
   }
 
   function todaySection() {
-    return h('section', {}, h('h2', {}, 'รายการวันนี้'), txnList(state.todayTxns, 'ยังไม่มีรายการ'));
+    return h('section', {}, h('h2', {}, 'รายการวันนี้'),
+      state.todayTxns.length ? txnList(state.todayTxns) : emptyState('ยังไม่มีรายการวันนี้ เลือกประเภทด้านบน ใส่จำนวนเงิน แล้วกดดูสรุปก่อนบันทึก'));
   }
 
   /* ---------- สมาชิก ---------- */
@@ -302,8 +359,8 @@
     }
     update();
     return [h('section', {}, h('h2', {}, `สมาชิก ${state.members.filter((m) => m.active).length} คน`),
-      isAdmin() && h('button', { onclick: showAddMembers }, 'เพิ่มสมาชิก'),
-      state.members.length ? field('ค้นหา', search) : h('p', { className: 'hint' }, 'ยังไม่มีสมาชิก'), list)];
+      isAdmin() && state.members.length > 0 && h('button', { onclick: showAddMembers }, '+ เพิ่มสมาชิก'),
+      state.members.length ? field('ค้นหา', search) : emptyState('ยังไม่มีสมาชิก', isAdmin() && 'เพิ่มสมาชิกคนแรก', showAddMembers), list)];
   }
 
   function showAddMembers() {
@@ -319,7 +376,7 @@
   }
 
   async function showMember(m) {
-    const history = h('div', {}, h('p', { className: 'hint' }, 'กำลังโหลดรายการ'));
+    const history = h('div', {}, skeleton(3));
     const name = h('input', { id: 'edit-name', value: m.name, maxLength: 60 });
     const room = h('input', { id: 'edit-room', value: m.room, maxLength: 20 });
     const status = h('select', { id: 'edit-status' }, h('option', { value: 'on' }, 'ใช้งาน'), h('option', { value: 'off' }, 'ปิดบัญชี'));
@@ -367,9 +424,18 @@
     return [
       state.closed ? closedNotice() : h('section', {}, h('h2', {}, 'นับเงินก่อนเลิกงาน'),
         form([field('เงินสดที่นับได้จริง (บาท)', counted), result, noteField], 'ปิดยอดวันนี้', async () => {
-          await call('closeDay', { counted: counted.value, note: note.value });
-          toast('ปิดยอดแล้ว');
-          await reload();
+          if (!validAmount(counted.value)) throw new Error('กรุณาใส่จำนวนเงินที่นับได้ เป็นตัวเลข');
+          const diff = toSatang(counted.value) - state.cash;
+          if (diff && !note.value.trim()) throw new Error('เงินไม่ตรง กรุณาเขียนสาเหตุก่อนปิดยอด');
+          openDialogWith({ back: 'กลับไปนับใหม่' }, 'ปิดยอดวันนี้?', h('p', { className: 'big' }, baht(toSatang(counted.value))),
+            h('p', {}, diff ? `เงิน${diff > 0 ? 'เกิน' : 'ขาด'} ${baht(Math.abs(diff))}` : 'เงินตรงกับระบบ'),
+            h('p', { className: 'hint' }, 'หลังปิดยอดจะบันทึกเพิ่มไม่ได้ จนกว่าจะเปิดวันอีกครั้ง'),
+            form([], 'ยืนยันปิดยอด', async () => {
+              await call('closeDay', { counted: counted.value, note: note.value });
+              $('dialog').close();
+              toast('ปิดยอดแล้ว');
+              await reload();
+            }));
         })),
       h('section', {}, h('h2', {}, 'ปิดยอดที่ผ่านมา'), closingList(state.closings))
     ];
@@ -390,9 +456,9 @@
     let latest = 0;
     async function loadReport() {
       const turn = ++latest;
-      out.replaceChildren(h('p', { className: 'hint' }, 'กำลังรวมยอด'));
+      out.replaceChildren(skeleton(6));
       let content;
-      try { content = reportSection(await call('report', { month: month.value })); } catch (err) { content = h('p', { className: 'error' }, err.message); }
+      try { content = reportSection(await call('report', { month: month.value })); } catch (err) { content = retryBox(err.message, loadReport); }
       if (turn === latest) out.replaceChildren(content);
     }
     loadReport();
@@ -426,7 +492,7 @@
   }
 
   async function showUsers() {
-    const list = h('ul', { className: 'list' }, h('li', { className: 'hint' }, 'กำลังโหลด'));
+    const list = h('ul', { className: 'list' }, h('li', {}, skeleton(3)));
     const error = h('p', { className: 'error' });
     const name = h('input', { id: 'user-name', autocomplete: 'off', maxLength: 30 });
     const pin = pinInput('user-pin', 'new-password');
@@ -446,23 +512,36 @@
         memberPin.value = '';
         toast('ตั้งบัญชีสมาชิกแล้ว');
       })];
-    openDialog('ผู้ใช้', list, error, h('h2', {}, 'เพิ่ม หรือตั้ง PIN ใหม่'),
-      form([field('ชื่อผู้ใช้', name), field('PIN ตัวเลข 6 หลักขึ้นไป', pin), field('สิทธิ์', role)], 'บันทึกผู้ใช้', async () => {
+    const staffForm = form([field('ชื่อผู้ใช้', name), field('PIN ตัวเลข 6 หลักขึ้นไป', pin), field('สิทธิ์', role)], 'บันทึกผู้ใช้', async () => {
         const self = name.value.trim() === state.user.name;
         draw(await call('saveUser', { name: name.value, pin: pin.value, role: role.value }));
         name.value = pin.value = '';
         toast(self ? 'เปลี่ยน PIN แล้ว กรุณาเข้าสู่ระบบใหม่' : 'บันทึกผู้ใช้แล้ว');
-      }), ...memberForm);
+      });
+    openDialog('ผู้ใช้', list, error,
+      h('details', {}, h('summary', {}, 'เพิ่มผู้ใช้ หรือตั้ง PIN ใหม่'), staffForm),
+      h('details', {}, h('summary', {}, 'บัญชีสมาชิก (ดูยอดตัวเอง)'), ...memberForm.slice(1)));
     try { draw(await call('listUsers')); } catch (err) { error.textContent = err.message; }
   }
 
   /* ---------- เริ่ม ---------- */
 
+  function showLoadFailed(message, retry) {
+    showSignedOut(retryBox(message, retry), h('button', { className: 'link', onclick: () => { saveToken(''); showLogin(); } }, 'เข้าสู่ระบบใหม่'));
+  }
+
+  // แตะนอกกล่องเพื่อปิด
+  $('dialog').addEventListener('click', (e) => { if (e.target === $('dialog')) $('dialog').close(); });
+
   if (!config.apiUrl && !config.send) {
     showSignedOut(h('section', {}, h('h2', {}, 'ยังไม่ได้เชื่อม Google Sheets'),
       h('p', {}, 'ทำตามขั้นตอนในไฟล์ README.md แล้ววางลิงก์ Apps Script ในไฟล์ config.js')));
   } else if (token) {
-    refresh().catch((err) => { if (token) showLogin(err.message); });
+    const start = () => {
+      showSignedOut(skeleton(5));
+      refresh().catch((err) => { if (token) showLoadFailed(err.message, start); });
+    };
+    start();
   } else {
     showLogin();
   }
