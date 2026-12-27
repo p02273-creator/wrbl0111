@@ -310,3 +310,108 @@ test('a member account can also be given staff permissions, and keeps them after
   assert.equal((await api('addTxn', { type: 'deposit', amount: '5', memberId: 'M001' }, seller)).ok, true);
   assert.equal((await api('addTxn', { type: 'withdraw', amount: '1', memberId: 'M001' }, seller)).ok, false);
 });
+
+// สร้างผู้ใช้ที่มีสิทธิ์ตามรายการที่ระบุ แล้วคืนโทเคนกับฟังก์ชันเปลี่ยนสิทธิ์
+async function userWith(admin, name, perms) {
+  await ok('saveUser', { name, pin: '264813' }, admin);
+  const set = (list) => ok('setPermissions', { name, groupId: '', perms: list }, admin);
+  await set(perms);
+  return { token: (await ok('login', { name, pin: '264813' })).token, set };
+}
+
+test('what a screen shows depends on its own permission', async () => {
+  const { admin, staff, txn } = await start();
+  await txn('deposit', '100');
+  const v = await userWith(admin, 'viewer', ['txn.viewToday']);
+  let view = await ok('load', {}, v.token);
+  assert.equal(view.todayTxns.length, 1);
+  assert.equal(view.cash, null);
+  assert.deepEqual(view.members, []);
+  assert.deepEqual(view.closings, []);
+  await v.set([]);
+  assert.deepEqual((await ok('load', {}, v.token)).user.perms, []);
+
+  await v.set(['cash.view']);
+  view = await ok('load', {}, v.token);
+  assert.equal(view.cash, 10000);
+  assert.equal(view.todayTxns.length, 0);
+
+  await ok('closeDay', { counted: '99', note: 'ทอนผิด' }, staff);
+  assert.deepEqual((await ok('load', {}, v.token)).closed, { date: (await ok('load', {}, admin)).today, closed: true });
+  await v.set(['closings.view']);
+  view = await ok('load', {}, v.token);
+  assert.equal(view.closed.counted, 9900);
+  assert.equal(view.closings.length, 1);
+  assert.equal(view.cash, null);
+});
+
+test('closing the day brings the cash figure with it', async () => {
+  const { admin } = await start();
+  const c = await userWith(admin, 'closer', ['day.close']);
+  const view = await ok('load', {}, c.token);
+  assert.equal(view.cash, 0);
+  assert.deepEqual(view.user.perms.sort(), ['cash.view', 'closings.view', 'day.close']);
+  assert.equal((await api('report', { month: '2026-12' }, c.token)).ok, false);
+  const r = await userWith(admin, 'reader', ['report.view']);
+  assert.equal((await api('report', { month: '2026-12' }, r.token)).ok, true);
+  assert.equal((await api('closeDay', { counted: '0' }, r.token)).ok, false);
+});
+
+test('member permissions are separate: view, history, add, edit', async () => {
+  const { admin, txn } = await start();
+  await txn('deposit', '100');
+  const u = await userWith(admin, 'lister', ['members.view']);
+  assert.equal((await ok('load', {}, u.token)).members.length, 1);
+  assert.equal((await api('memberHistory', { id: 'M001' }, u.token)).ok, false);
+  await u.set(['members.history']);
+  assert.equal((await api('memberHistory', { id: 'M001' }, u.token)).ok, true);
+  assert.equal((await ok('load', {}, u.token)).members.length, 0);
+  await u.set(['members.add']);
+  assert.equal((await api('addMembers', { members: [{ name: 'ใหม่', room: 'ป.4/1' }] }, u.token)).ok, true);
+  assert.equal((await api('updateMember', { id: 'M001', name: 'แก้', room: 'ป.5/1', active: true }, u.token)).ok, false);
+  await u.set(['members.edit']);
+  assert.equal((await api('updateMember', { id: 'M001', name: 'แก้', room: 'ป.5/1', active: true }, u.token)).ok, true);
+  assert.equal((await api('addMembers', { members: [{ name: 'อีกคน', room: 'ป.4/1' }] }, u.token)).ok, false);
+});
+
+test('a member can only see what their own permissions allow', async () => {
+  const { admin, txn } = await start();
+  const made = await ok('createMemberAccounts', {}, admin);
+  await txn('deposit', '100');
+  let { token } = await ok('login', { name: 'M001', pin: made.accounts[0].pin });
+  let home = await ok('load', {}, token);
+  assert.equal(home.member.savings, 10000);
+  assert.equal(home.txns.length, 1);
+  assert.deepEqual(home.user.perms.sort(), ['self.balance', 'self.history', 'self.pin']);
+
+  const set = (perms) => ok('setPermissions', { name: 'M001', groupId: '', perms }, admin);
+  await set(['self.history']);
+  home = await ok('load', {}, token);
+  assert.equal(home.member.savings, undefined);
+  assert.equal(home.txns.length, 1);
+  assert.equal((await api('memberHistory', { id: 'M001' }, token)).ok, true);
+  await set(['self.balance']);
+  home = await ok('load', {}, token);
+  assert.equal(home.member.savings, 10000);
+  assert.deepEqual(home.txns, []);
+  assert.equal((await api('memberHistory', { id: 'M001' }, token)).ok, false);
+  await set([]);
+  home = await ok('load', {}, token);
+  assert.deepEqual(Object.keys(home.member).sort(), ['id', 'name', 'room']);
+
+  // เปลี่ยน PIN ครั้งแรกทำได้เสมอ หลังจากนั้นต้องมีสิทธิ์
+  await ok('changePin', { current: made.accounts[0].pin, pin: '654218' }, token);
+  token = (await ok('login', { name: 'M001', pin: '654218' })).token;
+  assert.equal((await api('changePin', { current: '654218', pin: '812643' }, token)).ok, false);
+  await set(['self.pin']);
+  assert.equal((await api('changePin', { current: '654218', pin: '812643' }, token)).ok, true);
+});
+
+test('the catalog lists every permission once, in groups', async () => {
+  const { admin } = await start();
+  const { catalog } = await ok('listGroups', {}, admin);
+  const keys = catalog.map((p) => p.key);
+  assert.equal(new Set(keys).size, keys.length);
+  for (const k of ['txn.viewToday', 'cash.view', 'closings.view', 'members.history', 'members.add', 'members.edit', 'report.view', 'self.balance', 'self.history', 'self.pin', 'users.manage']) assert.ok(keys.includes(k), k);
+  assert.ok(catalog.every((p) => p.label && p.area));
+});

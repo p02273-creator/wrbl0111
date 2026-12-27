@@ -32,17 +32,30 @@ const CATALOG = [
   { key: 'txn.income', label: 'รายรับอื่น', area: 'บันทึกรายการ' },
   { key: 'txn.expense', label: 'รายจ่าย', area: 'บันทึกรายการ' },
   { key: 'txn.opening', label: 'ตั้งเงินสดตั้งต้น', area: 'บันทึกรายการ' },
-  { key: 'txn.void', label: 'ยกเลิกรายการ', area: 'แก้ไขรายการ' },
-  { key: 'day.close', label: 'ปิดยอดประจำวัน (และเห็นยอดเงินสดที่ควรมี)', area: 'ปิดยอด' },
-  { key: 'day.reopen', label: 'เปิดวันอีกครั้ง', area: 'ปิดยอด' },
+  { key: 'txn.viewToday', label: 'ดูรายการของวันนี้', area: 'รายการ' },
+  { key: 'txn.void', label: 'ยกเลิกรายการ', area: 'รายการ' },
+  { key: 'day.close', label: 'ปิดยอดประจำวัน (รวมสิทธิ์เห็นยอดเงินสดและประวัติปิดยอด)', area: 'ปิดยอดและเงินสด' },
+  { key: 'day.reopen', label: 'เปิดวันอีกครั้ง (รวมสิทธิ์ดูประวัติปิดยอด)', area: 'ปิดยอดและเงินสด' },
+  { key: 'cash.view', label: 'เห็นยอดเงินสดที่ควรมีในระบบ', area: 'ปิดยอดและเงินสด' },
+  { key: 'closings.view', label: 'ดูประวัติการปิดยอดและผลต่าง', area: 'ปิดยอดและเงินสด' },
   { key: 'members.view', label: 'ดูรายชื่อและยอดของสมาชิกทุกคน', area: 'สมาชิก' },
-  { key: 'members.manage', label: 'เพิ่มและแก้ไขสมาชิก', area: 'สมาชิก' },
-  { key: 'report.view', label: 'ดูรายงาน', area: 'รายงาน' },
-  { key: 'users.manage', label: 'จัดการผู้ใช้ กลุ่มสิทธิ์ และบัญชีสมาชิก', area: 'ผู้ดูแลระบบ' }
+  { key: 'members.history', label: 'ดูประวัติรายการของสมาชิกแต่ละคน', area: 'สมาชิก' },
+  { key: 'members.add', label: 'เพิ่มสมาชิก', area: 'สมาชิก' },
+  { key: 'members.edit', label: 'แก้ไขข้อมูลและปิดบัญชีสมาชิก', area: 'สมาชิก' },
+  { key: 'report.view', label: 'ดูรายงานสรุปรายเดือน', area: 'รายงาน' },
+  { key: 'self.balance', label: 'ดูยอดเงินฝากและหุ้นของตัวเอง', area: 'บัญชีของตัวเอง' },
+  { key: 'self.history', label: 'ดูรายการของตัวเอง', area: 'บัญชีของตัวเอง' },
+  { key: 'self.pin', label: 'เปลี่ยน PIN ของตัวเอง', area: 'บัญชีของตัวเอง' },
+  { key: 'users.manage', label: 'เมนูสมาชิกและสิทธิ์: จัดการผู้ใช้ กลุ่มสิทธิ์ และบัญชีสมาชิก (เทียบเท่าผู้ดูแลระบบ)', area: 'ผู้ดูแลระบบ' }
 ];
 const ALL_PERMS = CATALOG.map((p) => p.key);
-// บัญชี "เจ้าหน้าที่" เดิมที่ยังไม่เคยตั้งสิทธิ์ใหม่ จะได้สิทธิ์เท่าที่เคยมี
-const STAFF_DEFAULT = ['txn.deposit', 'txn.withdraw', 'txn.buyShare', 'txn.refundShare', 'txn.income', 'txn.expense', 'day.close', 'members.view', 'report.view'];
+// สิทธิ์เริ่มต้นของบัญชีสมาชิก และของบัญชี "เจ้าหน้าที่" เดิมที่ยังไม่เคยตั้งสิทธิ์ใหม่ (ให้เท่าที่เคยมี)
+const SELF_DEFAULT = ['self.balance', 'self.history', 'self.pin'];
+const STAFF_DEFAULT = ['txn.deposit', 'txn.withdraw', 'txn.buyShare', 'txn.refundShare', 'txn.income', 'txn.expense', 'txn.viewToday',
+  'day.close', 'members.view', 'members.history', 'report.view', 'self.pin'];
+// สิทธิ์ที่ต้องมีคู่กัน เพราะหน้าจอทำงานไม่ได้ถ้าขาด เช่น ปิดยอดต้องเห็นยอดเงินสดที่ควรมี
+const IMPLIES = { 'day.close': ['cash.view', 'closings.view'], 'day.reopen': ['closings.view'], 'members.manage': ['members.add', 'members.edit'] };
+const isSelf = (p) => p.startsWith('self.');
 const NO_PERM = 'คุณไม่มีสิทธิ์ทำรายการนี้ กรุณาแจ้งผู้ดูแลระบบ';
 const cleanPerms = (list) => [...new Set((Array.isArray(list) ? list : []).filter((p) => ALL_PERMS.includes(p)))];
 
@@ -52,16 +65,16 @@ const ACTIONS = {
   createFirstAdmin: { fn: createFirstAdmin, open: true },
   logout: { fn: logout, self: true },
   load: { fn: load, self: true },
-  changePin: { fn: changePin, self: true, write: true },
+  changePin: { fn: changePin, write: true, allow: (data, { user, perms }) => perms.has('self.pin') || Boolean(user.mustChange) },
   addTxn: { fn: addTxn, write: true, allow: (data, { perms }) => Object.hasOwn(TYPES, data.type) && perms.has('txn.' + data.type) },
   closeDay: { fn: closeDay, perm: 'day.close', write: true },
   report: { fn: report, perm: 'report.view' },
   // สมาชิกดูประวัติของตัวเองได้เสมอ ของคนอื่นต้องมีสิทธิ์ดูสมาชิก
-  memberHistory: { fn: memberHistory, allow: (data, { user, perms }) => perms.has('members.view') || (Boolean(user.memberId) && String(data.id) === user.memberId) },
+  memberHistory: { fn: memberHistory, allow: (data, { user, perms }) => perms.has('members.history') || (Boolean(user.memberId) && String(data.id) === user.memberId && perms.has('self.history')) },
   voidTxn: { fn: voidTxn, perm: 'txn.void', write: true },
   reopenDay: { fn: reopenDay, perm: 'day.reopen', write: true },
-  addMembers: { fn: addMembers, perm: 'members.manage', write: true },
-  updateMember: { fn: updateMember, perm: 'members.manage', write: true },
+  addMembers: { fn: addMembers, perm: 'members.add', write: true },
+  updateMember: { fn: updateMember, perm: 'members.edit', write: true },
   listUsers: { fn: (data, ctx) => listUsers(ctx.db.users), perm: 'users.manage' },
   saveUser: { fn: saveUser, perm: 'users.manage', write: true },
   deleteUser: { fn: deleteUser, perm: 'users.manage', write: true },
@@ -276,20 +289,25 @@ function logout(data, { ops, session }) {
   return true;
 }
 
+/** สิทธิ์ที่ตั้งไว้รายคน ถ้ายังไม่เคยตั้ง ให้ใช้ค่าเริ่มต้นตามประเภทบัญชีเดิม */
+function ownPerms(u) {
+  if (Array.isArray(u.perms)) return u.perms;
+  if (u.role === 'staff' && !u.groupId) return STAFF_DEFAULT;
+  if (u.role === 'member') return SELF_DEFAULT;
+  return [];
+}
+
 function listUsers(users) {
-  return users.map((u) => ({
-    name: u.name, role: u.role, memberId: u.memberId || '', groupId: u.groupId || '',
-    perms: Array.isArray(u.perms) ? u.perms : (u.role === 'staff' && !u.groupId ? STAFF_DEFAULT : [])
-  }));
+  return users.map((u) => ({ name: u.name, role: u.role, memberId: u.memberId || '', groupId: u.groupId || '', perms: u.role === 'admin' ? [] : ownPerms(u) }));
 }
 
 /** สิทธิ์จริงของผู้ใช้ = สิทธิ์จากกลุ่ม + สิทธิ์ที่ตั้งให้รายคน ส่วนผู้ดูแลระบบได้ทุกสิทธิ์เสมอ */
 function permsOf(user, db) {
   if (user.role === 'admin') return new Set(ALL_PERMS);
-  const set = new Set(Array.isArray(user.perms) ? user.perms : []);
+  const set = new Set(ownPerms(user));
   const group = db.groups.find((g) => g.id === user.groupId);
   if (group) for (const p of group.perms || []) set.add(p);
-  if (user.role === 'staff' && !user.groupId && !Array.isArray(user.perms)) for (const p of STAFF_DEFAULT) set.add(p);
+  for (const [p, more] of Object.entries(IMPLIES)) if (set.has(p)) for (const m of more) set.add(m);
   return new Set([...set].filter((p) => ALL_PERMS.includes(p)));
 }
 
@@ -313,8 +331,8 @@ async function saveUser(data, { db, user, ops }) {
   const groupId = data.groupId !== undefined ? checkGroupId(db, data.groupId) : (old && old.groupId) || '';
   let perms;
   if (data.perms !== undefined) perms = cleanPerms(data.perms);
-  else if (old) perms = Array.isArray(old.perms) ? old.perms : (old.role === 'staff' && !old.groupId ? STAFF_DEFAULT : undefined);
-  else if (legacyStaff) perms = STAFF_DEFAULT;
+  else if (old) perms = ownPerms(old);
+  else perms = legacyStaff ? STAFF_DEFAULT : ['self.pin'];
   if (!isAdmin(user) && ((perms || []).includes('users.manage') || groupGrantsUsers(db, groupId))) fail(NO_PERM);
   const saved = await makeUser(name, role, String(data.pin), { groupId, perms });
   ops.push(userOp(saved), auditOp(user, 'ตั้งผู้ใช้', name + (role === 'admin' ? ' / ผู้ดูแลระบบ' : '')));
@@ -379,7 +397,7 @@ async function createMemberAccounts(data, { db, user, ops }) {
   const accounts = [];
   for (const m of missing) {
     const pin = randomPin();
-    ops.push(userOp(await makeUser(m.id, 'member', pin, { memberId: m.id, mustChange: true })));
+    ops.push(userOp(await makeUser(m.id, 'member', pin, { memberId: m.id, perms: SELF_DEFAULT, mustChange: true })));
     accounts.push({ id: m.id, name: m.name, room: m.room, pin });
   }
   ops.push(auditOp(user, 'สร้างบัญชีสมาชิก', accounts.length + ' คน'));
@@ -400,7 +418,7 @@ async function saveMemberLogin(data, { db, user, ops }) {
   // ชื่อผู้ใช้ของสมาชิกคือรหัสสมาชิก เช่น M001
   const old = db.users.find((u) => u.name === member.id);
   if (old && old.role !== 'member') fail('ชื่อนี้ถูกใช้เป็นบัญชีเจ้าหน้าที่แล้ว');
-  const saved = await makeUser(member.id, 'member', String(data.pin), { memberId: member.id, groupId: old && old.groupId, perms: old && old.perms, mustChange: true });
+  const saved = await makeUser(member.id, 'member', String(data.pin), { memberId: member.id, groupId: old && old.groupId, perms: old ? old.perms : SELF_DEFAULT, mustChange: true });
   ops.push(userOp(saved), auditOp(user, 'ตั้งบัญชีสมาชิก', member.id));
   return listUsers([...db.users.filter((u) => u.name !== member.id), saved]);
 }
@@ -482,16 +500,18 @@ function memberHome(db, user, perms) {
   const m = db.members.find((x) => x.id === user.memberId);
   if (!m || !m.active) fail('ไม่พบบัญชีสมาชิก กรุณาแจ้งผู้ดูแลระบบ');
   const own = db.txns.filter((t) => t.memberId === m.id);
-  // ส่งเฉพาะข้อมูลของสมาชิกคนนี้ ไม่ส่งเงินสดรวม รายชื่อสมาชิกอื่น หรือชื่อผู้บันทึก
+  // ส่งเฉพาะข้อมูลของสมาชิกคนนี้ ไม่ส่งเงินสดรวม รายชื่อสมาชิกอื่น หรือชื่อผู้บันทึก และตามสิทธิ์ที่ได้รับ
   return {
     user: identity(user, perms), today: now().date,
-    member: { id: m.id, name: m.name, room: m.room, savings: sum(own, 'savings'), shares: sum(own, 'shares') },
-    txns: own.map(({ by, ...t }) => publicTxn(t)).reverse().slice(0, 100)
+    member: perms.has('self.balance')
+      ? { id: m.id, name: m.name, room: m.room, savings: sum(own, 'savings'), shares: sum(own, 'shares') }
+      : { id: m.id, name: m.name, room: m.room },
+    txns: perms.has('self.history') ? own.map(({ by, ...t }) => publicTxn(t)).reverse().slice(0, 100) : []
   };
 }
 
 function load(data, { db, user, perms }) {
-  if (!perms.size) return memberHome(db, user, perms);
+  if (![...perms].some((p) => !isSelf(p))) return memberHome(db, user, perms);
   const today = now().date;
   const byId = new Map(db.members.map((m) => [m.id, m]));
   for (const t of db.txns) {
@@ -500,14 +520,16 @@ function load(data, { db, user, perms }) {
     m.savings += t.savings;
     m.shares += t.shares;
   }
-  // ยอดเงินสดและประวัติปิดยอดเห็นได้เฉพาะคนที่ปิดยอดหรือดูรายงาน คนขายจึงปรับยอดให้ตรงกับระบบไม่ได้
-  const seesCash = ['day.close', 'day.reopen', 'report.view', 'txn.opening', 'users.manage'].some((p) => perms.has(p));
   const seesMembers = perms.has('members.view') || ['deposit', 'withdraw', 'buyShare', 'refundShare'].some((k) => perms.has('txn.' + k));
+  const closed = closedToday(db);
   return {
-    user: identity(user, perms), today, cash: seesCash ? sum(db.txns, 'cash') : null,
+    user: identity(user, perms), today,
+    cash: perms.has('cash.view') ? sum(db.txns, 'cash') : null,
     members: seesMembers ? db.members.map(publicMember) : [],
-    todayTxns: db.txns.filter((t) => t.date === today).map(publicTxn).reverse(),
-    closed: closedToday(db), closings: seesCash ? [...db.closings].reverse().slice(0, 15) : []
+    todayTxns: perms.has('txn.viewToday') ? db.txns.filter((t) => t.date === today).map(publicTxn).reverse() : [],
+    // คนที่ไม่เห็นยอดเงินสด จะรู้แค่ว่าวันนี้ปิดยอดแล้วหรือยัง ไม่เห็นตัวเลข
+    closed: closed && (perms.has('closings.view') ? closed : { date: closed.date, closed: true }),
+    closings: perms.has('closings.view') ? [...db.closings].reverse().slice(0, 15) : []
   };
 }
 
@@ -634,7 +656,7 @@ function updateMember(data, { db, user, ops }) {
 function memberHistory(data, { db, perms }) {
   const { id } = findMember(db, data.id);
   const list = db.txns.filter((t) => t.memberId === id).map(publicTxn).reverse().slice(0, 100);
-  return perms.has('members.view') ? list : list.map(({ by, ...t }) => t);
+  return perms.has('members.history') ? list : list.map(({ by, ...t }) => t);
 }
 
 function report(data, { db }) {
