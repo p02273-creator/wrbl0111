@@ -44,6 +44,9 @@ header { background: var(--teal); color: #fff; }
 .ico { display: inline-flex; }
 .ico svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .cash { padding-bottom: 18px; }
+.boxes { display: flex; flex-wrap: wrap; gap: 4px 24px; }
+.boxes span { display: grid; font-size: 15px; }
+.cash .boxes strong { font-size: 30px; }
 .cash strong { display: block; font-size: 40px; line-height: 1.15; font-variant-numeric: tabular-nums; }
 
 main { padding-block: 20px 110px; display: grid; gap: 28px; }
@@ -114,7 +117,21 @@ legend { font-weight: 700; padding-inline: 6px; }
 .check input { width: 24px; min-height: 24px; flex: none; accent-color: var(--teal); }
 h3 { margin: 0; font-size: 18px; }
 dialog p, dialog small { overflow-wrap: anywhere; }
-.pinline { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 18px; font-weight: 700; letter-spacing: .5px; }
+.pinline { word-break: break-all; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 18px; font-weight: 700; letter-spacing: .5px; }
+
+.seg { display: flex; gap: 8px; }
+.seg button { flex: 1; }
+.seg button[aria-pressed=true] { background: var(--teal); color: #fff; }
+.tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.tile { display: grid; gap: 2px; justify-items: start; text-align: start; min-height: 84px; padding: 10px 12px; }
+.tile small { color: var(--soft); font-weight: 500; }
+.tile:disabled small { color: var(--bad); }
+.qty { display: inline-flex; align-items: center; gap: 12px; }
+.qty button { min-width: 44px; padding-inline: 0; }
+.switch { min-width: 96px; background: var(--field); color: var(--soft); }
+.switch.on { background: var(--teal); color: #fff; }
+.badge { display: inline-grid; place-items: center; min-width: 20px; height: 20px; padding-inline: 5px; border-radius: 10px; background: var(--bad); color: var(--on-bad); font-size: 13px; font-weight: 700; margin-inline-start: 4px; }
+nav button { position: relative; }
 
 @media print {
   body:has(dialog[open]) header, body:has(dialog[open]) main, body:has(dialog[open]) nav { display: none !important; }
