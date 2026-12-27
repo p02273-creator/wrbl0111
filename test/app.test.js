@@ -837,7 +837,7 @@ test('products: create, change price, validate everything first, and a repeat sa
   assert.equal(sheet()[2][4], 'ปิด');
   const inv = (await v1('GET', '/v1/inventory', undefined, key)).data;
   assert.equal(inv.count, 3);
-  assert.deepEqual(inv.products.find((p) => p.sku === 'PEN'), { sku: 'PEN', name: 'ปากกา', price: 16, unit: 'ชิ้น', active: true, stock: 10 });
+  assert.deepEqual(inv.products.find((p) => p.sku === 'PEN'), { sku: 'PEN', name: 'ปากกา', price: 16, unit: 'ชิ้น', active: true, reorder: 0, stock: 10, low: false });
   assert.match(google.rows(LOG).filter((r) => r[6] === 'POST /v1/products' && r[7] === 'สำเร็จ')[1][12], /PEN ฿?15\.00 บาท → 16\.00 บาท|PEN 15\.00 บาท → 16\.00 บาท/);
 });
 
@@ -1449,4 +1449,122 @@ test('API responses are not cached or sniffed, and the site sends strict browser
   // หน้าเว็บไม่มีสคริปต์หรือสไตล์ฝังในหน้า จึงใช้นโยบายเข้มนี้ได้
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   assert.ok(!/<script(?![^>]*\bsrc=)[^>]*>/i.test(html) && !/<style/i.test(html) && !/\sstyle=/i.test(html) && !/\son[a-z]+=/i.test(html));
+});
+
+
+/* ---------- ร้านค้า: ยอดซื้อของสมาชิก ซื้อสินค้าเข้า จุดสั่งซื้อ รายงาน ---------- */
+
+test('each member sees and the staff see the total they bought from the shop, minus voided sales', async () => {
+  const { admin, key, stockOf } = await shop();
+  await ok('createMemberAccounts', {}, admin);
+  const sale = (lines, memberId) => v1('POST', '/v1/sales', { requestId: rid(), sales: [{ lines, memberId }] }, key).then((r) => r.data.sales[0]);
+  await sale([{ sku: 'PEN', qty: 2 }], 'M001');
+  const second = await sale([{ sku: 'BK1', qty: 1 }], 'M001');
+  await sale([{ sku: 'PEN', qty: 1 }]);
+  const members = () => ok('load', {}, admin).then((v) => v.members);
+  assert.equal((await members())[0].purchases, 5550);
+  await ok('voidTxn', { no: second.no, reason: 'คืนสินค้า' }, admin);
+  assert.equal((await members())[0].purchases, 3000);
+  assert.equal(await stockOf('BK1'), 4);
+  const mine = await ok('login', { name: 'M001', pin: google.props.get('user:M001') && (await ok('saveMemberLogin', { id: 'M001', pin: '615273' }, admin), '615273') });
+  const home = await ok('load', {}, mine.token);
+  assert.equal(home.member.purchases, 3000);
+  await ok('setPermissions', { name: 'M001', groupId: '', perms: ['self.history'] }, admin);
+  assert.equal((await ok('load', {}, mine.token)).member.purchases, undefined);
+});
+
+test('buying stock for the shop can be paid in the same save, and only with permission and enough cash', async () => {
+  const { admin, key, stockOf, staff } = await shop();
+  await ok('addTxn', { type: 'opening', amount: '100' }, admin);
+  const payKey = (await ok('createApiKey', { name: 'จัดซื้อ', scopes: ['stock.write', 'purchases.write', 'inventory.read'] }, admin)).key;
+  const buyBody = (cost, id = rid()) => ({ requestId: id, items: [{ sku: 'PEN', kind: 'receive', qty: 10, cost }] });
+  // กุญแจที่ไม่มีสิทธิ์จ่ายเงิน ส่งค่าซื้อมาไม่ได้
+  assert.equal((await v1('POST', '/v1/stock', buyBody('50'), key)).status, 403);
+  assert.equal(await stockOf('PEN'), 10);
+  const id = rid();
+  const paid = await v1('POST', '/v1/stock', buyBody('60', id), payKey);
+  assert.equal(paid.status, 200);
+  assert.equal(paid.data.items[0].paid, 60);
+  assert.match(paid.data.items[0].uid, UUID);
+  assert.equal(await stockOf('PEN'), 20);
+  assert.equal((await ok('load', {}, admin)).cash.shop, 4000);
+  const expense = google.rows(SALES).at(-1);
+  assert.deepEqual([expense[3], expense[7], expense[8], expense[9]], ['รายจ่าย', 'ซื้อสินค้า PEN × 10', 'key:จัดซื้อ', -60]);
+  const move = google.rows('ความเคลื่อนไหวสต็อก').at(-1);
+  assert.deepEqual([move[4], move[5], move[6], move[7]], ['รับเข้า', 10, 6, id]);
+  assert.match(move[9], /ซื้อ เลขที่ 2569-0002/);
+  // เงินไม่พอ หรือกล่องปิดยอดแล้ว ไม่บันทึกอะไรเลย
+  const before = [google.rows(SALES).length, google.rows('ความเคลื่อนไหวสต็อก').length];
+  assert.equal((await v1('POST', '/v1/stock', buyBody('500'), payKey)).status, 409);
+  assert.equal((await v1('POST', '/v1/stock', buyBody('0'), payKey)).status, 400);
+  await ok('closeDay', { counted: '40', box: 'shop' }, admin);
+  assert.equal((await v1('POST', '/v1/stock', buyBody('1'), payKey)).status, 409);
+  assert.deepEqual([google.rows(SALES).length, google.rows('ความเคลื่อนไหวสต็อก').length], before);
+  await ok('reopenDay', { box: 'shop' }, admin);
+  // ส่งซ้ำด้วย requestId เดิม แม้แคชหมดอายุแล้ว ก็ไม่รับของซ้ำและไม่จ่ายเงินซ้ำ
+  google.context.CacheService.getScriptCache().remove(`req:api:${payKey.slice(5, 13)}:${id}`);
+  const again = await v1('POST', '/v1/stock', buyBody('60', id), payKey);
+  assert.deepEqual(again.data, { items: [], repeated: true });
+  assert.equal(await stockOf('PEN'), 20);
+  assert.equal(google.rows(SALES).length, before[0]);
+  // หน้าเว็บ: ต้องมีสิทธิ์รายจ่ายถึงจะใส่ค่าซื้อได้
+  const keeper = await userWith(admin, 'keeper2', ['shop.stock', 'shop.view']);
+  assert.equal((await api('saveStock', { items: [{ sku: 'PEN', kind: 'receive', qty: 1, cost: '5' }] }, keeper.token)).ok, false);
+  assert.equal((await api('saveStock', { items: [{ sku: 'PEN', kind: 'receive', qty: 1 }] }, keeper.token)).ok, true);
+  await keeper.set(['shop.stock', 'shop.view', 'txn.expense']);
+  assert.equal((await api('saveStock', { items: [{ sku: 'PEN', kind: 'receive', qty: 2, cost: '5' }] }, keeper.token)).ok, true);
+  assert.equal((await ok('load', {}, admin)).cash.shop, 3500);
+  assert.ok(staff);
+});
+
+test('a product can have a reorder level, and low stock shows in the inventory and the monthly report', async () => {
+  const { admin, key, stockOf } = await shop();
+  await v1('POST', '/v1/products', { requestId: rid(), products: [{ sku: 'PEN', reorder: 8 }, { sku: 'BK1', reorder: 0 }] }, key);
+  assert.equal(google.rows('สินค้า')[0][8], 8);
+  const low = async () => (await v1('GET', '/v1/inventory', undefined, key)).data.products.filter((p) => p.low).map((p) => p.sku);
+  assert.deepEqual(await low(), []);
+  await v1('POST', '/v1/sales', { requestId: rid(), sales: [{ lines: [{ sku: 'PEN', qty: 3 }] }] }, key);
+  assert.equal(await stockOf('PEN'), 7);
+  assert.deepEqual(await low(), ['PEN']);
+  assert.equal((await v1('POST', '/v1/products', { requestId: rid(), products: [{ sku: 'PEN', reorder: -1 }] }, key)).status, 400);
+  const month = (await ok('load', {}, admin)).today.slice(0, 7);
+  const rep = (await ok('report', { month }, admin)).shop;
+  assert.deepEqual(rep.lowStock, [{ sku: 'PEN', name: 'ปากกา', stock: 7, reorder: 8 }]);
+});
+
+test('the monthly report has a shop section: sales, purchases, best sellers', async () => {
+  const { admin, key } = await shop();
+  await ok('addTxn', { type: 'opening', amount: '500' }, admin);
+  const payKey = (await ok('createApiKey', { name: 'จัดซื้อ', scopes: ['stock.write', 'purchases.write'] }, admin)).key;
+  await v1('POST', '/v1/stock', { requestId: rid(), items: [{ sku: 'PEN', kind: 'receive', qty: 20, cost: '200' }] }, payKey);
+  const sale = (lines) => v1('POST', '/v1/sales', { requestId: rid(), sales: [{ lines }] }, key).then((r) => r.data.sales[0]);
+  await sale([{ sku: 'PEN', qty: 4 }, { sku: 'BK1', qty: 1 }]);
+  const cancelled = await sale([{ sku: 'BK1', qty: 2 }]);
+  await sale([{ sku: 'PEN', qty: 1 }]);
+  await ok('voidTxn', { no: cancelled.no, reason: 'คืน' }, admin);
+  const month = (await ok('load', {}, admin)).today.slice(0, 7);
+  const r = await ok('report', { month }, admin);
+  assert.deepEqual(r.shop.sales, { count: 2, total: 10050 });
+  assert.equal(r.shop.purchases, 20000);
+  assert.deepEqual(r.shop.topProducts, [{ sku: 'PEN', name: 'ปากกา', sold: 5 }, { sku: 'BK1', name: 'สมุด', sold: 1 }]);
+  assert.deepEqual(r.shop.lowStock, []);
+  assert.equal(r.net, 10050 - 20000);
+});
+
+test('with no products yet, the report has no shop section', async () => {
+  const { admin } = await start();
+  const month = (await ok('load', {}, admin)).today.slice(0, 7);
+  assert.equal((await ok('report', { month }, admin)).shop, null);
+});
+
+test('sellers get the member names for a sale (no balances), and the sale is tied to the member', async () => {
+  const { seller, keeper, admin } = await webShop();
+  const inv = await ok('inventory', {}, seller.token);
+  assert.deepEqual(inv.members, [{ id: 'M001', name: 'สมมติ หนึ่ง', room: 'ป.5/1' }]);
+  assert.ok(!JSON.stringify(inv.members).includes('savings'));
+  assert.deepEqual((await ok('inventory', {}, keeper.token)).members, []);
+  const sold = await ok('sellItems', { lines: [{ sku: 'PEN', qty: 1 }], memberId: 'M001' }, seller.token);
+  assert.equal(google.rows(SALES).at(-1)[4], 'M001');
+  assert.equal((await ok('load', {}, admin)).members[0].purchases, 1500);
+  assert.ok(sold);
 });
