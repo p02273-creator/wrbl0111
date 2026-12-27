@@ -88,7 +88,7 @@ const ACTIONS = {
   changePin: { fn: changePin, write: true, allow: (data, { user, perms }) => perms.has('self.pin') || Boolean(user.mustChange) },
   addTxn: { fn: addTxn, write: true, allow: (data, { perms }) => Object.hasOwn(TYPES, data.type) && perms.has('txn.' + data.type) },
   closeDay: { fn: closeDay, perm: 'day.close', write: true },
-  report: { fn: report, perm: 'report.view' },
+  report: { fn: report, perm: 'report.view', needs: ['products'] },
   // สมาชิกดูประวัติของตัวเองได้เสมอ ของคนอื่นต้องมีสิทธิ์ดูสมาชิก
   memberHistory: { fn: memberHistory, allow: (data, { user, perms }) => perms.has('members.history') || (Boolean(user.memberId) && String(data.id) === user.memberId && perms.has('self.history')) },
   voidTxn: { fn: voidTxn, perm: 'txn.void', write: true },
@@ -343,10 +343,11 @@ async function readDb(env, extra = {}) {
   const byNo = new Map(txns.map((t) => [t.no, t]));
   for (const t of txns) if (t.voids && byNo.has(t.voids)) byNo.get(t.voids).voidedBy = t.no;
   // รายการยกเลิกอยู่กล่องเดียวกับรายการเดิม
-  for (const t of txns) t.box = boxOfLabel(t.voids && byNo.has(t.voids) ? byNo.get(t.voids).label : t.label);
+  // base = ประเภทของรายการเดิม (รายการยกเลิกใช้ประเภทเดียวกับรายการที่ถูกยกเลิก) ใช้รวมยอดซื้อของสมาชิกและรายงาน
+  for (const t of txns) { t.base = t.voids && byNo.has(t.voids) ? byNo.get(t.voids).label : t.label; t.box = boxOfLabel(t.base); }
   // row คือเลขแถวจริงในแผ่นงาน จึงต้องจำไว้ก่อนกรองแถวว่าง
   const members = raw.members.map((r, i) => ({
-    row: i + 2, id: String(r[0]), name: String(r[1]), room: String(r[2]), active: String(r[3]) !== 'ปิด', savings: 0, shares: 0
+    row: i + 2, id: String(r[0]), name: String(r[1]), room: String(r[2]), active: String(r[3]) !== 'ปิด', savings: 0, shares: 0, purchases: 0
   })).filter((m) => m.id);
   const closings = raw.closings.map((r, i) => ({
     row: i + 2, date: String(r[0]), time: String(r[1]), expected: satang(r[2]), counted: satang(r[3]),
@@ -690,7 +691,7 @@ function memberHome(db, user, perms) {
   return {
     user: identity(user, perms), today: now().date,
     member: perms.has('self.balance')
-      ? { id: m.id, name: m.name, room: m.room, savings: sum(own, 'savings'), shares: sum(own, 'shares') }
+      ? { id: m.id, name: m.name, room: m.room, savings: sum(own, 'savings'), shares: sum(own, 'shares'), purchases: sum(own.filter((t) => t.base === TYPES.sale.label), 'cash') }
       : { id: m.id, name: m.name, room: m.room },
     txns: perms.has('self.history') ? own.map(({ by, ...t }) => publicTxn(t)).reverse().slice(0, 100) : []
   };
@@ -705,6 +706,7 @@ function load(data, { db, user, perms }) {
     if (!m) continue;
     m.savings += t.savings;
     m.shares += t.shares;
+    if (t.base === TYPES.sale.label) m.purchases += t.cash; // ยอดซื้อสินค้าจากร้าน (หักรายการที่ยกเลิกแล้ว)
   }
   const seesMembers = perms.has('members.view') || ['deposit', 'withdraw', 'buyShare', 'refundShare'].some((k) => perms.has('txn.' + k));
   const seesClosings = perms.has('closings.view');
@@ -859,7 +861,7 @@ function memberHistory(data, { db, perms }) {
   return perms.has('members.history') ? list : list.map(({ by, ...t }) => t);
 }
 
-function report(data, { db }) {
+async function report(data, { db, env }) {
   const month = String(data.month);
   if (!/^\d{4}-\d{2}$/.test(month)) fail('กรุณาเลือกเดือน');
   const labelOf = new Map(db.txns.map((t) => [t.no, t.label]));
@@ -876,7 +878,8 @@ function report(data, { db }) {
     boxes: Object.fromEntries(Object.keys(BOXES).map((b) => [b, { label: BOXES[b], before: cashIn(before, b), after: cashIn(upTo, b) }])),
     net: cashOf.income + cashOf.expense + cashOf.sale, savings: sum(upTo, 'savings'), shares: sum(upTo, 'shares'),
     count: inMonth.length,
-    closings: db.closings.filter((c) => c.date.slice(0, 7) === month && c.closed)
+    closings: db.closings.filter((c) => c.date.slice(0, 7) === month && c.closed),
+    shop: await shopReport(db, env, month, inMonth)
   };
 }
 
@@ -970,7 +973,8 @@ const API_SCOPES = [
   { key: 'inventory.read', label: 'อ่านรายการสินค้าและยอดสต็อก', area: 'อ่านข้อมูล' },
   { key: 'products.write', label: 'เพิ่มและแก้สินค้า ราคา', area: 'ส่งข้อมูลเข้า' },
   { key: 'stock.write', label: 'บันทึกรับสินค้า นับสต็อก ปรับยอด', area: 'ส่งข้อมูลเข้า' },
-  { key: 'sales.write', label: 'บันทึกการขาย (กระทบเงินสดและสต็อก)', area: 'ส่งข้อมูลเข้า' }
+  { key: 'sales.write', label: 'บันทึกการขาย (กระทบเงินสดและสต็อก)', area: 'ส่งข้อมูลเข้า' },
+  { key: 'purchases.write', label: 'บันทึกการจ่ายเงินซื้อสินค้าเข้า (เงินร้านค้าลดลง ใช้คู่กับสิทธิ์รับสินค้า)', area: 'ส่งข้อมูลเข้า' }
 ];
 const SCOPE_KEYS = API_SCOPES.map((s) => s.key);
 const MAX_API_ITEMS = 200;
@@ -1065,7 +1069,8 @@ const API_ROUTES = {
 };
 
 // รหัสรายการ (UUID) ที่คำสั่งนี้สร้างขึ้น ใส่ในบันทึกคำขอ (รายการเดียว หรือหลายรายการจากการขายหลายใบ)
-const txnUidsOf = (result) => (result && typeof result.uid === 'string' ? result.uid : result && Array.isArray(result.sales) ? result.sales.map((s) => s.uid).filter(Boolean).join(',') : '');
+const txnUidsOf = (result) => (result && typeof result.uid === 'string' ? result.uid : result && Array.isArray(result.sales) ? result.sales.map((s) => s.uid).filter(Boolean).join(',')
+  : result && Array.isArray(result.items) ? result.items.map((s) => s.uid).filter(Boolean).join(',') : '');
 
 const apiStatus = (err) => err.status || (err.userMessage ? 400 : 500);
 
@@ -1131,7 +1136,7 @@ async function runApi(request, url, env, entry) {
     if (db.done) { entry.outcome = 'ซ้ำ (ใช้ผลเดิม)'; return db.done.result; }
 
     const ops = [];
-    const result = await route.fn(body, { db, ops, env, url, requestId, key, by: { name: entry.user }, entry });
+    const result = await route.fn(body, { db, ops, env, url, requestId, key, by: { name: entry.user }, entry, canPay: key.scopes.includes('purchases.write') });
     entry.txnUid = txnUidsOf(result);
     entry.outcome = 'สำเร็จ';
     const todo = finishOps(ops, entry);
@@ -1147,7 +1152,7 @@ async function runApi(request, url, env, entry) {
 /* ---------- สินค้าและสต็อก ---------- */
 
 const productsOf = (db) => ((db.extra || {}).products || { rows: [] }).rows.map(({ row, cells: c }) => ({
-  row, sku: String(c[0]), name: String(c[1]), price: satang(c[2]), unit: String(c[3] || ''), active: String(c[4]) !== 'ปิด', uid: String(c[7] || '')
+  row, sku: String(c[0]), name: String(c[1]), price: satang(c[2]), unit: String(c[3] || ''), active: String(c[4]) !== 'ปิด', uid: String(c[7] || ''), reorder: Number(c[8]) || 0
 })).filter((p) => p.sku);
 
 const listOf = (body, name, max = MAX_API_ITEMS) => {
@@ -1190,7 +1195,7 @@ async function apiInventory(body, { db, env, url }) {
   if (only && !products.length) apiFail(404, 'ไม่พบสินค้านี้');
   return {
     count: products.length,
-    products: products.map((p) => ({ sku: p.sku, name: p.name, price: bahtNumber(p.price), unit: p.unit, active: p.active, stock: levels[p.sku] || 0 }))
+    products: products.map((p) => ({ sku: p.sku, name: p.name, price: bahtNumber(p.price), unit: p.unit, active: p.active, reorder: p.reorder, stock: levels[p.sku] || 0, low: p.reorder > 0 && (levels[p.sku] || 0) <= p.reorder }))
   };
 }
 
@@ -1211,15 +1216,16 @@ function apiProducts(body, { db, ops, by }) {
     const price = item.price === undefined && old ? old.price : atItem(i, () => parseAmount(item.price));
     const unit = item.unit === undefined ? (old ? old.unit : 'ชิ้น') : (text(item.unit, 10) || 'ชิ้น');
     const active = typeof item.active === 'boolean' ? item.active : (old ? old.active : true);
+    const reorder = item.reorder === undefined ? (old ? old.reorder : 0) : qtyOf(item.reorder, i, { min: 0 });
     if (!old) {
-      ops.push({ op: 'append', sheet: 'products', rows: [[sku, name, bahtNumber(price), unit, active ? 'ใช้งาน' : 'ปิด', at.date, at.date, crypto.randomUUID()]] });
+      ops.push({ op: 'append', sheet: 'products', rows: [[sku, name, bahtNumber(price), unit, active ? 'ใช้งาน' : 'ปิด', at.date, at.date, crypto.randomUUID(), reorder]] });
       created++;
       changes.push(`+${sku} ${baht(price)}`);
-    } else if (old.name === name && old.price === price && old.unit === unit && old.active === active) {
+    } else if (old.name === name && old.price === price && old.unit === unit && old.active === active && old.reorder === reorder) {
       same++;
     } else {
       ops.push({ op: 'update', sheet: 'products', where: [['รหัสสินค้า', '=', sku]],
-        values: { 'ชื่อสินค้า': name, 'ราคา': bahtNumber(price), 'หน่วย': unit, 'สถานะ': active ? 'ใช้งาน' : 'ปิด', 'แก้ไขล่าสุด': at.date } });
+        values: { 'ชื่อสินค้า': name, 'ราคา': bahtNumber(price), 'หน่วย': unit, 'สถานะ': active ? 'ใช้งาน' : 'ปิด', 'แก้ไขล่าสุด': at.date, 'จุดสั่งซื้อ': reorder } });
       updated++;
       changes.push(old.price !== price ? `${sku} ${baht(old.price)} → ${baht(price)}` : old.active !== active ? `${sku} ${active ? 'เปิด' : 'ปิด'}` : `${sku} แก้ไข`);
     }
@@ -1230,8 +1236,13 @@ function apiProducts(body, { db, ops, by }) {
 
 const STOCK_KINDS = { receive: 'รับเข้า', count: 'นับสต็อก', adjust: 'ปรับยอด' };
 
-async function apiStock(body, { db, ops, env, requestId, by }) {
+async function apiStock(body, { db, ops, env, requestId, by, canPay }) {
   const items = listOf(body, 'items');
+  // ส่งซ้ำด้วย requestId เดิม ไม่ว่าผ่านไปนานเท่าไรก็ไม่บันทึกซ้ำ ตรวจจากแผ่นสต็อกโดยตรง ไม่พึ่งแคชที่หมดอายุใน 1 ชั่วโมง
+  if (adapterVersion >= 4) {
+    const seen = await store(env, { op: 'query', sheet: 'stock', where: [['อ้างอิง', '=', requestId]], limit: 1 });
+    if (seen.total) return { items: [], repeated: true };
+  }
   const have = new Map(productsOf(db).map((p) => [p.sku, p]));
   const skus = [...new Set(items.map((it, i) => skuOf(it && it.sku, i)))];
   const level = await stockLevels(env, skus);
@@ -1244,19 +1255,32 @@ async function apiStock(body, { db, ops, env, requestId, by }) {
     const note = text(item.note, 100);
     const before = level[sku] || 0;
     let delta;
-    if (item.kind === 'receive') delta = qtyOf(item.qty, i);
-    else if (item.kind === 'count') delta = qtyOf(item.qty, i, { min: 0 }) - before;
+    let paid = null;
+    if (item.kind === 'receive') {
+      delta = qtyOf(item.qty, i);
+      // รับสินค้าพร้อมจ่ายเงินซื้อ: เงินออกจากกล่องร้านค้าเป็นรายจ่าย ในคำสั่งเดียวกับสต็อก
+      if (item.cost !== undefined) {
+        if (!canPay) apiFail(403, `รายการที่ ${i + 1}: ไม่มีสิทธิ์บันทึกการจ่ายเงินซื้อสินค้า`);
+        const amount = atItem(i, () => parseAmount(item.cost));
+        try { requireOpenDay(db, 'shop'); checkBalances(db.txns, '', { cash: -amount, savings: 0, shares: 0 }, 'shop'); } catch (err) { err.status = 409; throw err; }
+        const t = { label: TYPES.expense.label, memberId: '', name: '', amount, note: text(`ซื้อสินค้า ${sku} × ${delta}`, 100), cash: -amount, savings: 0, shares: 0, voids: '', voidedBy: '', box: 'shop' };
+        writeTxn(t, { db, user: by, ops, requestId: `${requestId}:buy${i}` });
+        t.requestId = `${requestId}:buy${i}`;
+        db.txns.push(t);
+        paid = { amount, no: t.no, uid: t.uid };
+      }
+    } else if (item.kind === 'count') delta = qtyOf(item.qty, i, { min: 0 }) - before;
     else {
       delta = qtyOf(item.qty, i, { min: -100000 });
       if (delta === 0) apiFail(400, `รายการที่ ${i + 1}: จำนวนปรับยอดต้องไม่เป็นศูนย์`);
       if (!note) apiFail(400, `รายการที่ ${i + 1}: การปรับยอดต้องเขียนเหตุผลใน note`);
     }
     if (before + delta < 0) apiFail(409, `รายการที่ ${i + 1}: สินค้า ${sku} มีในสต็อก ${before} ไม่พอให้ลด ${-delta}`);
-    if (delta !== 0) ops.push(stockRow(STOCK_KINDS[item.kind], sku, delta, '', requestId, by.name, note, at));
+    if (delta !== 0) ops.push(stockRow(STOCK_KINDS[item.kind], sku, delta, paid ? bahtNumber(paid.amount) / delta : '', requestId, by.name, paid ? `ซื้อ เลขที่ ${paid.no}` : note, at));
     level[sku] = before + delta;
-    out.push({ sku, kind: item.kind, previous: before, change: delta, stock: before + delta });
+    out.push({ sku, kind: item.kind, previous: before, change: delta, stock: before + delta, ...(paid ? { paid: bahtNumber(paid.amount), no: paid.no, uid: paid.uid } : {}) });
   });
-  ops.push(auditOp(by, 'บันทึกสต็อก', `${out.length} รายการ`));
+  ops.push(auditOp(by, 'บันทึกสต็อก', `${out.length} รายการ${out.some((o) => o.paid) ? ' / จ่ายเงินซื้อ ' + baht(sum(out.map((o) => ({ v: Math.round((o.paid || 0) * 100) })), 'v')) : ''}`));
   return { items: out };
 }
 
@@ -1317,15 +1341,38 @@ async function apiSales(body, { db, ops, env, requestId, key, by }) {
   return { sales: results };
 }
 
+/** สรุปร้านค้าของเดือน: ยอดขาย ซื้อสินค้าเข้า สินค้าขายดี และสินค้าใกล้หมด (ไม่มีสินค้าในระบบก็ไม่แสดง) */
+async function shopReport(db, env, month, inMonth) {
+  const products = productsOf(db);
+  if (adapterVersion < 4 || !products.length) return null;
+  const sales = inMonth.filter((t) => t.label === TYPES.sale.label && !t.voidedBy);
+  const purchases = inMonth.filter((t) => t.label === TYPES.expense.label && !t.voidedBy && t.note.startsWith('ซื้อสินค้า'));
+  const where = [['วันที่', 'prefix', month], ['ประเภท', 'in', ['ขาย', 'ยกเลิกขาย']]];
+  let net = {};
+  if (adapterVersion >= 5) net = (await store(env, { op: 'query', sheet: 'stock', where, groupBy: 'รหัสสินค้า', sum: 'จำนวน' })).groups;
+  else for (const { cells } of (await store(env, { op: 'query', sheet: 'stock', where, limit: 1000 })).rows) net[String(cells[3])] = (net[String(cells[3])] || 0) + (Number(cells[5]) || 0);
+  const nameOf = new Map(products.map((p) => [p.sku, p.name]));
+  const levels = await stockLevels(env, null);
+  return {
+    sales: { count: sales.length, total: sum(inMonth.filter((t) => t.base === TYPES.sale.label), 'cash') },
+    purchases: sum(purchases, 'amount'),
+    topProducts: Object.entries(net).map(([sku, n]) => ({ sku, name: nameOf.get(sku) || sku, sold: -n })).filter((p) => p.sold > 0).sort((a, b) => b.sold - a.sold).slice(0, 10),
+    lowStock: products.filter((p) => p.active && p.reorder > 0 && (levels[p.sku] || 0) <= p.reorder).map((p) => ({ sku: p.sku, name: p.name, stock: levels[p.sku] || 0, reorder: p.reorder }))
+  };
+}
+
 /* ---------- ร้านค้าที่หน้าเว็บ (ใช้ตรรกะเดียวกับ API ด้านบน) ---------- */
 
 function needShop() {
   if (adapterVersion < 4) fail('ต้องอัปเดต Apps Script เป็นรุ่นล่าสุดก่อนจึงจะใช้ร้านค้าได้');
 }
 
-function webInventory(data, ctx) {
+async function webInventory(data, ctx) {
   needShop();
-  return apiInventory({}, { ...ctx, url: new URL('https://x/?') });
+  const out = await apiInventory({}, { ...ctx, url: new URL('https://x/?') });
+  // คนขายเลือกสมาชิกใส่ในใบขายได้ จึงส่งเฉพาะชื่อและชั้น (ไม่มียอดเงิน)
+  out.members = ctx.perms.has('shop.sell') ? ctx.db.members.filter((m) => m.active).map((m) => ({ id: m.id, name: m.name, room: m.room })) : [];
+  return out;
 }
 
 function webSell(data, ctx) {
@@ -1336,7 +1383,7 @@ function webSell(data, ctx) {
 
 function webStock(data, ctx) {
   needShop();
-  return apiStock(data, { ...ctx, by: { name: ctx.user.name } });
+  return apiStock(data, { ...ctx, by: { name: ctx.user.name }, canPay: ctx.perms.has('txn.expense') });
 }
 
 function webProducts(data, ctx) {
