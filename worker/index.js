@@ -46,6 +46,7 @@ const CATALOG = [
   { key: 'self.balance', label: 'ดูยอดเงินฝากและหุ้นของตัวเอง', area: 'บัญชีของตัวเอง' },
   { key: 'self.history', label: 'ดูรายการของตัวเอง', area: 'บัญชีของตัวเอง' },
   { key: 'self.pin', label: 'เปลี่ยน PIN ของตัวเอง', area: 'บัญชีของตัวเอง' },
+  { key: 'log.view', label: 'ดูบันทึกทุกคำขอ และตรวจว่าถูกแก้ไขหรือไม่', area: 'ผู้ดูแลระบบ' },
   { key: 'users.manage', label: 'เมนูสมาชิกและสิทธิ์: จัดการผู้ใช้ กลุ่มสิทธิ์ และบัญชีสมาชิก (เทียบเท่าผู้ดูแลระบบ)', area: 'ผู้ดูแลระบบ' }
 ];
 const ALL_PERMS = CATALOG.map((p) => p.key);
@@ -83,26 +84,84 @@ const ACTIONS = {
   setPermissions: { fn: setPermissions, perm: 'users.manage', write: true },
   listGroups: { fn: listGroups, perm: 'users.manage' },
   saveGroup: { fn: saveGroup, perm: 'users.manage', write: true },
-  deleteGroup: { fn: deleteGroup, perm: 'users.manage', write: true }
+  deleteGroup: { fn: deleteGroup, perm: 'users.manage', write: true },
+  activityLog: { fn: activityLog, perm: 'log.view' },
+  verifyLog: { fn: verifyLog, perm: 'log.view' }
 };
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (new URL(request.url).pathname !== '/api') return env.ASSETS.fetch(request);
     if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405 });
+    // ทุกคำขอมีบันทึกหนึ่งแถว: ใครทำอะไร จากที่ไหน ผลเป็นอย่างไร (ไม่เก็บ PIN โทเคน หรือรหัสลับ)
+    const entry = {
+      id: crypto.randomUUID(), ip: text(request.headers.get('CF-Connecting-IP') || 'unknown', 45), action: '', user: '', role: '',
+      outcome: '', detail: '', requestId: '', txnUid: '', logged: false
+    };
     let body;
     try {
-      body = { ok: true, data: await handle(await readRequest(request), env, request.headers.get('CF-Connecting-IP') || 'unknown') };
+      body = { ok: true, data: await handle(await readRequest(request), env, entry.ip, entry) };
+      entry.outcome = entry.outcome || 'สำเร็จ';
     } catch (err) {
+      const message = err.userMessage || 'ระบบขัดข้อง';
+      entry.outcome = !err.userMessage ? 'ข้อผิดพลาด' : err.code === 'LOGIN' ? 'ต้องเข้าสู่ระบบ' : message === NO_PERM ? 'ไม่มีสิทธิ์' : 'ถูกปฏิเสธ';
+      entry.detail = text([entry.detail, message].filter(Boolean).join(' → '), 500);
       if (err.userMessage) body = { ok: false, error: err.userMessage, code: err.code || '' };
       else {
         console.error(err.stack || err);
         body = { ok: false, error: 'ระบบขัดข้อง กรุณาลองใหม่ หรือแจ้งครูผู้ดูแล' };
       }
     }
+    // การเขียนจริงบันทึกในคำสั่งเดียวกับข้อมูล ส่วนที่เหลือบันทึกหลังตอบกลับ ผู้ใช้จึงไม่ต้องรอ
+    if (!entry.logged) {
+      const pending = writeLog(env, entry);
+      if (ctx && ctx.waitUntil) ctx.waitUntil(pending); else await pending;
+    }
     return Response.json(body, { headers: { 'Cache-Control': 'no-store' } });
   }
 };
+
+/* ---------- บันทึกทุกคำขอ ---------- */
+
+// Apps Script รุ่นเก่า (ก่อนเลข 3) ไม่รู้จักคอลัมน์รหัสรายการและแผ่นบันทึก ถ้าส่งไปการบันทึกทุกครั้งจะล้มเหลว
+// จึงตรวจเลขรุ่นที่ได้จากการอ่านทุกครั้ง และข้ามสองอย่างนี้ไปจนกว่าจะอัปเดตสคริปต์
+let adapterVersion = 3;
+const hasLog = (db) => (db ? db.adapter : adapterVersion) >= 3;
+
+const SECRET_KEY = /pin|current|token|secret|code|password/i;
+
+/** สรุปค่าที่ส่งมา โดยตัดค่าลับออกทั้งหมด และไม่เก็บรายชื่อหรือข้อความยาว */
+function summarize(data) {
+  const out = {};
+  for (const [key, value] of Object.entries(data || {})) {
+    if (SECRET_KEY.test(key)) continue;
+    if (Array.isArray(value)) out[key] = value.every((v) => typeof v === 'string' && v.length < 40) ? value.slice(0, 30).join(',') : `[${value.length} รายการ]`;
+    else out[key] = value && typeof value === 'object' ? '{…}' : String(value ?? '').slice(0, 60);
+  }
+  return text(JSON.stringify(out), 400);
+}
+
+function logRow(e) {
+  const at = now();
+  return [e.id, at.date, at.time, text(e.user, 30), e.role, e.ip, e.action, e.outcome, text(e.detail, 500), e.requestId, e.txnUid, ''];
+}
+
+async function writeLog(env, entry) {
+  try {
+    if (!env.APPS_SCRIPT_URL || !env.API_SECRET || !hasLog()) return;
+    await store(env, { op: 'commit', ops: [{ op: 'append', sheet: 'activity', rows: [logRow(entry)] }] });
+  } catch (err) {
+    console.error('log write failed: ' + (err.userMessage || err.message));
+  }
+}
+
+async function activityLog(data, { env }) {
+  const { total, rows } = await store(env, { op: 'logTail', limit: Math.min(Number(data.limit) || 100, 300) });
+  const keys = ['id', 'date', 'time', 'user', 'role', 'ip', 'action', 'outcome', 'detail', 'requestId', 'txnUid'];
+  return { total, rows: rows.map((r) => Object.fromEntries(keys.map((k, i) => [k, r[i]]))) };
+}
+
+function verifyLog(data, { env }) { return store(env, { op: 'verifyLog' }); }
 
 function fail(message, code) {
   throw Object.assign(new Error(message), { userMessage: message, code });
@@ -117,14 +176,21 @@ async function readRequest(request) {
   return req;
 }
 
-async function handle(req, env, ip) {
+async function handle(req, env, ip, entry) {
+  entry.action = text(req.action, 40);
+  entry.requestId = text(req.requestId, 64);
   const action = Object.hasOwn(ACTIONS, req.action) ? ACTIONS[req.action] : null;
   if (!action) fail('ไม่รู้จักคำสั่งนี้');
   if (!env.APPS_SCRIPT_URL || !env.API_SECRET) fail('ยังไม่ได้เชื่อม Google Sheets กรุณาแจ้งครูผู้ดูแล');
   const data = req.data && typeof req.data === 'object' ? req.data : {};
-  if (action.open) return action.fn(data, env, ip);
+  entry.detail = summarize(data);
+  if (action.open) {
+    entry.user = text(data.name, 30); // ชื่อที่พยายามเข้าสู่ระบบ แม้ไม่มีผู้ใช้นี้ก็บันทึก
+    return action.fn(data, env, ip);
+  }
 
   const session = await verifyToken(req.token, env);
+  entry.user = session.name;
   const read = { revokedKey: 'out:' + session.id };
   let requestId = '';
   if (action.write) {
@@ -139,21 +205,29 @@ async function handle(req, env, ip) {
     const user = db.users.find((u) => u.name === session.name);
     // salt เปลี่ยนทุกครั้งที่ตั้ง PIN ใหม่ การเข้าสู่ระบบเดิมจึงใช้ไม่ได้ทันที
     if (db.revoked || !user || user.salt !== session.salt) fail('กรุณาเข้าสู่ระบบใหม่', 'LOGIN');
+    entry.role = user.role;
     // สิทธิ์อ่านใหม่จากชีตทุกคำขอ ผู้ดูแลเปลี่ยนสิทธิ์แล้วมีผลทันที
     const perms = permsOf(user, db);
     if (!action.self && !(action.perm ? perms.has(action.perm) : action.allow && action.allow(data, { user, perms }))) fail(NO_PERM);
     // กดซ้ำหรือเน็ตหลุดแล้วส่งใหม่ จะได้ผลเดิม ไม่บันทึกซ้ำ
-    if (db.done) return db.done.result;
+    if (db.done) { entry.outcome = 'ซ้ำ (ใช้ผลเดิม)'; return db.done.result; }
 
     const ops = [];
     const result = await action.fn(data, { db, user, perms, ops, requestId, session, env });
+    entry.txnUid = result && typeof result.uid === 'string' ? result.uid : '';
+    entry.outcome = 'สำเร็จ';
+    // บันทึกคำขอไปพร้อมกับข้อมูลในคำสั่งเดียวกัน จึงไม่มีทางที่ข้อมูลเปลี่ยนแต่ไม่มีบันทึก
     if (!action.write) {
-      if (ops.length) await store(env, { op: 'commit', ops });
+      if (ops.length) {
+        await store(env, { op: 'commit', ops: hasLog(db) ? [...ops, { op: 'append', sheet: 'activity', rows: [logRow(entry)] }] : ops });
+        entry.logged = hasLog(db);
+      }
       return result;
     }
+    if (hasLog(db)) ops.push({ op: 'append', sheet: 'activity', rows: [logRow(entry)] });
     const saved = await store(env, { op: 'commit', expect: db.version, requestKey: read.requestKey, result: action.cacheResult ? action.cacheResult(result) : result, ops });
-    if (saved.done) return saved.done.result;
-    if (!saved.conflict) return result;
+    if (saved.done) { entry.outcome = 'ซ้ำ (ใช้ผลเดิม)'; return saved.done.result; }
+    if (!saved.conflict) { entry.logged = hasLog(db); return result; }
   }
   fail('มีคนใช้งานพร้อมกันหลายคน กรุณาลองใหม่');
 }
@@ -190,7 +264,7 @@ async function readDb(env, extra = {}) {
   const txns = raw.txns.filter((r) => r[0]).map((r) => ({
     no: String(r[0]), date: String(r[1]), time: String(r[2]), label: String(r[3]), memberId: String(r[4]),
     name: String(r[5]), amount: satang(r[6]), note: String(r[7]), by: String(r[8]), cash: satang(r[9]),
-    savings: satang(r[10]), shares: satang(r[11]), voids: String(r[12]), requestId: String(r[13]), voidedBy: ''
+    savings: satang(r[10]), shares: satang(r[11]), voids: String(r[12]), requestId: String(r[13]), uid: String(r[14] || ''), voidedBy: ''
   }));
   const byNo = new Map(txns.map((t) => [t.no, t]));
   for (const t of txns) if (t.voids && byNo.has(t.voids)) byNo.get(t.voids).voidedBy = t.no;
@@ -202,7 +276,8 @@ async function readDb(env, extra = {}) {
     row: i + 2, date: String(r[0]), time: String(r[1]), expected: satang(r[2]), counted: satang(r[3]),
     diff: satang(r[4]), note: String(r[5]), by: String(r[6]), closed: String(r[7]) === 'ปิดแล้ว'
   })).filter((c) => c.date);
-  return { ...raw, txns, members, closings, groups: Array.isArray(raw.groups) ? raw.groups : [] };
+  adapterVersion = Number(raw.adapter || 0);
+  return { ...raw, adapter: adapterVersion, txns, members, closings, groups: Array.isArray(raw.groups) ? raw.groups : [] };
 }
 
 /* ---------- ผู้ใช้ PIN และการเข้าสู่ระบบ ---------- */
@@ -486,7 +561,7 @@ function requireOpenDay(db) {
 
 function publicTxn(t) {
   return {
-    no: t.no, date: t.date, time: t.time, label: t.label, memberId: t.memberId, name: t.name, amount: t.amount,
+    uid: t.uid, no: t.no, date: t.date, time: t.time, label: t.label, memberId: t.memberId, name: t.name, amount: t.amount,
     note: t.note, by: t.by, cash: t.cash, voids: t.voids, voidedBy: t.voidedBy
   };
 }
@@ -549,9 +624,10 @@ function checkBalances(txns, memberId, change) {
 
 function writeTxn(t, { db, user, ops, requestId }) {
   const at = now();
-  Object.assign(t, { no: nextNo(db.txns, at.date), date: at.date, time: at.time, by: user.name });
+  // รหัสรายการ (UUID) สร้างที่เซิร์ฟเวอร์ ไม่ใช่ค่าที่เบราว์เซอร์ส่งมา จึงปลอมหรือซ้ำไม่ได้
+  Object.assign(t, { uid: hasLog(db) ? crypto.randomUUID() : '', no: nextNo(db.txns, at.date), date: at.date, time: at.time, by: user.name });
   ops.push({ op: 'append', sheet: 'txns', rows: [[t.no, t.date, t.time, t.label, t.memberId, t.name, t.amount / 100, t.note, t.by,
-    t.cash / 100, t.savings / 100, t.shares / 100, t.voids, requestId]] });
+    t.cash / 100, t.savings / 100, t.shares / 100, t.voids, requestId, ...(hasLog(db) ? [t.uid] : [])]] });
   const own = [...db.txns, t].filter((x) => t.memberId && x.memberId === t.memberId);
   return { ...publicTxn(t), savingsAfter: sum(own, 'savings'), sharesAfter: sum(own, 'shares') };
 }

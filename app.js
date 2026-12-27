@@ -334,7 +334,7 @@
       t.name && `สมาชิก: ${t.name} (${t.memberId})`, t.note && `หมายเหตุ: ${t.note}`,
       t.voids && `ยกเลิกรายการเลขที่ ${t.voids}`, t.voidedBy && `ถูกยกเลิกด้วยเลขที่ ${t.voidedBy}`,
       t.memberId && t.savingsAfter !== undefined && `คงเหลือ: เงินฝาก ${baht(t.savingsAfter)} หุ้น ${baht(t.sharesAfter)}`,
-      `${thaiDate(t.date)} เวลา ${t.time} น.`, `ผู้บันทึก: ${t.by}`
+      `${thaiDate(t.date)} เวลา ${t.time} น.`, t.by && `ผู้บันทึก: ${t.by}`, t.uid && `รหัสอ้างอิง: ${t.uid}`
     ].filter(Boolean);
   }
 
@@ -594,6 +594,7 @@
   function showAccount() {
     const role = state.user.role === 'admin' ? 'ผู้ดูแลระบบ' : isStaff() ? 'ผู้ใช้งาน' : 'สมาชิก';
     openDialog(state.user.name, h('p', {}, role),
+      can('log.view') && h('button', { onclick: showLog }, 'บันทึกการใช้งาน'),
       (can('self.pin') || state.user.mustChange) && h('button', { onclick: () => showChangePin(false) }, 'เปลี่ยน PIN'),
       h('button', { onclick: async () => {
         call('logout').catch(() => {});
@@ -601,6 +602,24 @@
         $('dialog').close();
         showLogin();
       } }, 'ออกจากระบบ'));
+  }
+
+  // บันทึกทุกคำขอ ใครทำอะไรเมื่อไร ผลเป็นอย่างไร พร้อมผลตรวจว่ามีการแก้หรือลบแถวในชีตหรือไม่
+  async function showLog() {
+    const body = h('div', {}, skeleton(6));
+    openDialogWith({}, 'บันทึกการใช้งาน', body);
+    try {
+      const [log, check] = await Promise.all([call('activityLog', { limit: 100 }), call('verifyLog')]);
+      body.replaceChildren(
+        h('p', { className: check.ok ? 'total' : 'error' }, check.ok
+          ? `ตรวจแล้ว ไม่พบการแก้ไขบันทึก (${check.total} รายการ)`
+          : `พบการแก้ไขหรือลบบันทึก เริ่มที่แถว ${check.badRow} ของแผ่นงาน "บันทึกทุกคำขอ"`),
+        h('p', { className: 'hint' }, `แสดง ${log.rows.length} รายการล่าสุด จากทั้งหมด ${log.total}`),
+        h('ul', { className: 'list' }, log.rows.map((r) => h('li', { className: 'row' },
+          h('span', {}, h('b', {}, r.action), ' ' + (r.user || 'ไม่ระบุ'),
+            h('small', {}, [`${thaiDate(r.date)} ${r.time}`, r.ip].join(' · ')), r.detail && h('small', {}, r.detail)),
+          h('span', { className: r.outcome === 'สำเร็จ' ? 'hint' : 'error' }, r.outcome)))));
+    } catch (err) { body.replaceChildren(retryBox(err.message, showLog)); }
   }
 
   function showChangePin(first) {
