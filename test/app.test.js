@@ -774,7 +774,7 @@ test('only an admin can manage API keys, and the key is shown once and stored as
   const made = await ok('createApiKey', { name: 'เครื่องสแกน', scopes: ['inventory.read', 'bogus'] }, admin, id);
   assert.match(made.key, /^wrbl_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/);
   assert.deepEqual(made.keys[0].scopes, ['inventory.read']);
-  const secret = made.key.split('_')[2];
+  const secret = made.key.slice(14);
   const stored = [...google.props].filter(([k]) => k.startsWith('key:')).map(([, v]) => v).join('');
   assert.ok(!stored.includes(secret) && stored.includes('"hash"'));
   const again = await ok('createApiKey', { name: 'เครื่องสแกน', scopes: ['inventory.read', 'bogus'] }, admin, id);
@@ -807,7 +807,7 @@ test('keys are checked on every call: missing, wrong, disabled, deleted, wrong s
   const rows = google.rows(LOG).filter((r) => r[4] === 'api');
   assert.ok(rows.some((r) => r[3] === 'key:อ่านอย่างเดียว' && r[7] === 'สำเร็จ'));
   assert.ok(rows.some((r) => r[7] === 'ต้องเข้าสู่ระบบ') && rows.some((r) => r[7] === 'ไม่มีสิทธิ์'));
-  assert.ok(!JSON.stringify(google.rows(LOG)).includes(key.split('_')[2]));
+  assert.ok(!JSON.stringify(google.rows(LOG)).includes(key.slice(14)));
 });
 
 test('products: create, change price, validate everything first, and a repeat saves once', async () => {
@@ -1115,4 +1115,197 @@ test('starting cash can be set for each box, and the monthly report shows both',
   assert.equal(r.cashAfter, 130000);
   const types = (await ok('listGroups', {}, admin)).catalog.map((p) => p.key);
   assert.ok(types.includes('txn.openingShares'));
+});
+
+/* ---------- คืนหุ้นต้องมีอีกคนอนุมัติ ---------- */
+
+async function refundSetup() {
+  const base = await start();
+  await base.txn('buyShare', '100');
+  const approver = await userWith(base.admin, 'approver', ['refund.approve', 'txn.viewToday']);
+  const other = await userWith(base.admin, 'other', ['refund.approve']);
+  const ask = (amount, token = base.staff, extra = {}) => api('requestRefund', { memberId: 'M001', amount, note: 'ลาออก', ...extra }, token);
+  return { ...base, approver, other, ask };
+}
+
+test('a share refund cannot be recorded directly, only requested and then approved by someone else', async () => {
+  const { admin, staff, txn, approver, ask } = await refundSetup();
+  assert.equal((await txn('refundShare', '40')).ok, false);
+  assert.equal((await api('addTxn', { type: 'refundShare', amount: '40', memberId: 'M001' }, admin)).ok, false);
+  const asked = await ok('requestRefund', { memberId: 'M001', amount: '40', note: 'ลาออก' }, staff);
+  assert.equal(asked.status, 'รออนุมัติ');
+  // ขอแล้ว เงินและหุ้นยังไม่เปลี่ยน
+  let view = await ok('load', {}, admin);
+  assert.deepEqual(view.cash, { shop: 0, shares: 10000 });
+  assert.equal(view.members[0].shares, 10000);
+  assert.equal(google.rows(SALES).length, 1);
+  // คนขอ (แม้เป็นผู้ดูแลระบบ) อนุมัติเองไม่ได้
+  const mine = await ok('requestRefund', { memberId: 'M001', amount: '10' }, admin);
+  assert.match((await api('decideRefund', { id: mine.id, decision: 'approve' }, admin)).error, /คนเดียวกับผู้ขอ/);
+  assert.equal((await api('decideRefund', { id: asked.id, decision: 'approve' }, staff)).ok, false);
+  // คนที่ไม่ได้ขอและมีสิทธิ์ อนุมัติได้
+  const done = await ok('decideRefund', { id: asked.id, decision: 'approve', note: 'ตรวจแล้ว' }, approver.token);
+  assert.equal(done.label, 'คืนหุ้น');
+  assert.equal(done.box, 'shares');
+  assert.equal(done.by, 'approver');
+  assert.match(done.note, /ขอโดย เจ้าหน้าที่ อนุมัติโดย approver/);
+  assert.equal(done.request.status, 'อนุมัติแล้ว');
+  view = await ok('load', {}, admin);
+  assert.deepEqual(view.cash, { shop: 0, shares: 6000 });
+  assert.equal(view.members[0].shares, 6000);
+  assert.equal((await api('decideRefund', { id: asked.id, decision: 'approve' }, approver.token)).ok, false);
+  assert.equal(google.rows(SALES).length, 2);
+  const events = google.rows('คำขอคืนหุ้น').filter((r) => r[0] === asked.id).map((r) => [r[1], r[7]]);
+  assert.deepEqual(events, [['ขอคืนหุ้น', 'เจ้าหน้าที่'], ['อนุมัติ', 'approver']]);
+  assert.equal(google.rows('คำขอคืนหุ้น').find((r) => r[1] === 'อนุมัติ')[9], done.uid);
+  assert.equal(script({ op: 'commit', ops: [{ op: 'set', sheet: 'refunds', row: 2, col: 2, values: ['อนุมัติ'] }] }).ok, false);
+});
+
+test('a refund request cannot ask for more shares than the member holds, counting requests already waiting', async () => {
+  const { ask, staff } = await refundSetup();
+  assert.equal((await ask('100.01')).ok, false);
+  assert.equal((await ask('60')).ok, true);
+  const second = await ask('50');
+  assert.equal(second.ok, false);
+  assert.match(second.error, /รออนุมัติอยู่/);
+  assert.equal((await ask('40')).ok, true);
+  assert.equal((await ask('0')).ok, false);
+  assert.equal((await ask('5', staff, { memberId: 'M999' })).ok, false);
+  assert.equal(google.rows('คำขอคืนหุ้น').length, 2);
+});
+
+test('approval re-checks the money and the day, and a rejection needs a reason', async () => {
+  const { admin, staff, txn, approver, ask } = await refundSetup();
+  const first = await ok('requestRefund', { memberId: 'M001', amount: '80' }, staff);
+  // หลังขอ มีการยกเลิกการซื้อหุ้น ทำให้เงินในกล่องหุ้นไม่พอจ่าย
+  const buyNo = (await ok('load', {}, admin)).todayTxns.find((t) => t.label === 'ซื้อหุ้น').no;
+  await ok('voidTxn', { no: buyNo, reason: 'ผิด' }, admin);
+  assert.equal((await api('decideRefund', { id: first.id, decision: 'approve' }, approver.token)).ok, false);
+  assert.equal(refundStatus(first.id), 'ขอคืนหุ้น');
+  await txn('buyShare', '100');
+  await ok('closeDay', { counted: '100', box: 'shares' }, staff);
+  assert.match((await api('decideRefund', { id: first.id, decision: 'approve' }, approver.token)).error, /ปิดยอดเงินหุ้น/);
+  await ok('reopenDay', { box: 'shares' }, admin);
+  assert.equal((await api('decideRefund', { id: first.id, decision: 'reject' }, approver.token)).ok, false);
+  assert.equal((await api('decideRefund', { id: first.id, decision: 'maybe' }, approver.token)).ok, false);
+  const no = await ok('decideRefund', { id: first.id, decision: 'reject', note: 'ยังไม่ครบกำหนด' }, approver.token);
+  assert.equal(no.status, 'ไม่อนุมัติ');
+  assert.equal(refundStatus(first.id), 'ไม่อนุมัติ');
+  assert.equal((await api('decideRefund', { id: first.id, decision: 'approve' }, approver.token)).ok, false);
+  assert.deepEqual((await ok('load', {}, admin)).cash, { shop: 0, shares: 10000 });
+  assert.ok(ask);
+});
+const refundStatus = (id) => google.rows('คำขอคืนหุ้น').filter((r) => r[0] === id).at(-1)[1];
+
+test('a request can be cancelled only by the person who made it, and each person sees the right list', async () => {
+  const { admin, staff, approver, other, ask } = await refundSetup();
+  const mine = (await ask('10')).data;
+  const adminAsk = await ok('requestRefund', { memberId: 'M001', amount: '20' }, admin);
+  assert.equal((await api('cancelRefund', { id: mine.id }, approver.token)).ok, false);
+  assert.equal((await api('cancelRefund', { id: mine.id }, admin)).ok, false);
+  assert.equal((await ok('load', {}, staff)).refunds.map((r) => r.id).join(), mine.id);
+  assert.deepEqual((await ok('load', {}, approver.token)).refunds.map((r) => r.id).sort(), [mine.id, adminAsk.id].sort());
+  assert.deepEqual((await ok('load', {}, other.token)).refunds.length, 2);
+  assert.equal((await ok('cancelRefund', { id: mine.id }, staff)).status, 'ยกเลิกแล้ว');
+  assert.equal((await api('cancelRefund', { id: mine.id }, staff)).ok, false);
+  assert.equal((await api('decideRefund', { id: mine.id, decision: 'approve' }, approver.token)).ok, false);
+  const view = await ok('load', {}, approver.token);
+  assert.deepEqual(view.refunds.map((r) => [r.id, r.status]), [[adminAsk.id, 'รออนุมัติ'], [mine.id, 'ยกเลิกแล้ว']]);
+  // คนที่ไม่เกี่ยวข้องไม่เห็นและทำไม่ได้
+  const viewer = await userWith(admin, 'viewer', ['report.view']);
+  assert.deepEqual((await ok('load', {}, viewer.token)).refunds, []);
+  for (const action of ['requestRefund', 'cancelRefund', 'decideRefund']) assert.equal((await api(action, { id: mine.id, memberId: 'M001', amount: '1' }, viewer.token)).ok, false, action);
+});
+
+test('two approvers cannot both approve the same request, and a repeated tap approves once', async () => {
+  const { staff, approver, other, ask } = await refundSetup();
+  const req = (await ask('30')).data;
+  const id = randomUUID();
+  const first = await api('decideRefund', { id: req.id, decision: 'approve' }, approver.token, id);
+  const again = await api('decideRefund', { id: req.id, decision: 'approve' }, approver.token, id);
+  assert.equal(first.data.no, again.data.no);
+  assert.equal((await api('decideRefund', { id: req.id, decision: 'approve' }, other.token)).ok, false);
+  assert.equal(google.rows(SALES).filter((t) => t[3] === 'คืนหุ้น').length, 1);
+  assert.ok(staff);
+});
+
+test('refund requests and decisions are in the request log with the people involved', async () => {
+  const { approver, ask } = await refundSetup();
+  const req = (await ask('25')).data;
+  await ok('decideRefund', { id: req.id, decision: 'approve' }, approver.token);
+  const rows = google.rows(LOG);
+  assert.match(rows.find((r) => r[6] === 'requestRefund')[8], /ขอคืนหุ้น: M001 25\.00 บาท/);
+  const decide = rows.find((r) => r[6] === 'decideRefund');
+  assert.equal(decide[3], 'approver');
+  assert.match(decide[8], /อนุมัติคืนหุ้น: M001 25\.00 บาท \/ ขอโดย เจ้าหน้าที่/);
+  assert.match(decide[10], UUID);
+});
+
+/* ---------- ร้านค้าที่หน้าเว็บ ---------- */
+
+async function webShop() {
+  const base = await start();
+  const key = (await ok('createApiKey', { name: 'ตั้งต้น', scopes: ['products.write', 'stock.write'] }, base.admin)).key;
+  await v1('POST', '/v1/products', { requestId: rid(), products: [{ sku: 'PEN', name: 'ปากกา', price: '15' }, { sku: 'BK1', name: 'สมุด', price: '25.5' }] }, key);
+  await v1('POST', '/v1/stock', { requestId: rid(), items: [{ sku: 'PEN', kind: 'receive', qty: 10 }, { sku: 'BK1', kind: 'receive', qty: 4 }] }, key);
+  const seller = await userWith(base.admin, 'seller', ['shop.sell', 'shop.view']);
+  const keeper = await userWith(base.admin, 'keeper', ['shop.stock', 'shop.products', 'shop.view']);
+  return { ...base, seller, keeper };
+}
+
+test('shop permissions are separate: view, sell, stock, products', async () => {
+  const { admin, staff, seller, keeper } = await webShop();
+  const stockOf = async (token, sku) => (await ok('inventory', {}, token)).products.find((p) => p.sku === sku).stock;
+  assert.equal((await api('inventory', {}, staff)).ok, false);
+  const inv = await ok('inventory', {}, seller.token);
+  assert.deepEqual(inv.products.map((p) => [p.sku, p.price, p.stock]), [['PEN', 15, 10], ['BK1', 25.5, 4]]);
+  // คนขายขายได้ แต่รับของ แก้ราคา แก้สต็อกไม่ได้
+  const sold = await ok('sellItems', { lines: [{ sku: 'PEN', qty: 2 }, { sku: 'BK1', qty: 1 }] }, seller.token);
+  assert.equal(sold.sales[0].amount, 55.5);
+  assert.match(sold.sales[0].uid, UUID);
+  assert.equal(await stockOf(seller.token, 'PEN'), 8);
+  assert.equal((await ok('load', {}, admin)).cash.shop, 5550);
+  assert.equal(google.rows(SALES).at(-1)[8], 'seller');
+  assert.equal((await api('saveStock', { items: [{ sku: 'PEN', kind: 'receive', qty: 5 }] }, seller.token)).ok, false);
+  assert.equal((await api('saveProducts', { products: [{ sku: 'PEN', price: '1' }] }, seller.token)).ok, false);
+  // คนดูแลสต็อกรับของและแก้ราคาได้ แต่ขายไม่ได้
+  assert.equal((await api('sellItems', { lines: [{ sku: 'PEN', qty: 1 }] }, keeper.token)).ok, false);
+  await ok('saveStock', { items: [{ sku: 'PEN', kind: 'receive', qty: 5 }, { sku: 'BK1', kind: 'count', qty: 2 }] }, keeper.token);
+  assert.equal(await stockOf(keeper.token, 'PEN'), 13);
+  assert.equal(await stockOf(keeper.token, 'BK1'), 2);
+  await ok('saveProducts', { products: [{ sku: 'PEN', price: '20' }, { sku: 'NEW', name: 'ยางลบ', price: '5' }] }, keeper.token);
+  assert.deepEqual((await ok('inventory', {}, seller.token)).products.map((p) => [p.sku, p.price]), [['PEN', 20], ['BK1', 25.5], ['NEW', 5]]);
+  assert.equal((await ok('sellItems', { lines: [{ sku: 'PEN', qty: 1 }] }, seller.token)).sales[0].amount, 20);
+  // บันทึกคำขอเก็บรหัสรายการของการขาย
+  const log = google.rows(LOG).filter((r) => r[6] === 'sellItems' && r[7] === 'สำเร็จ');
+  assert.equal(log.length, 2);
+  assert.match(log[0][10], UUID);
+});
+
+test('web sales follow the same rules as the API: server price, stock, closed day, one save', async () => {
+  const { admin, seller } = await webShop();
+  const before = google.rows(SALES).length;
+  assert.equal((await api('sellItems', { lines: [{ sku: 'PEN', qty: 11 }] }, seller.token)).ok, false);
+  assert.equal((await api('sellItems', { lines: [{ sku: 'PEN', qty: 1, price: 0.01 }, { sku: 'NOPE', qty: 1 }] }, seller.token)).ok, false);
+  assert.equal((await api('sellItems', { lines: [] }, seller.token)).ok, false);
+  assert.equal((await api('sellItems', { lines: [{ sku: 'PEN', qty: 1 }], memberId: 'M999' }, seller.token)).ok, false);
+  assert.equal(google.rows(SALES).length, before);
+  const id = randomUUID();
+  const one = await api('sellItems', { lines: [{ sku: 'PEN', qty: 1, price: 0.01, amount: 1 }], memberId: 'M001' }, seller.token, id);
+  const same = await api('sellItems', { lines: [{ sku: 'PEN', qty: 1, price: 0.01, amount: 1 }], memberId: 'M001' }, seller.token, id);
+  assert.equal(one.data.sales[0].amount, 15);
+  assert.equal(same.data.sales[0].no, one.data.sales[0].no);
+  assert.equal(google.rows(SALES).length, before + 1);
+  assert.equal(google.rows(SALES).at(-1)[4], 'M001');
+  await ok('closeDay', { counted: '15', box: 'shop' }, admin);
+  assert.match((await api('sellItems', { lines: [{ sku: 'PEN', qty: 1 }] }, seller.token)).error, /ปิดยอดเงินร้านค้า/);
+  // ปิดยอดกล่องร้านค้าแล้ว ยังขอคืนหุ้นและซื้อหุ้นได้ตามกล่องเงินหุ้น
+  assert.equal((await api('addTxn', { type: 'buyShare', amount: '10', memberId: 'M001' }, admin)).ok, true);
+});
+
+test('a new schema column or sheet for the shop appears without touching the script', async () => {
+  const { admin } = await webShop();
+  assert.deepEqual(google.sheets.get('สินค้า').cells[0].slice(0, 3), ['รหัสสินค้า', 'ชื่อสินค้า', 'ราคา']);
+  assert.ok(google.props.get('schema:products') && google.props.get('schema:stock') && google.props.get('schema:refunds'));
+  assert.equal((await ok('verifyLog', {}, admin)).ok, true);
 });

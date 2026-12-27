@@ -18,7 +18,7 @@ const TYPES = {
   deposit: { label: 'ฝากเงิน', member: true, cash: 1, savings: 1, shares: 0 },
   withdraw: { label: 'ถอนเงิน', member: true, cash: -1, savings: -1, shares: 0 },
   buyShare: { label: 'ซื้อหุ้น', member: true, cash: 1, savings: 0, shares: 1, box: 'shares' },
-  refundShare: { label: 'คืนหุ้น', member: true, cash: -1, savings: 0, shares: -1, box: 'shares' },
+  refundShare: { label: 'คืนหุ้น', member: true, cash: -1, savings: 0, shares: -1, box: 'shares', approval: true },
   income: { label: 'รายรับอื่น', member: false, cash: 1, savings: 0, shares: 0, note: true },
   expense: { label: 'รายจ่าย', member: false, cash: -1, savings: 0, shares: 0, note: true },
   opening: { label: 'เงินสดตั้งต้น', member: false, cash: 1, savings: 0, shares: 0, admin: true },
@@ -38,7 +38,8 @@ const CATALOG = [
   { key: 'txn.deposit', label: 'ฝากเงิน', area: 'บันทึกรายการ' },
   { key: 'txn.withdraw', label: 'ถอนเงิน', area: 'บันทึกรายการ' },
   { key: 'txn.buyShare', label: 'ซื้อหุ้น', area: 'บันทึกรายการ' },
-  { key: 'txn.refundShare', label: 'คืนหุ้น', area: 'บันทึกรายการ' },
+  { key: 'txn.refundShare', label: 'ขอคืนหุ้น (ต้องมีอีกคนอนุมัติ)', area: 'บันทึกรายการ' },
+  { key: 'refund.approve', label: 'อนุมัติหรือไม่อนุมัติการคืนหุ้น (ต้องไม่ใช่คนที่ขอเอง)', area: 'บันทึกรายการ' },
   { key: 'txn.income', label: 'รายรับอื่น', area: 'บันทึกรายการ' },
   { key: 'txn.expense', label: 'รายจ่าย', area: 'บันทึกรายการ' },
   { key: 'txn.opening', label: 'ตั้งเงินสดตั้งต้น (เงินร้านค้า)', area: 'บันทึกรายการ' },
@@ -53,6 +54,10 @@ const CATALOG = [
   { key: 'members.history', label: 'ดูประวัติรายการของสมาชิกแต่ละคน', area: 'สมาชิก' },
   { key: 'members.add', label: 'เพิ่มสมาชิก', area: 'สมาชิก' },
   { key: 'members.edit', label: 'แก้ไขข้อมูลและปิดบัญชีสมาชิก', area: 'สมาชิก' },
+  { key: 'shop.view', label: 'ดูสินค้า ราคา และยอดสต็อก', area: 'ร้านค้า' },
+  { key: 'shop.sell', label: 'ขายสินค้าที่หน้าเว็บ', area: 'ร้านค้า' },
+  { key: 'shop.stock', label: 'รับสินค้า นับสต็อก ปรับยอด', area: 'ร้านค้า' },
+  { key: 'shop.products', label: 'เพิ่มและแก้สินค้า ราคา', area: 'ร้านค้า' },
   { key: 'report.view', label: 'ดูรายงานสรุปรายเดือน', area: 'รายงาน' },
   { key: 'self.balance', label: 'ดูยอดเงินฝากและหุ้นของตัวเอง', area: 'บัญชีของตัวเอง' },
   { key: 'self.history', label: 'ดูรายการของตัวเอง', area: 'บัญชีของตัวเอง' },
@@ -76,7 +81,10 @@ const ACTIONS = {
   login: { fn: login, open: true },
   createFirstAdmin: { fn: createFirstAdmin, open: true },
   logout: { fn: logout, self: true },
-  load: { fn: load, self: true },
+  load: { fn: load, self: true, needs: ['refunds'] },
+  requestRefund: { fn: requestRefund, perm: 'txn.refundShare', write: true, needs: ['refunds'] },
+  cancelRefund: { fn: cancelRefund, perm: 'txn.refundShare', write: true, needs: ['refunds'] },
+  decideRefund: { fn: decideRefund, perm: 'refund.approve', write: true, needs: ['refunds'] },
   changePin: { fn: changePin, write: true, allow: (data, { user, perms }) => perms.has('self.pin') || Boolean(user.mustChange) },
   addTxn: { fn: addTxn, write: true, allow: (data, { perms }) => Object.hasOwn(TYPES, data.type) && perms.has('txn.' + data.type) },
   closeDay: { fn: closeDay, perm: 'day.close', write: true },
@@ -100,6 +108,11 @@ const ACTIONS = {
   createApiKey: { fn: createApiKey, perm: 'users.manage', write: true, cacheResult: (r) => ({ id: r.id, name: r.name, repeated: true }) },
   updateApiKey: { fn: updateApiKey, perm: 'users.manage', write: true },
   deleteApiKey: { fn: deleteApiKey, perm: 'users.manage', write: true },
+  // ร้านค้าที่หน้าเว็บ ใช้ตรรกะเดียวกับ API (ยอดเงินคำนวณที่เซิร์ฟเวอร์ ขายกับสต็อกเปลี่ยนพร้อมกัน)
+  inventory: { fn: webInventory, needs: ['products'], allow: (data, { perms }) => ['shop.view', 'shop.sell', 'shop.stock', 'shop.products'].some((p) => perms.has(p)) },
+  sellItems: { fn: webSell, perm: 'shop.sell', write: true, needs: ['products'] },
+  saveStock: { fn: webStock, perm: 'shop.stock', write: true, needs: ['products'] },
+  saveProducts: { fn: webProducts, perm: 'shop.products', write: true, needs: ['products'] },
   activityLog: { fn: activityLog, perm: 'log.view' },
   verifyLog: { fn: verifyLog, perm: 'log.view' }
 };
@@ -218,6 +231,8 @@ async function handle(req, env, ip, entry) {
   const session = await verifyToken(req.token, env);
   entry.user = session.name;
   const read = { revokedKey: 'out:' + session.id };
+  // คำสั่งที่ต้องอ่านแผ่นเสริม (เช่น คำขอคืนหุ้น) ระบุไว้ที่ needs
+  if (action.needs) read.extra = Object.fromEntries(action.needs.map((n) => [n, NEEDS[n]]));
   let requestId = '';
   if (action.write) {
     requestId = String(req.requestId || '');
@@ -240,7 +255,7 @@ async function handle(req, env, ip, entry) {
 
     const ops = [];
     const result = await action.fn(data, { db, user, perms, ops, requestId, session, env });
-    entry.txnUid = result && typeof result.uid === 'string' ? result.uid : '';
+    entry.txnUid = txnUidsOf(result);
     entry.outcome = 'สำเร็จ';
     const todo = finishOps(ops, entry);
     // บันทึกคำขอไปพร้อมกับข้อมูลในคำสั่งเดียวกัน จึงไม่มีทางที่ข้อมูลเปลี่ยนแต่ไม่มีบันทึก
@@ -694,7 +709,8 @@ function load(data, { db, user, perms }) {
     todayTxns: perms.has('txn.viewToday') ? db.txns.filter((t) => t.date === today).map(publicTxn).reverse() : [],
     // คนที่ไม่เห็นยอดเงินสด จะรู้แค่ว่าวันนี้ปิดยอดแล้วหรือยัง ไม่เห็นตัวเลข
     closed: { shop: closedOf('shop'), shares: closedOf('shares') },
-    closings: seesClosings ? [...db.closings].reverse().slice(0, 15) : []
+    closings: seesClosings ? [...db.closings].reverse().slice(0, 15) : [],
+    refunds: perms.has('txn.refundShare') || perms.has('refund.approve') ? visibleRefunds(db, user, perms) : []
   };
 }
 
@@ -730,6 +746,7 @@ function addTxn(data, ctx) {
   const { db, user, requestId } = ctx;
   const type = Object.hasOwn(TYPES, data.type) ? TYPES[data.type] : null;
   if (!type || type.internal) fail('กรุณาเลือกประเภทรายการ');
+  if (type.approval) fail('การคืนหุ้นต้องขออนุมัติ ให้กด "ขอคืนหุ้น" แล้วให้อีกคนอนุมัติ');
   const same = db.txns.find((t) => t.requestId === requestId);
   if (same) return publicTxn(same);
   const box = type.box || 'shop';
@@ -857,6 +874,88 @@ function report(data, { db }) {
 }
 
 
+/* ---------- คำขอคืนหุ้น (ต้องมีอีกคนอนุมัติ) ---------- */
+
+const NEEDS = { refunds: { sheet: 'refunds', limit: 1000 }, products: { sheet: 'products', limit: 1000 } };
+const REFUND_PENDING = 'รออนุมัติ';
+const REFUND_END = { 'อนุมัติ': 'อนุมัติแล้ว', 'ไม่อนุมัติ': 'ไม่อนุมัติ', 'ยกเลิกคำขอ': 'ยกเลิกแล้ว' };
+
+/** สถานะของคำขอ = เหตุการณ์ล่าสุดของคำขอนั้น แผ่นนี้เพิ่มแถวได้อย่างเดียว จึงย้อนดูได้ทุกขั้น */
+function refundsOf(db) {
+  const rows = ((db.extra || {}).refunds || { rows: [] }).rows;
+  const byId = new Map();
+  for (const { cells: c } of rows) {
+    const id = String(c[0]), event = String(c[1]);
+    if (event === 'ขอคืนหุ้น') {
+      byId.set(id, { id, memberId: String(c[4]), name: String(c[5]), amount: satang(c[6]), requestedBy: String(c[7]), note: String(c[8]), date: String(c[2]), time: String(c[3]),
+        status: REFUND_PENDING, decidedBy: '', decisionNote: '', txnUid: '' });
+    } else if (byId.has(id) && REFUND_END[event]) {
+      Object.assign(byId.get(id), { status: REFUND_END[event], decidedBy: String(c[7]), decisionNote: String(c[8]), txnUid: String(c[9] || '') });
+    }
+  }
+  return [...byId.values()];
+}
+
+/** ผู้อนุมัติเห็นทุกคำขอ คนอื่นเห็นเฉพาะที่ตัวเองขอ รายการรออนุมัติขึ้นก่อน */
+function visibleRefunds(db, user, perms) {
+  const list = refundsOf(db).filter((r) => perms.has('refund.approve') || r.requestedBy === user.name);
+  const pending = list.filter((r) => r.status === REFUND_PENDING);
+  return [...pending, ...list.filter((r) => r.status !== REFUND_PENDING).reverse().slice(0, 30)];
+}
+
+function refundRow(id, event, member, amount, by, note, txnUid) {
+  const at = now();
+  return { op: 'append', sheet: 'refunds', rows: [[id, event, at.date, at.time, member.id, member.name, amount / 100, by, note, txnUid]] };
+}
+
+function requestRefund(data, { db, user, ops }) {
+  const member = findMember(db, data.memberId);
+  if (!member.active) fail('สมาชิกคนนี้ปิดบัญชีแล้ว');
+  const amount = parseAmount(data.amount);
+  const note = text(data.note, 100);
+  const held = sum(db.txns.filter((t) => t.memberId === member.id), 'shares');
+  const reserved = sum(refundsOf(db).filter((r) => r.memberId === member.id && r.status === REFUND_PENDING), 'amount');
+  if (amount + reserved > held) fail(`หุ้นไม่พอ มีอยู่ ${baht(held)}${reserved ? ` (มีคำขอรออนุมัติอยู่ ${baht(reserved)})` : ''}`);
+  const id = crypto.randomUUID();
+  ops.push(refundRow(id, 'ขอคืนหุ้น', member, amount, user.name, note, ''), auditOp(user, 'ขอคืนหุ้น', `${member.id} ${baht(amount)}`));
+  return { id, memberId: member.id, name: member.name, amount, requestedBy: user.name, status: REFUND_PENDING };
+}
+
+function cancelRefund(data, { db, user, ops }) {
+  const r = refundsOf(db).find((x) => x.id === String(data.id)) || fail('ไม่พบคำขอนี้');
+  if (r.status !== REFUND_PENDING) fail(`คำขอนี้${r.status}ไปแล้ว`);
+  if (r.requestedBy !== user.name) fail('ยกเลิกได้เฉพาะคำขอที่ตัวเองขอ');
+  ops.push(refundRow(r.id, 'ยกเลิกคำขอ', { id: r.memberId, name: r.name }, r.amount, user.name, text(data.note, 100), ''), auditOp(user, 'ยกเลิกคำขอคืนหุ้น', `${r.memberId} ${baht(r.amount)}`));
+  return { id: r.id, status: 'ยกเลิกแล้ว' };
+}
+
+function decideRefund(data, ctx) {
+  const { db, user, ops } = ctx;
+  const r = refundsOf(db).find((x) => x.id === String(data.id)) || fail('ไม่พบคำขอนี้');
+  if (r.status !== REFUND_PENDING) fail(`คำขอนี้${r.status}ไปแล้ว`);
+  // คนขอกับคนอนุมัติต้องเป็นคนละคน ไม่ยกเว้นผู้ดูแลระบบ
+  if (r.requestedBy === user.name) fail('ผู้อนุมัติต้องไม่ใช่คนเดียวกับผู้ขอ กรุณาให้อีกคนทำ');
+  const member = db.members.find((m) => m.id === r.memberId) || fail('ไม่พบสมาชิก');
+  const note = text(data.note, 100);
+  if (data.decision === 'reject') {
+    required(note, 'กรุณาเขียนเหตุผลที่ไม่อนุมัติ');
+    ops.push(refundRow(r.id, 'ไม่อนุมัติ', member, r.amount, user.name, note, ''), auditOp(user, 'ไม่อนุมัติคืนหุ้น', `${member.id} ${baht(r.amount)} / ${note}`));
+    return { id: r.id, status: 'ไม่อนุมัติ' };
+  }
+  if (data.decision !== 'approve') fail('กรุณาเลือกอนุมัติหรือไม่อนุมัติ');
+  if (!member.active) fail('สมาชิกคนนี้ปิดบัญชีแล้ว');
+  requireOpenDay(db, 'shares');
+  const t = {
+    label: TYPES.refundShare.label, memberId: member.id, name: member.name, amount: r.amount, note: `ขอโดย ${r.requestedBy} อนุมัติโดย ${user.name}`,
+    cash: -r.amount, savings: 0, shares: -r.amount, voids: '', voidedBy: '', box: 'shares'
+  };
+  // ตรวจหุ้นของสมาชิกและเงินในกล่องเงินหุ้นอีกครั้งตอนอนุมัติ เพราะอาจเปลี่ยนไปหลังจากขอ
+  checkBalances(db.txns, member.id, t, 'shares');
+  const out = writeTxn(t, ctx);
+  ops.push(refundRow(r.id, 'อนุมัติ', member, r.amount, user.name, note, t.uid), auditOp(user, 'อนุมัติคืนหุ้น', `${member.id} ${baht(r.amount)} / ขอโดย ${r.requestedBy}`));
+  return { ...out, request: { id: r.id, status: 'อนุมัติแล้ว' } };
+}
+
 /* ---------- กุญแจ API และ API สำหรับระบบภายนอก ---------- */
 
 // ขอบเขตที่กำหนดให้กุญแจแต่ละดอกได้ เพิ่มรายการที่นี่เมื่อมีข้อมูลประเภทใหม่
@@ -958,6 +1057,9 @@ const API_ROUTES = {
   'POST /v1/sales': { scope: 'sales.write', write: true, fn: apiSales }
 };
 
+// รหัสรายการ (UUID) ที่คำสั่งนี้สร้างขึ้น ใส่ในบันทึกคำขอ (รายการเดียว หรือหลายรายการจากการขายหลายใบ)
+const txnUidsOf = (result) => (result && typeof result.uid === 'string' ? result.uid : result && Array.isArray(result.sales) ? result.sales.map((s) => s.uid).filter(Boolean).join(',') : '');
+
 const apiStatus = (err) => err.status || (err.userMessage ? 400 : 500);
 
 async function apiFetch(request, env, ctx) {
@@ -1023,7 +1125,7 @@ async function runApi(request, url, env, entry) {
 
     const ops = [];
     const result = await route.fn(body, { db, ops, env, url, requestId, key, by: { name: entry.user }, entry });
-    entry.txnUid = result && Array.isArray(result.sales) ? result.sales.map((s) => s.uid).filter(Boolean).join(',') : '';
+    entry.txnUid = txnUidsOf(result);
     entry.outcome = 'สำเร็จ';
     const todo = finishOps(ops, entry);
     if (!route.write) return result;
@@ -1206,4 +1308,31 @@ async function apiSales(body, { db, ops, env, requestId, key, by }) {
   }
   if (prepared.length) ops.push(auditOp(by, 'บันทึกการขายผ่าน API', `${prepared.length} รายการ รวม ${baht(prepared.reduce((n, s) => n + s.amount, 0))}`));
   return { sales: results };
+}
+
+/* ---------- ร้านค้าที่หน้าเว็บ (ใช้ตรรกะเดียวกับ API ด้านบน) ---------- */
+
+function needShop() {
+  if (adapterVersion < 4) fail('ต้องอัปเดต Apps Script เป็นรุ่นล่าสุดก่อนจึงจะใช้ร้านค้าได้');
+}
+
+function webInventory(data, ctx) {
+  needShop();
+  return apiInventory({}, { ...ctx, url: new URL('https://x/?') });
+}
+
+function webSell(data, ctx) {
+  needShop();
+  const lines = Array.isArray(data.lines) ? data.lines : [];
+  return apiSales({ sales: [{ lines, memberId: data.memberId || undefined }] }, { ...ctx, key: { id: 'web' }, by: { name: ctx.user.name } });
+}
+
+function webStock(data, ctx) {
+  needShop();
+  return apiStock(data, { ...ctx, by: { name: ctx.user.name } });
+}
+
+function webProducts(data, ctx) {
+  needShop();
+  return apiProducts(data, { ...ctx, by: { name: ctx.user.name } });
 }
