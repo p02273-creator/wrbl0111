@@ -203,3 +203,110 @@ test('many correct logins do not lock anyone', async () => {
   await start();
   for (let i = 0; i < 40; i++) assert.equal((await api('login', { name: 'ครู', pin: '482913' })).ok, true);
 });
+
+test('permission groups: a group grants only what it lists, and edits apply at once', async () => {
+  const { admin, txn } = await start();
+  const made = await ok('saveGroup', { name: 'ผู้ขาย', perms: ['txn.deposit'] }, admin);
+  const gid = made.groups[0].id;
+  assert.ok(made.catalog.some((p) => p.key === 'txn.deposit'));
+  await ok('saveUser', { name: 'seller', pin: '264813' }, admin);
+  await ok('setPermissions', { name: 'seller', groupId: gid, perms: [] }, admin);
+  const seller = (await ok('login', { name: 'seller', pin: '264813' })).token;
+
+  assert.equal((await txn('deposit', '100', seller)).ok, true);
+  for (const type of ['withdraw', 'buyShare', 'income', 'opening']) assert.equal((await txn(type, '1', seller)).ok, false, type);
+  for (const action of ['voidTxn', 'closeDay', 'reopenDay', 'report', 'addMembers', 'updateMember', 'listUsers', 'saveUser',
+    'deleteUser', 'saveMemberLogin', 'createMemberAccounts', 'setPermissions', 'listGroups', 'saveGroup', 'deleteGroup']) {
+    assert.equal((await api(action, { month: '2026-12', name: 'x', pin: '264813', id: 'M001' }, seller)).ok, false, action);
+  }
+  const view = await ok('load', {}, seller);
+  assert.equal(view.cash, null);
+  assert.deepEqual(view.closings, []);
+  assert.deepEqual(view.user.perms, ['txn.deposit']);
+
+  // แก้กลุ่ม มีผลทันทีโดยไม่ต้องเข้าสู่ระบบใหม่
+  await ok('saveGroup', { id: gid, name: 'ผู้ขาย', perms: ['txn.deposit', 'txn.withdraw'] }, admin);
+  assert.equal((await txn('withdraw', '10', seller)).ok, true);
+  // ลบกลุ่มที่ยังมีคนอยู่ไม่ได้
+  assert.equal((await api('deleteGroup', { id: gid }, admin)).ok, false);
+  await ok('setPermissions', { name: 'seller', groupId: '', perms: [] }, admin);
+  assert.equal((await txn('deposit', '1', seller)).ok, false);
+  assert.equal((await api('load', {}, seller)).ok, true);
+  await ok('deleteGroup', { id: gid }, admin);
+  assert.equal((await ok('listGroups', {}, admin)).groups.length, 0);
+});
+
+test('individual permissions work without a group', async () => {
+  const { admin } = await start();
+  await ok('saveUser', { name: 'checker', pin: '573918' }, admin);
+  const checker = (await ok('login', { name: 'checker', pin: '573918' })).token;
+  assert.equal((await api('report', { month: '2026-12' }, checker)).ok, false);
+  await ok('setPermissions', { name: 'checker', groupId: '', perms: ['report.view'] }, admin);
+  assert.equal((await api('report', { month: '2026-12' }, checker)).ok, true);
+  assert.equal((await api('setPermissions', { name: 'checker', perms: ['report.view'] }, admin)).ok, true);
+  assert.equal((await api('setPermissions', { name: 'ครู', perms: [] }, admin)).ok, false);
+  assert.equal((await api('setPermissions', { name: 'checker', perms: ['made.up'] }, admin)).ok, true);
+  assert.equal((await api('report', { month: '2026-12' }, checker)).ok, false);
+});
+
+test('a user manager who is not an admin cannot raise their own power', async () => {
+  const { admin } = await start();
+  await ok('saveUser', { name: 'helper', pin: '846372' }, admin);
+  await ok('setPermissions', { name: 'helper', groupId: '', perms: ['users.manage'] }, admin);
+  const helper = (await ok('login', { name: 'helper', pin: '846372' })).token;
+  assert.equal((await api('saveUser', { name: 'boss', pin: '918273', role: 'admin' }, helper)).ok, false);
+  assert.equal((await api('saveUser', { name: 'ครู', pin: '918273' }, helper)).ok, false);
+  assert.equal((await api('setPermissions', { name: 'helper', perms: ['users.manage', 'txn.void'] }, helper)).ok, false);
+  assert.equal((await api('saveGroup', { name: 'ใหญ่', perms: ['users.manage'] }, helper)).ok, false);
+  assert.equal((await api('saveUser', { name: 'clerk', pin: '918273', perms: ['txn.deposit'] }, helper)).ok, true);
+  const made = await ok('saveGroup', { name: 'เสริม', perms: ['report.view'] }, admin);
+  assert.equal((await api('setPermissions', { name: 'clerk', groupId: made.groups[0].id, perms: ['txn.deposit'] }, helper)).ok, true);
+});
+
+test('every member gets an own account with a one-time PIN, and can change it', async () => {
+  const { admin, staff } = await start();
+  await ok('addMembers', { members: [{ name: 'สมมติ สอง', room: 'ป.5/2' }, { name: 'สมมติ สาม', room: 'ป.5/3' }] }, admin);
+  assert.equal((await api('createMemberAccounts', {}, staff)).ok, false);
+  const id = randomUUID();
+  const made = await ok('createMemberAccounts', {}, admin, id);
+  assert.equal(made.accounts.length, 3);
+  assert.deepEqual(made.accounts.map((a) => a.id), ['M001', 'M002', 'M003']);
+  assert.ok(made.accounts.every((a) => /^\d{6}$/.test(a.pin)));
+  assert.equal(new Set(made.accounts.map((a) => a.pin)).size, 3);
+  // ส่งซ้ำด้วยรหัสคำขอเดิม ต้องไม่เห็น PIN อีก
+  const again = await ok('createMemberAccounts', {}, admin, id);
+  assert.deepEqual(again, { count: 3, repeated: true });
+  assert.equal((await api('createMemberAccounts', {}, admin)).ok, false);
+
+  const [one, two] = made.accounts;
+  const t1 = (await ok('login', { name: one.id, pin: one.pin })).token;
+  const home = await ok('load', {}, t1);
+  assert.equal(home.member.id, 'M001');
+  assert.equal(home.user.mustChange, true);
+  assert.equal((await api('memberHistory', { id: 'M002' }, t1)).ok, false);
+  assert.equal((await api('memberHistory', { id: 'M001' }, t1)).ok, true);
+  assert.equal((await api('listUsers', {}, t1)).ok, false);
+
+  assert.equal((await api('changePin', { current: '111112', pin: '654321' }, t1)).ok, false);
+  assert.equal((await api('changePin', { current: one.pin, pin: one.pin }, t1)).ok, false);
+  await ok('changePin', { current: one.pin, pin: '654218' }, t1);
+  assert.equal((await api('load', {}, t1)).code, 'LOGIN');
+  assert.equal((await api('login', { name: one.id, pin: one.pin })).ok, false);
+  const fresh = (await ok('login', { name: one.id, pin: '654218' })).token;
+  assert.equal((await ok('load', {}, fresh)).user.mustChange, false);
+  assert.equal((await ok('login', { name: two.id, pin: two.pin })).name, 'M002');
+});
+
+test('a member account can also be given staff permissions, and keeps them after a PIN reset', async () => {
+  const { admin } = await start();
+  await ok('createMemberAccounts', {}, admin);
+  const g = (await ok('saveGroup', { name: 'ผู้ขาย', perms: ['txn.deposit', 'members.view'] }, admin)).groups[0].id;
+  await ok('setPermissions', { name: 'M001', groupId: g, perms: [] }, admin);
+  await ok('saveMemberLogin', { id: 'M001', pin: '482916' }, admin);
+  const seller = (await ok('login', { name: 'M001', pin: '482916' })).token;
+  const view = await ok('load', {}, seller);
+  assert.equal(view.user.role, 'member');
+  assert.deepEqual([...view.user.perms].sort(), ['members.view', 'txn.deposit']);
+  assert.equal((await api('addTxn', { type: 'deposit', amount: '5', memberId: 'M001' }, seller)).ok, true);
+  assert.equal((await api('addTxn', { type: 'withdraw', amount: '1', memberId: 'M001' }, seller)).ok, false);
+});

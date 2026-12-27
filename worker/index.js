@@ -23,23 +23,54 @@ const TYPES = {
 };
 const VOID_LABEL = 'ยกเลิกรายการ';
 
+// สิทธิ์ทั้งหมดที่ระบบมี ใช้ทั้งตรวจฝั่งเซิร์ฟเวอร์และแสดงในหน้าตั้งสิทธิ์
+const CATALOG = [
+  { key: 'txn.deposit', label: 'ฝากเงิน', area: 'บันทึกรายการ' },
+  { key: 'txn.withdraw', label: 'ถอนเงิน', area: 'บันทึกรายการ' },
+  { key: 'txn.buyShare', label: 'ซื้อหุ้น', area: 'บันทึกรายการ' },
+  { key: 'txn.refundShare', label: 'คืนหุ้น', area: 'บันทึกรายการ' },
+  { key: 'txn.income', label: 'รายรับอื่น', area: 'บันทึกรายการ' },
+  { key: 'txn.expense', label: 'รายจ่าย', area: 'บันทึกรายการ' },
+  { key: 'txn.opening', label: 'ตั้งเงินสดตั้งต้น', area: 'บันทึกรายการ' },
+  { key: 'txn.void', label: 'ยกเลิกรายการ', area: 'แก้ไขรายการ' },
+  { key: 'day.close', label: 'ปิดยอดประจำวัน (และเห็นยอดเงินสดที่ควรมี)', area: 'ปิดยอด' },
+  { key: 'day.reopen', label: 'เปิดวันอีกครั้ง', area: 'ปิดยอด' },
+  { key: 'members.view', label: 'ดูรายชื่อและยอดของสมาชิกทุกคน', area: 'สมาชิก' },
+  { key: 'members.manage', label: 'เพิ่มและแก้ไขสมาชิก', area: 'สมาชิก' },
+  { key: 'report.view', label: 'ดูรายงาน', area: 'รายงาน' },
+  { key: 'users.manage', label: 'จัดการผู้ใช้ กลุ่มสิทธิ์ และบัญชีสมาชิก', area: 'ผู้ดูแลระบบ' }
+];
+const ALL_PERMS = CATALOG.map((p) => p.key);
+// บัญชี "เจ้าหน้าที่" เดิมที่ยังไม่เคยตั้งสิทธิ์ใหม่ จะได้สิทธิ์เท่าที่เคยมี
+const STAFF_DEFAULT = ['txn.deposit', 'txn.withdraw', 'txn.buyShare', 'txn.refundShare', 'txn.income', 'txn.expense', 'day.close', 'members.view', 'report.view'];
+const NO_PERM = 'คุณไม่มีสิทธิ์ทำรายการนี้ กรุณาแจ้งผู้ดูแลระบบ';
+const cleanPerms = (list) => [...new Set((Array.isArray(list) ? list : []).filter((p) => ALL_PERMS.includes(p)))];
+
 const ACTIONS = {
+  // ทุกคำสั่งต้องระบุ open, self, perm หรือ allow อย่างใดอย่างหนึ่ง ถ้าไม่ระบุจะถูกปฏิเสธเสมอ
   login: { fn: login, open: true },
   createFirstAdmin: { fn: createFirstAdmin, open: true },
-  logout: { fn: logout, member: true },
-  load: { fn: load, member: true },
-  addTxn: { fn: addTxn, write: true },
-  closeDay: { fn: closeDay, write: true },
-  report: { fn: report },
-  memberHistory: { fn: memberHistory },
-  voidTxn: { fn: voidTxn, admin: true, write: true },
-  reopenDay: { fn: reopenDay, admin: true, write: true },
-  addMembers: { fn: addMembers, admin: true, write: true },
-  updateMember: { fn: updateMember, admin: true, write: true },
-  listUsers: { fn: (data, ctx) => listUsers(ctx.db.users), admin: true },
-  saveUser: { fn: saveUser, admin: true, write: true },
-  deleteUser: { fn: deleteUser, admin: true, write: true },
-  saveMemberLogin: { fn: saveMemberLogin, admin: true, write: true }
+  logout: { fn: logout, self: true },
+  load: { fn: load, self: true },
+  changePin: { fn: changePin, self: true, write: true },
+  addTxn: { fn: addTxn, write: true, allow: (data, { perms }) => Object.hasOwn(TYPES, data.type) && perms.has('txn.' + data.type) },
+  closeDay: { fn: closeDay, perm: 'day.close', write: true },
+  report: { fn: report, perm: 'report.view' },
+  // สมาชิกดูประวัติของตัวเองได้เสมอ ของคนอื่นต้องมีสิทธิ์ดูสมาชิก
+  memberHistory: { fn: memberHistory, allow: (data, { user, perms }) => perms.has('members.view') || (Boolean(user.memberId) && String(data.id) === user.memberId) },
+  voidTxn: { fn: voidTxn, perm: 'txn.void', write: true },
+  reopenDay: { fn: reopenDay, perm: 'day.reopen', write: true },
+  addMembers: { fn: addMembers, perm: 'members.manage', write: true },
+  updateMember: { fn: updateMember, perm: 'members.manage', write: true },
+  listUsers: { fn: (data, ctx) => listUsers(ctx.db.users), perm: 'users.manage' },
+  saveUser: { fn: saveUser, perm: 'users.manage', write: true },
+  deleteUser: { fn: deleteUser, perm: 'users.manage', write: true },
+  saveMemberLogin: { fn: saveMemberLogin, perm: 'users.manage', write: true },
+  createMemberAccounts: { fn: createMemberAccounts, perm: 'users.manage', write: true, cacheResult: (r) => ({ count: r.accounts.length, repeated: true }) },
+  setPermissions: { fn: setPermissions, perm: 'users.manage', write: true },
+  listGroups: { fn: listGroups, perm: 'users.manage' },
+  saveGroup: { fn: saveGroup, perm: 'users.manage', write: true },
+  deleteGroup: { fn: deleteGroup, perm: 'users.manage', write: true }
 };
 
 export default {
@@ -95,19 +126,19 @@ async function handle(req, env, ip) {
     const user = db.users.find((u) => u.name === session.name);
     // salt เปลี่ยนทุกครั้งที่ตั้ง PIN ใหม่ การเข้าสู่ระบบเดิมจึงใช้ไม่ได้ทันที
     if (db.revoked || !user || user.salt !== session.salt) fail('กรุณาเข้าสู่ระบบใหม่', 'LOGIN');
-    // บัญชีสมาชิกใช้ได้เฉพาะคำสั่งที่ระบุ member: true ที่เหลือปฏิเสธทั้งหมด
-    if (user.role === 'member' && !action.member) fail('บัญชีสมาชิกดูได้เฉพาะยอดของตัวเอง');
-    if (action.admin && user.role !== 'admin') fail('เฉพาะครูผู้ดูแลเท่านั้น');
+    // สิทธิ์อ่านใหม่จากชีตทุกคำขอ ผู้ดูแลเปลี่ยนสิทธิ์แล้วมีผลทันที
+    const perms = permsOf(user, db);
+    if (!action.self && !(action.perm ? perms.has(action.perm) : action.allow && action.allow(data, { user, perms }))) fail(NO_PERM);
     // กดซ้ำหรือเน็ตหลุดแล้วส่งใหม่ จะได้ผลเดิม ไม่บันทึกซ้ำ
     if (db.done) return db.done.result;
 
     const ops = [];
-    const result = await action.fn(data, { db, user, ops, requestId, session, env });
+    const result = await action.fn(data, { db, user, perms, ops, requestId, session, env });
     if (!action.write) {
       if (ops.length) await store(env, { op: 'commit', ops });
       return result;
     }
-    const saved = await store(env, { op: 'commit', expect: db.version, requestKey: read.requestKey, result, ops });
+    const saved = await store(env, { op: 'commit', expect: db.version, requestKey: read.requestKey, result: action.cacheResult ? action.cacheResult(result) : result, ops });
     if (saved.done) return saved.done.result;
     if (!saved.conflict) return result;
   }
@@ -158,7 +189,7 @@ async function readDb(env, extra = {}) {
     row: i + 2, date: String(r[0]), time: String(r[1]), expected: satang(r[2]), counted: satang(r[3]),
     diff: satang(r[4]), note: String(r[5]), by: String(r[6]), closed: String(r[7]) === 'ปิดแล้ว'
   })).filter((c) => c.date);
-  return { ...raw, txns, members, closings };
+  return { ...raw, txns, members, closings, groups: Array.isArray(raw.groups) ? raw.groups : [] };
 }
 
 /* ---------- ผู้ใช้ PIN และการเข้าสู่ระบบ ---------- */
@@ -176,11 +207,13 @@ async function hashPin(pin, salt) {
   return out;
 }
 
-async function makeUser(name, role, pin, memberId) {
+async function makeUser(name, role, pin, extra = {}) {
   if (!/^\d{6,12}$/.test(pin)) fail('PIN ต้องเป็นตัวเลข 6 ถึง 12 หลัก');
   if (/^(\d)\1+$/.test(pin) || '01234567890123'.includes(pin)) fail('PIN นี้เดาง่ายเกินไป กรุณาเปลี่ยน');
   const salt = crypto.randomUUID();
-  return { name, role, salt, hash: await hashPin(pin, salt), ...(memberId ? { memberId } : {}) };
+  const keep = {};
+  for (const k of ['memberId', 'groupId', 'perms', 'mustChange']) if (extra[k]) keep[k] = extra[k];
+  return { name, role, salt, hash: await hashPin(pin, salt), ...keep };
 }
 
 const userOp = (user) => ({ op: 'setProp', key: 'user:' + user.name, value: JSON.stringify(user) });
@@ -244,17 +277,121 @@ function logout(data, { ops, session }) {
 }
 
 function listUsers(users) {
-  return users.map((u) => ({ name: u.name, role: u.role, ...(u.memberId ? { memberId: u.memberId } : {}) }));
+  return users.map((u) => ({
+    name: u.name, role: u.role, memberId: u.memberId || '', groupId: u.groupId || '',
+    perms: Array.isArray(u.perms) ? u.perms : (u.role === 'staff' && !u.groupId ? STAFF_DEFAULT : [])
+  }));
+}
+
+/** สิทธิ์จริงของผู้ใช้ = สิทธิ์จากกลุ่ม + สิทธิ์ที่ตั้งให้รายคน ส่วนผู้ดูแลระบบได้ทุกสิทธิ์เสมอ */
+function permsOf(user, db) {
+  if (user.role === 'admin') return new Set(ALL_PERMS);
+  const set = new Set(Array.isArray(user.perms) ? user.perms : []);
+  const group = db.groups.find((g) => g.id === user.groupId);
+  if (group) for (const p of group.perms || []) set.add(p);
+  if (user.role === 'staff' && !user.groupId && !Array.isArray(user.perms)) for (const p of STAFF_DEFAULT) set.add(p);
+  return new Set([...set].filter((p) => ALL_PERMS.includes(p)));
+}
+
+const isAdmin = (user) => user.role === 'admin';
+
+function checkGroupId(db, groupId) {
+  const id = text(groupId, 40);
+  if (id && !db.groups.some((g) => g.id === id)) fail('ไม่พบกลุ่มสิทธิ์นี้');
+  return id;
 }
 
 async function saveUser(data, { db, user, ops }) {
   const name = required(text(data.name, 30), 'กรุณาใส่ชื่อผู้ใช้');
-  const role = data.role === 'admin' ? 'admin' : 'staff';
-  if (db.users.some((u) => u.name === name && u.role === 'member')) fail('ชื่อนี้เป็นบัญชีสมาชิก กรุณาใช้ชื่ออื่น');
-  if (name === user.name && role !== 'admin') fail('ลดสิทธิ์ของตัวเองไม่ได้');
-  const saved = await makeUser(name, role, String(data.pin));
-  ops.push(userOp(saved), auditOp(user, 'ตั้งผู้ใช้', name + ' / ' + (role === 'admin' ? 'ครูผู้ดูแล' : 'เจ้าหน้าที่')));
+  const old = db.users.find((u) => u.name === name);
+  if (old && old.memberId) fail('ชื่อนี้เป็นบัญชีสมาชิก ให้ตั้ง PIN ที่หน้าของสมาชิกคนนั้น');
+  const legacyStaff = data.role === 'staff';
+  const role = data.role === 'admin' || (data.role === undefined && old && old.role === 'admin') ? 'admin' : 'user';
+  // คนที่ไม่ใช่ผู้ดูแลระบบ ตั้งหรือแก้ผู้ดูแลระบบไม่ได้ เพื่อไม่ให้ยกสิทธิ์ตัวเองจนสูงสุด
+  if (!isAdmin(user) && (role === 'admin' || (old && old.role === 'admin'))) fail(NO_PERM);
+  if (name === user.name && isAdmin(user) && role !== 'admin') fail('ลดสิทธิ์ของตัวเองไม่ได้');
+  const groupId = data.groupId !== undefined ? checkGroupId(db, data.groupId) : (old && old.groupId) || '';
+  let perms;
+  if (data.perms !== undefined) perms = cleanPerms(data.perms);
+  else if (old) perms = Array.isArray(old.perms) ? old.perms : (old.role === 'staff' && !old.groupId ? STAFF_DEFAULT : undefined);
+  else if (legacyStaff) perms = STAFF_DEFAULT;
+  if (!isAdmin(user) && ((perms || []).includes('users.manage') || groupGrantsUsers(db, groupId))) fail(NO_PERM);
+  const saved = await makeUser(name, role, String(data.pin), { groupId, perms });
+  ops.push(userOp(saved), auditOp(user, 'ตั้งผู้ใช้', name + (role === 'admin' ? ' / ผู้ดูแลระบบ' : '')));
   return listUsers([...db.users.filter((u) => u.name !== name), saved]);
+}
+
+const groupGrantsUsers = (db, groupId) => Boolean(groupId) && db.groups.some((g) => g.id === groupId && (g.perms || []).includes('users.manage'));
+
+/** ตั้งกลุ่มและสิทธิ์รายคน โดยไม่แตะ PIN จึงมีผลทันทีโดยไม่ต้องให้เจ้าตัวเข้าสู่ระบบใหม่ */
+function setPermissions(data, { db, user, ops }) {
+  const target = db.users.find((u) => u.name === text(data.name, 30)) || fail('ไม่พบผู้ใช้นี้');
+  if (target.role === 'admin') fail('ผู้ดูแลระบบมีสิทธิ์ทุกอย่างอยู่แล้ว');
+  const groupId = checkGroupId(db, data.groupId);
+  const perms = cleanPerms(data.perms);
+  if (!isAdmin(user) && (perms.includes('users.manage') || groupGrantsUsers(db, groupId))) fail(NO_PERM);
+  const saved = { ...target, perms };
+  if (groupId) saved.groupId = groupId; else delete saved.groupId;
+  ops.push(userOp(saved), auditOp(user, 'ตั้งสิทธิ์ผู้ใช้', target.name));
+  return listUsers(db.users.map((u) => (u.name === target.name ? saved : u)));
+}
+
+/* ---------- กลุ่มสิทธิ์ ---------- */
+
+const groupsReply = (groups) => ({ groups: groups.map(({ id, name, perms }) => ({ id, name, perms })), catalog: CATALOG });
+
+function listGroups(data, { db }) { return groupsReply(db.groups); }
+
+function saveGroup(data, { db, user, ops }) {
+  const name = required(text(data.name, 30), 'กรุณาตั้งชื่อกลุ่ม');
+  const perms = cleanPerms(data.perms);
+  if (!perms.length) fail('กรุณาเลือกสิทธิ์อย่างน้อย 1 อย่าง');
+  const old = data.id ? db.groups.find((g) => g.id === String(data.id)) || fail('ไม่พบกลุ่มนี้') : null;
+  if (!isAdmin(user) && (perms.includes('users.manage') || (old && (old.perms || []).includes('users.manage')))) fail(NO_PERM);
+  if (db.groups.some((g) => g.name === name && (!old || g.id !== old.id))) fail(`มีกลุ่ม "${name}" อยู่แล้ว`);
+  const group = { id: old ? old.id : 'g' + crypto.randomUUID().slice(0, 8), name, perms };
+  ops.push({ op: 'setProp', key: 'group:' + group.id, value: JSON.stringify(group) }, auditOp(user, 'ตั้งกลุ่มสิทธิ์', name));
+  return groupsReply([...db.groups.filter((g) => g.id !== group.id), group]);
+}
+
+function deleteGroup(data, { db, user, ops }) {
+  const group = db.groups.find((g) => g.id === String(data.id)) || fail('ไม่พบกลุ่มนี้');
+  const used = db.users.filter((u) => u.groupId === group.id).length;
+  if (used) fail(`ยังมีผู้ใช้ ${used} คนอยู่ในกลุ่มนี้ กรุณาย้ายออกก่อน`);
+  if (!isAdmin(user) && (group.perms || []).includes('users.manage')) fail(NO_PERM);
+  ops.push({ op: 'delProp', key: 'group:' + group.id }, auditOp(user, 'ลบกลุ่มสิทธิ์', group.name));
+  return groupsReply(db.groups.filter((g) => g.id !== group.id));
+}
+
+/* ---------- บัญชีสมาชิก ---------- */
+
+function randomPin() {
+  for (;;) {
+    const pin = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, '0');
+    if (!/^(\d)\1+$/.test(pin) && !'01234567890123'.includes(pin)) return pin;
+  }
+}
+
+/** สร้างบัญชีให้สมาชิกที่ยังไม่มี ใช้รหัสสมาชิกเป็นชื่อผู้ใช้ PIN สุ่มแสดงครั้งเดียว และบังคับให้เปลี่ยนตอนเข้าครั้งแรก */
+async function createMemberAccounts(data, { db, user, ops }) {
+  const missing = db.members.filter((m) => m.active && !db.users.some((u) => u.name === m.id));
+  if (!missing.length) fail('สมาชิกทุกคนมีบัญชีแล้ว');
+  const accounts = [];
+  for (const m of missing) {
+    const pin = randomPin();
+    ops.push(userOp(await makeUser(m.id, 'member', pin, { memberId: m.id, mustChange: true })));
+    accounts.push({ id: m.id, name: m.name, room: m.room, pin });
+  }
+  ops.push(auditOp(user, 'สร้างบัญชีสมาชิก', accounts.length + ' คน'));
+  return { accounts };
+}
+
+async function changePin(data, { user, ops }) {
+  if (await hashPin(String(data.current), user.salt) !== user.hash) fail('PIN เดิมไม่ถูกต้อง');
+  if (String(data.pin) === String(data.current)) fail('PIN ใหม่ต้องไม่ซ้ำกับ PIN เดิม');
+  const saved = await makeUser(user.name, user.role, String(data.pin), { memberId: user.memberId, groupId: user.groupId, perms: user.perms });
+  ops.push(userOp(saved), auditOp(user, 'เปลี่ยน PIN', ''));
+  return true;
 }
 
 async function saveMemberLogin(data, { db, user, ops }) {
@@ -263,7 +400,7 @@ async function saveMemberLogin(data, { db, user, ops }) {
   // ชื่อผู้ใช้ของสมาชิกคือรหัสสมาชิก เช่น M001
   const old = db.users.find((u) => u.name === member.id);
   if (old && old.role !== 'member') fail('ชื่อนี้ถูกใช้เป็นบัญชีเจ้าหน้าที่แล้ว');
-  const saved = await makeUser(member.id, 'member', String(data.pin), member.id);
+  const saved = await makeUser(member.id, 'member', String(data.pin), { memberId: member.id, groupId: old && old.groupId, perms: old && old.perms, mustChange: true });
   ops.push(userOp(saved), auditOp(user, 'ตั้งบัญชีสมาชิก', member.id));
   return listUsers([...db.users.filter((u) => u.name !== member.id), saved]);
 }
@@ -338,20 +475,23 @@ function publicTxn(t) {
 
 const publicMember = ({ row, ...m }) => m;
 
-function memberHome(db, user) {
+const identity = (user, perms) => ({ name: user.name, role: user.role, perms: [...perms], mustChange: Boolean(user.mustChange) });
+
+function memberHome(db, user, perms) {
+  if (!user.memberId) return { user: identity(user, perms), today: now().date, member: null, txns: [] };
   const m = db.members.find((x) => x.id === user.memberId);
-  if (!m || !m.active) fail('ไม่พบบัญชีสมาชิก กรุณาแจ้งครูผู้ดูแล');
+  if (!m || !m.active) fail('ไม่พบบัญชีสมาชิก กรุณาแจ้งผู้ดูแลระบบ');
   const own = db.txns.filter((t) => t.memberId === m.id);
   // ส่งเฉพาะข้อมูลของสมาชิกคนนี้ ไม่ส่งเงินสดรวม รายชื่อสมาชิกอื่น หรือชื่อผู้บันทึก
   return {
-    user: { name: user.name, role: 'member' }, today: now().date,
+    user: identity(user, perms), today: now().date,
     member: { id: m.id, name: m.name, room: m.room, savings: sum(own, 'savings'), shares: sum(own, 'shares') },
     txns: own.map(({ by, ...t }) => publicTxn(t)).reverse().slice(0, 100)
   };
 }
 
-function load(data, { db, user }) {
-  if (user.role === 'member') return memberHome(db, user);
+function load(data, { db, user, perms }) {
+  if (!perms.size) return memberHome(db, user, perms);
   const today = now().date;
   const byId = new Map(db.members.map((m) => [m.id, m]));
   for (const t of db.txns) {
@@ -360,10 +500,14 @@ function load(data, { db, user }) {
     m.savings += t.savings;
     m.shares += t.shares;
   }
+  // ยอดเงินสดและประวัติปิดยอดเห็นได้เฉพาะคนที่ปิดยอดหรือดูรายงาน คนขายจึงปรับยอดให้ตรงกับระบบไม่ได้
+  const seesCash = ['day.close', 'day.reopen', 'report.view', 'txn.opening', 'users.manage'].some((p) => perms.has(p));
+  const seesMembers = perms.has('members.view') || ['deposit', 'withdraw', 'buyShare', 'refundShare'].some((k) => perms.has('txn.' + k));
   return {
-    user: { name: user.name, role: user.role }, today, cash: sum(db.txns, 'cash'), members: db.members.map(publicMember),
+    user: identity(user, perms), today, cash: seesCash ? sum(db.txns, 'cash') : null,
+    members: seesMembers ? db.members.map(publicMember) : [],
     todayTxns: db.txns.filter((t) => t.date === today).map(publicTxn).reverse(),
-    closed: closedToday(db), closings: [...db.closings].reverse().slice(0, 15)
+    closed: closedToday(db), closings: seesCash ? [...db.closings].reverse().slice(0, 15) : []
   };
 }
 
@@ -398,7 +542,6 @@ function addTxn(data, ctx) {
   const { db, user, requestId } = ctx;
   const type = Object.hasOwn(TYPES, data.type) ? TYPES[data.type] : null;
   if (!type) fail('กรุณาเลือกประเภทรายการ');
-  if (type.admin && user.role !== 'admin') fail('เฉพาะครูผู้ดูแลเท่านั้น');
   const same = db.txns.find((t) => t.requestId === requestId);
   if (same) return publicTxn(same);
   requireOpenDay(db);
@@ -488,9 +631,10 @@ function updateMember(data, { db, user, ops }) {
   return true;
 }
 
-function memberHistory(data, { db }) {
+function memberHistory(data, { db, perms }) {
   const { id } = findMember(db, data.id);
-  return db.txns.filter((t) => t.memberId === id).map(publicTxn).reverse().slice(0, 100);
+  const list = db.txns.filter((t) => t.memberId === id).map(publicTxn).reverse().slice(0, 100);
+  return perms.has('members.view') ? list : list.map(({ by, ...t }) => t);
 }
 
 function report(data, { db }) {

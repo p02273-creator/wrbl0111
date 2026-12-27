@@ -105,6 +105,12 @@ function users_() {
     .map(function (k) { return JSON.parse(all[k]); });
 }
 
+function groups_() {
+  var all = props_().getProperties();
+  return Object.keys(all).filter(function (k) { return k.indexOf('group:') === 0; })
+    .map(function (k) { return JSON.parse(all[k]); });
+}
+
 function version_() { return Number(props_().getProperty('version') || 0); }
 
 function sheet_(key) {
@@ -147,6 +153,7 @@ function read_(req) {
     txns: rows_('txns'),
     closings: rows_('closings'),
     users: users_(),
+    groups: groups_(),
     setupCode: props_().getProperty('setupCode') || ''
   };
 }
