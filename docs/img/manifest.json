@@ -1,0 +1,21 @@
+{
+  "architecture/big-picture": "c2c6b30ff71ff4db",
+  "architecture/layers-of-protection": "8908fd54bc2ba47d",
+  "architecture/data-model-money": "dfded3a252172fbb",
+  "architecture/data-model-shop": "d0c8022e4b49ff21",
+  "architecture/deployment": "7dc6bb1c00679832",
+  "flows/every-web-request": "035ff388c0762172",
+  "flows/signing-in": "2b0a803fedcc36df",
+  "flows/who-may-do-what": "e2c34d4e27137008",
+  "flows/recording-a-money-entry": "64699cd4051a1c12",
+  "flows/closing-the-day": "4cc1b80c41bbac57",
+  "flows/refund-states": "9abe2f8513cd1869",
+  "flows/refund-approval": "f569f6b8ecd1645b",
+  "flows/shop-sale": "fe9286d225182fe9",
+  "flows/external-api": "dd39d3a1489bc25b",
+  "flows/two-way-sync": "4c23deff69bc1cf0",
+  "flows/delivery-states": "ffb73425a120cd3d",
+  "flows/delivery-and-retry": "2b01b3068282e3ba",
+  "flows/schema-updates": "5497a098eab32406",
+  "flows/request-log": "1eb99ef72d297ca9"
+}
