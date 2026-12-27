@@ -128,6 +128,8 @@ dialog p, dialog small { overflow-wrap: anywhere; }
 .tile:disabled small { color: var(--bad); }
 .qty { display: inline-flex; align-items: center; gap: 12px; }
 .qty button { min-width: 44px; padding-inline: 0; }
+.switch { min-width: 96px; background: var(--field); color: var(--soft); }
+.switch.on { background: var(--teal); color: #fff; }
 .badge { display: inline-grid; place-items: center; min-width: 20px; height: 20px; padding-inline: 5px; border-radius: 10px; background: var(--bad); color: var(--on-bad); font-size: 13px; font-weight: 700; margin-inline-start: 4px; }
 nav button { position: relative; }
 

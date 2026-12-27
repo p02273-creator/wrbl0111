@@ -61,10 +61,14 @@
   const thaiDate = (iso, options = { day: 'numeric', month: 'short', year: '2-digit' }) =>
     new Date(iso + 'T12:00:00').toLocaleDateString('th-TH', options);
   const can = (perm) => state.user.perms.includes(perm);
+  // ฟีเจอร์ที่ผู้ดูแลระบบเปิดปิดได้ (ไม่มีข้อมูลก็ถือว่าเปิด) ฝั่งเซิร์ฟเวอร์ตรวจซ้ำทุกคำสั่ง ตรงนี้แค่ซ่อนปุ่มที่ใช้ไม่ได้
+  const on = (key) => !state || !state.features || state.features[key] !== false;
+  const FEATURE_OF = { deposit: 'savings', withdraw: 'savings', buyShare: 'shares', refundShare: 'shares', openingShares: 'shares' };
+  const boxesOn = () => Object.keys(BOXES).filter((b) => b === 'shop' || on('shares'));
   // มีสิทธิ์ทำงานนอกเหนือจากการดูบัญชีของตัวเอง
   const isStaff = () => state.user.perms.some((p) => !p.startsWith('self.'));
   // เงินสดตั้งต้นตั้งได้เฉพาะตอนที่กล่องนั้นยังไม่มีเงิน
-  const allowedTypes = () => TYPES.filter((t) => can('txn.' + t.key) && (!t.admin || (state.cash && state.cash[boxOf(t.key)] === 0)));
+  const allowedTypes = () => TYPES.filter((t) => can('txn.' + t.key) && on(FEATURE_OF[t.key] || 'shop') && (!t.admin || (state.cash && state.cash[boxOf(t.key)] === 0)));
   const field = (label, input, ...extra) => h('label', {}, label, input, ...extra);
   const cleanAmount = (value) => value.replace(/,/g, '').trim();
   const validAmount = (value) => /^\d+(\.\d{1,2})?$/.test(cleanAmount(value));
@@ -209,7 +213,7 @@
   function visibleTabs() {
     const show = {
       record: () => TYPES.some((t) => can('txn.' + t.key)) || can('txn.viewToday') || can('refund.approve'),
-      shop: () => ['shop.view', 'shop.sell', 'shop.stock', 'shop.products'].some(can),
+      shop: () => on('shop') && ['shop.view', 'shop.sell', 'shop.stock', 'shop.products'].some(can),
       members: () => can('users.manage'),
       close: () => can('day.close') || can('day.reopen') || can('closings.view'),
       report: () => can('report.view')
@@ -225,7 +229,7 @@
       h('div', { className: 'bar' }, h('h1', {}, config.schoolName),
         h('button', { onclick: showAccount, 'aria-label': 'บัญชีของฉัน' }, icon('user'), state.user.name)),
       h('div', { className: 'cash' }, state.cash === null ? 'วันนี้' : 'เงินสดที่ควรมีตอนนี้',
-        state.cash !== null && h('div', { className: 'boxes' }, Object.keys(BOXES).map((b) => h('span', {}, BOXES[b], h('strong', {}, baht(state.cash[b]))))),
+        state.cash !== null && h('div', { className: 'boxes' }, boxesOn().map((b) => h('span', {}, BOXES[b], h('strong', {}, baht(state.cash[b]))))),
         thaiDate(state.today, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })));
     $('tabs').hidden = !tabs.length;
     $('tabs').replaceChildren(...tabs.map(([key, label]) => h('button', {
@@ -277,7 +281,7 @@
   }
 
   function recordView() {
-    if (state.closed.shop && state.closed.shares) return [closedNotice('shop'), closedNotice('shares'), refundSection(), can('txn.viewToday') && todaySection()];
+    if (boxesOn().every((b) => state.closed[b])) return [...boxesOn().map(closedNotice), refundSection(), can('txn.viewToday') && todaySection()];
     if (!allowedTypes().length) return [refundSection(), can('txn.viewToday') ? todaySection() : (can('refund.approve') ? null : emptyState('ไม่มีรายการให้บันทึก'))];
     const allowed = allowedTypes();
     if (!allowed.some((t) => t.key === draft.type)) draft.type = allowed.length ? allowed[0].key : draft.type;
@@ -396,7 +400,7 @@
 
   function refundSection() {
     const list = state.refunds || [];
-    if (!list.length) return null;
+    if (!list.length || !on('shares')) return null;
     return h('section', {}, h('h2', {}, 'คำขอคืนหุ้น'),
       h('ul', { className: 'list' }, list.map((r) => h('li', {}, h('button', { className: 'row', onclick: () => showRefund(r) },
         h('span', {}, h('b', {}, r.name), h('small', {}, [`ขอโดย ${r.requestedBy}`, r.status === 'รออนุมัติ' ? '' : `${r.status}โดย ${r.decidedBy}`, r.note].filter(Boolean).join(' · '))),
@@ -489,7 +493,7 @@
         return h('li', {}, h('button', { className: 'row', onclick: () => showMember(m) },
           h('span', {}, h('b', {}, m.name), h('small', {}, [m.id, m.room, m.active ? '' : 'ปิดบัญชี'].filter(Boolean).join(' · ')),
             h('small', { className: u ? '' : 'error' }, [accountType(u), accessSummary(u, groups)].filter(Boolean).join(' · '))),
-          h('span', {}, h('b', {}, money(m.savings)), h('small', {}, 'หุ้น ' + money(m.shares)), h('small', {}, 'ซื้อร้าน ' + money(m.purchases || 0)))));
+          h('span', {}, on('savings') && h('b', {}, money(m.savings)), on('shares') && h('small', {}, 'หุ้น ' + money(m.shares)), on('shop') && h('small', {}, 'ซื้อร้าน ' + money(m.purchases || 0)))));
       }));
     }
     update();
@@ -546,8 +550,8 @@
     const status = h('select', { id: 'edit-status' }, h('option', { value: 'on' }, 'ใช้งาน'), h('option', { value: 'off' }, 'ปิดบัญชี'));
     status.value = m.active ? 'on' : 'off';
     openDialog(`${m.name} ${m.room}`,
-      h('div', { className: 'pair' }, h('p', {}, 'เงินฝาก', h('br'), h('b', {}, baht(m.savings))), h('p', {}, 'หุ้น', h('br'), h('b', {}, baht(m.shares)))),
-      h('p', {}, 'ยอดซื้อสินค้าจากร้านทั้งหมด ', h('b', {}, baht(m.purchases || 0))),
+      h('div', { className: 'pair' }, on('savings') && h('p', {}, 'เงินฝาก', h('br'), h('b', {}, baht(m.savings))), on('shares') && h('p', {}, 'หุ้น', h('br'), h('b', {}, baht(m.shares)))),
+      on('shop') && h('p', {}, 'ยอดซื้อสินค้าจากร้านทั้งหมด ', h('b', {}, baht(m.purchases || 0))),
       can('members.edit') && h('details', {}, h('summary', {}, 'แก้ไขข้อมูล'),
         form([field('ชื่อ', name), field('ชั้น', room), field('สถานะ', status)], 'บันทึก', async () => {
           await call('updateMember', { id: m.id, name: name.value, room: room.value, active: status.value === 'on' });
@@ -619,7 +623,7 @@
 
   function closeView() {
     return [
-      closeBox('shop'), closeBox('shares'),
+      ...boxesOn().map(closeBox),
       can('closings.view') && h('section', {}, h('h2', {}, 'ปิดยอดที่ผ่านมา'), closingList(state.closings))
     ];
   }
@@ -655,9 +659,9 @@
       h('ul', { className: 'list' }, line('เงินสดยกมา', money(r.cashBefore)),
         r.totals.filter((t) => t.cash || !t.key.startsWith('opening')).map((t) => line(t.label, signed(t.cash))),
         line('เงินสดสิ้นเดือน', baht(r.cashAfter), true),
-        r.boxes && Object.values(r.boxes).map((b) => line(`${b.label} สิ้นเดือน`, baht(b.after)))),
+        r.boxes && Object.entries(r.boxes).filter(([k]) => k === 'shop' || on('shares')).map(([, b]) => line(`${b.label} สิ้นเดือน`, baht(b.after)))),
       h('ul', { className: 'list' }, line('รายรับหักรายจ่าย', baht(r.net), true),
-        line('เงินฝากของสมาชิกทั้งหมด', baht(r.savings)), line('หุ้นทั้งหมด', baht(r.shares)), line('จำนวนรายการ', String(r.count))),
+        on('savings') && line('เงินฝากของสมาชิกทั้งหมด', baht(r.savings)), on('shares') && line('หุ้นทั้งหมด', baht(r.shares)), line('จำนวนรายการ', String(r.count))),
       r.shop && h('h2', {}, 'ร้านค้า'),
       r.shop && h('ul', { className: 'list' }, line('จำนวนใบขาย', String(r.shop.sales.count)), line('ยอดขาย', baht(r.shop.sales.total), true), line('ซื้อสินค้าเข้า', baht(r.shop.purchases))),
       r.shop && r.shop.topProducts.length > 0 && h('div', {}, h('h3', {}, 'ขายดี'), h('ul', { className: 'list' }, r.shop.topProducts.map((p) => line(p.name, p.sold + ' ชิ้น')))),
@@ -672,7 +676,8 @@
     const role = state.user.role === 'admin' ? 'ผู้ดูแลระบบ' : isStaff() ? 'ผู้ใช้งาน' : 'สมาชิก';
     openDialog(state.user.name, h('p', {}, role),
       can('log.view') && h('button', { onclick: showLog }, 'บันทึกการใช้งาน'),
-      state.user.role === 'admin' && h('button', { onclick: () => showApiKeys() }, 'กุญแจ API'),
+      state.user.role === 'admin' && on('api') && h('button', { onclick: () => showApiKeys() }, 'กุญแจ API'),
+      state.user.role === 'admin' && h('button', { onclick: () => showFeatures() }, 'เปิด-ปิดฟีเจอร์'),
       (can('self.pin') || state.user.mustChange) && h('button', { onclick: () => showChangePin(false) }, 'เปลี่ยน PIN'),
       h('button', { onclick: async () => {
         call('logout').catch(() => {});
@@ -680,6 +685,28 @@
         $('dialog').close();
         showLogin();
       } }, 'ออกจากระบบ'));
+  }
+
+  /* ---------- เปิด-ปิดฟีเจอร์ (เฉพาะผู้ดูแลระบบ) ---------- */
+
+  async function showFeatures() {
+    const body = h('div', {}, skeleton(5));
+    openDialogWith({ back: 'กลับ', onBack: showAccount }, 'เปิด-ปิดฟีเจอร์', body);
+    try {
+      const { features } = await call('listFeatures');
+      const error = h('p', { className: 'error', role: 'alert' });
+      body.replaceChildren(
+        h('p', { className: 'hint' }, 'ปิดแล้วเมนู ปุ่ม และ API ของส่วนนั้นใช้ไม่ได้ทันที ข้อมูลเดิมยังอยู่ครบ เปิดกลับมาใช้ต่อได้เสมอ'),
+        h('ul', { className: 'list' }, features.map((f) => h('li', { className: 'row' },
+          h('span', {}, h('b', {}, f.label), h('small', {}, f.description)),
+          h('button', { type: 'button', 'aria-pressed': String(f.enabled), className: f.enabled ? 'switch on' : 'switch', onclick: (e) => busy(e.currentTarget, error, async () => {
+            await call('setFeature', { key: f.key, enabled: !f.enabled });
+            toast(f.enabled ? `ปิด "${f.label}" แล้ว` : `เปิด "${f.label}" แล้ว`);
+            await refresh();
+            showFeatures();
+          }) }, f.enabled ? 'เปิดอยู่' : 'ปิดอยู่')))),
+        error);
+    } catch (err) { body.replaceChildren(retryBox(err.message, showFeatures)); }
   }
 
   /* ---------- กุญแจ API สำหรับโปรแกรมหรืออุปกรณ์ภายนอก (เฉพาะผู้ดูแลระบบ) ---------- */

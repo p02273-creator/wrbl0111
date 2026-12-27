@@ -15,14 +15,14 @@ const RETRIES = 5;
 
 // cash / savings / shares คือทิศทางที่รายการแต่ละประเภทมีผลต่อยอดนั้น
 const TYPES = {
-  deposit: { label: 'ฝากเงิน', member: true, cash: 1, savings: 1, shares: 0 },
-  withdraw: { label: 'ถอนเงิน', member: true, cash: -1, savings: -1, shares: 0 },
-  buyShare: { label: 'ซื้อหุ้น', member: true, cash: 1, savings: 0, shares: 1, box: 'shares' },
-  refundShare: { label: 'คืนหุ้น', member: true, cash: -1, savings: 0, shares: -1, box: 'shares', approval: true },
+  deposit: { label: 'ฝากเงิน', member: true, cash: 1, savings: 1, shares: 0, feature: 'savings' },
+  withdraw: { label: 'ถอนเงิน', member: true, cash: -1, savings: -1, shares: 0, feature: 'savings' },
+  buyShare: { label: 'ซื้อหุ้น', member: true, cash: 1, savings: 0, shares: 1, box: 'shares', feature: 'shares' },
+  refundShare: { label: 'คืนหุ้น', member: true, cash: -1, savings: 0, shares: -1, box: 'shares', approval: true, feature: 'shares' },
   income: { label: 'รายรับอื่น', member: false, cash: 1, savings: 0, shares: 0, note: true },
   expense: { label: 'รายจ่าย', member: false, cash: -1, savings: 0, shares: 0, note: true },
   opening: { label: 'เงินสดตั้งต้น', member: false, cash: 1, savings: 0, shares: 0, admin: true },
-  openingShares: { label: 'เงินสดตั้งต้น (เงินหุ้น)', member: false, cash: 1, savings: 0, shares: 0, admin: true, box: 'shares' },
+  openingShares: { label: 'เงินสดตั้งต้น (เงินหุ้น)', member: false, cash: 1, savings: 0, shares: 0, admin: true, box: 'shares', feature: 'shares' },
   // สร้างได้ทาง API ขายสินค้าเท่านั้น (มีรายการสินค้าและสต็อกกำกับ) หน้าเว็บบันทึกเองไม่ได้
   sale: { label: 'ขายสินค้า', member: false, cash: 1, savings: 0, shares: 0, internal: true }
 };
@@ -82,9 +82,9 @@ const ACTIONS = {
   createFirstAdmin: { fn: createFirstAdmin, open: true },
   logout: { fn: logout, self: true },
   load: { fn: load, self: true, needs: ['refunds'] },
-  requestRefund: { fn: requestRefund, perm: 'txn.refundShare', write: true, needs: ['refunds'] },
+  requestRefund: { fn: requestRefund, feature: 'shares', perm: 'txn.refundShare', write: true, needs: ['refunds'] },
   cancelRefund: { fn: cancelRefund, perm: 'txn.refundShare', write: true, needs: ['refunds'] },
-  decideRefund: { fn: decideRefund, perm: 'refund.approve', write: true, needs: ['refunds'] },
+  decideRefund: { fn: decideRefund, feature: 'shares', perm: 'refund.approve', write: true, needs: ['refunds'] },
   changePin: { fn: changePin, write: true, allow: (data, { user, perms }) => perms.has('self.pin') || Boolean(user.mustChange) },
   addTxn: { fn: addTxn, write: true, allow: (data, { perms }) => Object.hasOwn(TYPES, data.type) && perms.has('txn.' + data.type) },
   closeDay: { fn: closeDay, perm: 'day.close', write: true },
@@ -105,14 +105,16 @@ const ACTIONS = {
   saveGroup: { fn: saveGroup, perm: 'users.manage', write: true },
   deleteGroup: { fn: deleteGroup, perm: 'users.manage', write: true },
   listApiKeys: { fn: listApiKeys, perm: 'users.manage' },
-  createApiKey: { fn: createApiKey, perm: 'users.manage', write: true, cacheResult: (r) => ({ id: r.id, name: r.name, repeated: true }) },
+  createApiKey: { fn: createApiKey, feature: 'api', perm: 'users.manage', write: true, cacheResult: (r) => ({ id: r.id, name: r.name, repeated: true }) },
   updateApiKey: { fn: updateApiKey, perm: 'users.manage', write: true },
   deleteApiKey: { fn: deleteApiKey, perm: 'users.manage', write: true },
   // ร้านค้าที่หน้าเว็บ ใช้ตรรกะเดียวกับ API (ยอดเงินคำนวณที่เซิร์ฟเวอร์ ขายกับสต็อกเปลี่ยนพร้อมกัน)
-  inventory: { fn: webInventory, needs: ['products'], allow: (data, { perms }) => ['shop.view', 'shop.sell', 'shop.stock', 'shop.products'].some((p) => perms.has(p)) },
-  sellItems: { fn: webSell, perm: 'shop.sell', write: true, needs: ['products'] },
-  saveStock: { fn: webStock, perm: 'shop.stock', write: true, needs: ['products'] },
-  saveProducts: { fn: webProducts, perm: 'shop.products', write: true, needs: ['products'] },
+  inventory: { fn: webInventory, feature: 'shop', needs: ['products'], allow: (data, { perms }) => ['shop.view', 'shop.sell', 'shop.stock', 'shop.products'].some((p) => perms.has(p)) },
+  sellItems: { fn: webSell, feature: 'shop', perm: 'shop.sell', write: true, needs: ['products'] },
+  saveStock: { fn: webStock, feature: 'shop', perm: 'shop.stock', write: true, needs: ['products'] },
+  saveProducts: { fn: webProducts, feature: 'shop', perm: 'shop.products', write: true, needs: ['products'] },
+  listFeatures: { fn: (data, { db, user }) => { adminOnly(user); return featuresReply(db); }, perm: 'users.manage' },
+  setFeature: { fn: setFeature, perm: 'users.manage', write: true, needs: ['refunds'] },
   activityLog: { fn: activityLog, perm: 'log.view' },
   verifyLog: { fn: verifyLog, perm: 'log.view' }
 };
@@ -258,6 +260,9 @@ async function handle(req, env, ip, entry) {
     // สิทธิ์อ่านใหม่จากชีตทุกคำขอ ผู้ดูแลเปลี่ยนสิทธิ์แล้วมีผลทันที
     const perms = permsOf(user, db);
     if (!action.self && !(action.perm ? perms.has(action.perm) : action.allow && action.allow(data, { user, perms }))) fail(NO_PERM);
+    if (action.feature) needFeature(db, action.feature);
+    // ปิดให้สมาชิกดูข้อมูลตัวเอง คนที่ไม่มีสิทธิ์ทำงานอื่นจะใช้งานต่อไม่ได้ (ออกจากระบบได้)
+    if (!featureOn(db, 'memberLogin') && ![...perms].some((p) => !isSelf(p)) && req.action !== 'logout') fail(MEMBER_LOGIN_OFF);
     // กดซ้ำหรือเน็ตหลุดแล้วส่งใหม่ จะได้ผลเดิม ไม่บันทึกซ้ำ
     if (db.done) { entry.outcome = 'ซ้ำ (ใช้ผลเดิม)'; return db.done.result; }
 
@@ -324,7 +329,7 @@ async function readDb(env, extra = {}) {
       schemaSent = want;
     } catch { /* สคริปต์รุ่นเก่า ไม่มีคำสั่งนี้ ข้ามไป */ }
   }
-  let raw = await store(env, { op: 'read', props: { keys: 'key:' }, ...extra });
+  let raw = await store(env, { op: 'read', props: { keys: 'key:', features: 'feature:' }, ...extra });
   // Apps Script ยังไม่ได้แผนผังแผ่นงานล่าสุด (เพิ่มแผ่นหรือคอลัมน์ใหม่ใน worker/schema.js) ส่งให้สร้างให้ แล้วอ่านใหม่
   // ผลการนับรหัสผิดและการตรวจคำขอซ้ำใช้ของการอ่านครั้งแรก เพื่อไม่ให้นับซ้ำ
   const wanted = await schemaHash(raw.adapter);
@@ -332,7 +337,7 @@ async function readDb(env, extra = {}) {
     const done = await store(env, { op: 'migrate', hash: wanted, sheets: schemaFor(raw.adapter) });
     if (done.warnings && done.warnings.length) console.error('schema warnings: ' + done.warnings.join(' | '));
     const { attempts, requestKey, revokedKey, ...rest } = extra;
-    const again = await store(env, { op: 'read', props: { keys: 'key:' }, ...rest });
+    const again = await store(env, { op: 'read', props: { keys: 'key:', features: 'feature:' }, ...rest });
     raw = { ...again, locked: raw.locked, done: raw.done, revoked: raw.revoked };
   }
   const txns = raw.txns.filter((r) => r[0]).map((r) => ({
@@ -354,7 +359,8 @@ async function readDb(env, extra = {}) {
     diff: satang(r[4]), note: String(r[5]), by: String(r[6]), closed: String(r[7]) === 'ปิดแล้ว', box: String(r[8] || '')
   })).filter((c) => c.date);
   adapterVersion = Number(raw.adapter || 0);
-  return { ...raw, adapter: adapterVersion, txns, members, closings, groups: Array.isArray(raw.groups) ? raw.groups : [], keys: ((raw.props || {}).keys || []).filter((k) => k && k.id) };
+  return { ...raw, adapter: adapterVersion, txns, members, closings, groups: Array.isArray(raw.groups) ? raw.groups : [], keys: ((raw.props || {}).keys || []).filter((k) => k && k.id),
+    features: new Map(((raw.props || {}).features || []).filter((f) => f && f.key).map((f) => [f.key, f.enabled !== false])) };
 }
 
 /* ---------- ผู้ใช้ PIN และการเข้าสู่ระบบ ---------- */
@@ -432,6 +438,7 @@ async function login(data, env, ip, entry) {
   // ชื่อที่ไม่มีอยู่ก็ใช้เวลาตรวจเท่ากัน คนนอกจึงจับเวลาเดาไม่ได้ว่าชื่อไหนมีอยู่จริง
   const correct = user ? await pinMatches(String(data.pin), user) : (await hashPin(String(data.pin), 'no-such-user'), false);
   checkAttempt(db, correct);
+  if (!featureOn(db, 'memberLogin') && ![...permsOf(user, db)].some((p) => !isSelf(p))) fail(MEMBER_LOGIN_OFF);
   // PIN รุ่นเดิม เปลี่ยนเป็นรุ่นใหม่ตอนนี้ (ใช้ salt เดิม เซสชันของคนนี้จึงไม่หลุด)
   const upgrade = String(user.hash).startsWith('v2:') ? [] : [userOp({ ...user, hash: await hashPin(String(data.pin), user.salt, 2) })];
   await store(env, { op: 'commit', ops: finishOps([{ op: 'cacheDel', key: `fail:${name}|${ip}` }, { op: 'cacheDel', key: 'fail:' + name }, ...upgrade, auditOp(user, 'เข้าสู่ระบบ', upgrade.length ? 'ปรับการเก็บ PIN ให้แข็งแรงขึ้น' : '')], entry) });
@@ -719,7 +726,8 @@ function load(data, { db, user, perms }) {
     // คนที่ไม่เห็นยอดเงินสด จะรู้แค่ว่าวันนี้ปิดยอดแล้วหรือยัง ไม่เห็นตัวเลข
     closed: { shop: closedOf('shop'), shares: closedOf('shares') },
     closings: seesClosings ? [...db.closings].reverse().slice(0, 15) : [],
-    refunds: perms.has('txn.refundShare') || perms.has('refund.approve') ? visibleRefunds(db, user, perms) : []
+    refunds: perms.has('txn.refundShare') || perms.has('refund.approve') ? visibleRefunds(db, user, perms) : [],
+    features: Object.fromEntries(FEATURES.map((f) => [f.key, featureOn(db, f.key)]))
   };
 }
 
@@ -756,6 +764,7 @@ function addTxn(data, ctx) {
   const type = Object.hasOwn(TYPES, data.type) ? TYPES[data.type] : null;
   if (!type || type.internal) fail('กรุณาเลือกประเภทรายการ');
   if (type.approval) fail('การคืนหุ้นต้องขออนุมัติ ให้กด "ขอคืนหุ้น" แล้วให้อีกคนอนุมัติ');
+  if (type.feature) needFeature(ctx.db, type.feature);
   const same = db.txns.find((t) => t.requestId === requestId);
   if (same) return publicTxn(same);
   const box = type.box || 'shop';
@@ -1132,6 +1141,8 @@ async function runApi(request, url, env, entry) {
     }
     entry.user = `key:${key.name}`;
     if (!key.scopes.includes(route.scope)) apiFail(403, `กุญแจนี้ไม่ได้รับสิทธิ์ ${route.scope}`);
+    // ผู้ดูแลระบบปิด API หรือปิดร้านค้าไว้ ทุกเส้นทางตอบ 503 ไม่ว่ากุญแจจะถูกต้อง
+    for (const f of ['api', 'shop']) if (!featureOn(db, f)) apiFail(503, `ฟีเจอร์ "${FEATURES.find((x) => x.key === f).label}" ถูกปิดใช้งานอยู่`, 'FEATURE_OFF');
     if (db.adapter < 4) apiFail(503, 'ต้องอัปเดต Apps Script เป็นรุ่นล่าสุดก่อนจึงจะใช้สินค้าและสต็อกได้');
     if (db.done) { entry.outcome = 'ซ้ำ (ใช้ผลเดิม)'; return db.done.result; }
 
@@ -1344,7 +1355,7 @@ async function apiSales(body, { db, ops, env, requestId, key, by }) {
 /** สรุปร้านค้าของเดือน: ยอดขาย ซื้อสินค้าเข้า สินค้าขายดี และสินค้าใกล้หมด (ไม่มีสินค้าในระบบก็ไม่แสดง) */
 async function shopReport(db, env, month, inMonth) {
   const products = productsOf(db);
-  if (adapterVersion < 4 || !products.length) return null;
+  if (adapterVersion < 4 || !products.length || !featureOn(db, 'shop')) return null;
   const sales = inMonth.filter((t) => t.label === TYPES.sale.label && !t.voidedBy);
   const purchases = inMonth.filter((t) => t.label === TYPES.expense.label && !t.voidedBy && t.note.startsWith('ซื้อสินค้า'));
   const where = [['วันที่', 'prefix', month], ['ประเภท', 'in', ['ขาย', 'ยกเลิกขาย']]];
@@ -1359,6 +1370,45 @@ async function shopReport(db, env, month, inMonth) {
     topProducts: Object.entries(net).map(([sku, n]) => ({ sku, name: nameOf.get(sku) || sku, sold: -n })).filter((p) => p.sold > 0).sort((a, b) => b.sold - a.sold).slice(0, 10),
     lowStock: products.filter((p) => p.active && p.reorder > 0 && (levels[p.sku] || 0) <= p.reorder).map((p) => ({ sku: p.sku, name: p.name, stock: levels[p.sku] || 0, reorder: p.reorder }))
   };
+}
+
+/* ---------- เปิด/ปิดฟีเจอร์ (ผู้ดูแลระบบ) ---------- */
+
+// ฟีเจอร์ที่ผู้ดูแลระบบเปิดปิดได้ ค่าเริ่มต้นเปิดทั้งหมด ปิดแล้วทั้งหน้าเว็บ API และคำสั่งฝั่งเซิร์ฟเวอร์ใช้ไม่ได้ ข้อมูลเดิมยังอยู่ครบ
+const FEATURES = [
+  { key: 'savings', label: 'เงินฝากสมาชิก', description: 'ฝากเงิน ถอนเงิน และยอดเงินฝากของสมาชิก' },
+  { key: 'shares', label: 'หุ้นและเงินหุ้น', description: 'ซื้อหุ้น ขอคืนหุ้น อนุมัติคืนหุ้น และกล่องเงินหุ้น' },
+  { key: 'shop', label: 'ร้านค้า', description: 'สินค้า สต็อก การขาย ทั้งหน้าเว็บและ API' },
+  { key: 'api', label: 'API สำหรับระบบภายนอก', description: 'ให้โปรแกรมหรืออุปกรณ์ส่งข้อมูลเข้าระบบด้วยกุญแจ API' },
+  { key: 'memberLogin', label: 'สมาชิกเข้าดูข้อมูลตัวเอง', description: 'สมาชิกเข้าสู่ระบบเพื่อดูยอดและรายการของตัวเอง (ผู้ใช้ที่ทำงานได้ไม่ถูกกระทบ)' }
+];
+const MEMBER_LOGIN_OFF = 'ขณะนี้ปิดไม่ให้สมาชิกเข้าดูข้อมูล กรุณาสอบถามผู้ดูแลระบบ';
+
+const featureOn = (db, key) => !(db.features && db.features.get(key) === false);
+
+function needFeature(db, key) {
+  if (!featureOn(db, key)) fail(`ฟีเจอร์ "${FEATURES.find((f) => f.key === key).label}" ถูกปิดใช้งานอยู่ ให้ผู้ดูแลระบบเปิดที่เมนูบัญชี > เปิด-ปิดฟีเจอร์`, 'FEATURE_OFF');
+}
+
+const featuresReply = (db) => ({ features: FEATURES.map((f) => ({ ...f, enabled: featureOn(db, f.key) })) });
+
+function setFeature(data, { db, user, ops }) {
+  adminOnly(user);
+  const feature = FEATURES.find((f) => f.key === String(data.key)) || fail('ไม่รู้จักฟีเจอร์นี้');
+  const enabled = data.enabled === true;
+  // ปิดฟีเจอร์ที่ยังมีเงินหรือหุ้นค้างอยู่ไม่ได้ ไม่เช่นนั้นยอดเหล่านั้นจะเหลือค้างโดยไม่มีทางจัดการ
+  if (!enabled) {
+    if (feature.key === 'savings' && sum(db.txns, 'savings') !== 0) fail('ยังมีเงินฝากของสมาชิกอยู่ ต้องถอนให้หมดก่อนจึงจะปิดได้');
+    if (feature.key === 'shares') {
+      if (sum(db.txns, 'shares') !== 0) fail('ยังมีหุ้นของสมาชิกอยู่ ต้องคืนหุ้นให้หมดก่อนจึงจะปิดได้');
+      if (cashIn(db.txns, 'shares') !== 0) fail('เงินในกล่องเงินหุ้นยังไม่เป็นศูนย์ ต้องจัดการให้เหลือศูนย์ก่อนจึงจะปิดได้');
+      if (refundsOf(db).some((r) => r.status === REFUND_PENDING)) fail('ยังมีคำขอคืนหุ้นรออนุมัติ ต้องจัดการให้เสร็จก่อนจึงจะปิดได้');
+    }
+  }
+  ops.push({ op: 'setProp', key: 'feature:' + feature.key, value: JSON.stringify({ key: feature.key, enabled, by: user.name, at: now().date }) },
+    auditOp(user, enabled ? 'เปิดฟีเจอร์' : 'ปิดฟีเจอร์', feature.label));
+  db.features.set(feature.key, enabled);
+  return featuresReply(db);
 }
 
 /* ---------- ร้านค้าที่หน้าเว็บ (ใช้ตรรกะเดียวกับ API ด้านบน) ---------- */
