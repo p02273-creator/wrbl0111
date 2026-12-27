@@ -472,7 +472,7 @@ test('the log never contains PINs, tokens or the secret', async () => {
   await ok('createMemberAccounts', {}, admin);
   await api('login', { name: 'ครู', pin: '482913' });
   await api('changePin', { current: '482913', pin: '705913' }, admin);
-  const text = JSON.stringify(google.rows(LOG)) + JSON.stringify(google.rows('ประวัติการใช้งาน'));
+  const text = JSON.stringify(google.rows(LOG));
   for (const secret of ['482913', '739104', '918273', '705913', env.API_SECRET, admin]) assert.ok(!text.includes(secret), secret.slice(0, 6));
 });
 
@@ -694,4 +694,52 @@ test('a Worker talking to an older script does not send the schema', async () =>
   assert.ok(!seen.includes('migrate'));
   assert.ok(seen.includes('logTail'));
   assert.ok(log.rows.length > 0);
+});
+
+
+test('readable change messages live in the one log, with its IDs, and the old sheet is no longer written', async () => {
+  const { admin, staff, txn } = await start();
+  assert.equal(google.sheets.get('ประวัติการใช้งาน'), undefined);
+  const dep = (await txn('deposit', '50')).data;
+  const v = await ok('voidTxn', { no: dep.no, reason: 'ใส่ผิด' }, admin);
+  await ok('saveGroup', { name: 'ผู้ขาย', perms: ['txn.deposit'] }, admin);
+  await ok('closeDay', { counted: '0' }, staff);
+  const rows = google.rows(LOG);
+  const row = (action) => rows.filter((r) => r[6] === action).at(-1);
+  assert.match(row('voidTxn')[8], new RegExp(`ยกเลิกรายการ: ${dep.no} / ใส่ผิด`));
+  assert.equal(row('voidTxn')[10], v.uid);
+  assert.match(row('saveGroup')[8], /ตั้งกลุ่มสิทธิ์: ผู้ขาย/);
+  assert.match(row('closeDay')[8], /ปิดยอด: ผลต่าง/);
+  assert.match(row('login')[8], /เข้าสู่ระบบ/);
+  assert.ok(rows.every((r) => UUID.test(r[0])));
+  assert.equal((await ok('verifyLog', {}, admin)).ok, true);
+});
+
+test('with an older script the readable messages still go to the old sheet', async () => {
+  const { admin } = await start();
+  google.context.SpreadsheetApp.getActiveSpreadsheet().insertSheet('ประวัติการใช้งาน').getRange(1, 1, 1, 5).setValues([['วันที่', 'เวลา', 'ผู้ใช้', 'การกระทำ', 'รายละเอียด']]);
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    const res = await realFetch(url, options);
+    if (JSON.parse(options.body).op !== 'read') return res;
+    const reply = JSON.parse(await res.text());
+    reply.data.adapter = 2;
+    return new Response(JSON.stringify(reply));
+  };
+  await ok('saveGroup', { name: 'เก่า', perms: ['report.view'] }, admin);
+  globalThis.fetch = realFetch;
+  const old = google.rows('ประวัติการใช้งาน');
+  assert.equal(old.length, 1);
+  assert.deepEqual([old[0][2], old[0][3], old[0][4]], ['ครู', 'ตั้งกลุ่มสิทธิ์', 'เก่า']);
+  assert.equal(google.rows(LOG).filter((r) => r[6] === 'saveGroup').length, 0);
+});
+
+test('setup does not recreate the archived sheet, and an existing one is left alone', async () => {
+  const book = google.context.SpreadsheetApp.getActiveSpreadsheet();
+  book.insertSheet('ประวัติการใช้งาน').getRange(1, 1, 1, 5).setValues([['วันที่', 'เวลา', 'ผู้ใช้', 'การกระทำ', 'รายละเอียด']]);
+  google.context.setup();
+  assert.deepEqual(google.sheets.get('ประวัติการใช้งาน').cells[0], ['วันที่', 'เวลา', 'ผู้ใช้', 'การกระทำ', 'รายละเอียด']);
+  google.sheets.delete('ประวัติการใช้งาน');
+  google.context.setup();
+  assert.equal(google.sheets.get('ประวัติการใช้งาน'), undefined);
 });

@@ -29,7 +29,7 @@ var SHEETS = {
     numeric: [3, 4, 5],
     timeCols: [1]
   },
-  audit: { name: 'ประวัติการใช้งาน', head: ['วันที่', 'เวลา', 'ผู้ใช้', 'การกระทำ', 'รายละเอียด'], numeric: [], timeCols: [1], appendOnly: true },
+  audit: { name: 'ประวัติการใช้งาน', head: ['วันที่', 'เวลา', 'ผู้ใช้', 'การกระทำ', 'รายละเอียด'], numeric: [], timeCols: [1], appendOnly: true, archived: true },
   // บันทึกทุกคำขอ รวมการดู การถูกปฏิเสธ และการเข้าสู่ระบบที่ผิด คอลัมน์สุดท้ายเป็นลายเซ็นต่อเนื่อง
   // ถ้ามีคนแก้หรือลบแถวในชีต ลายเซ็นของแถวนั้นและแถวถัดไปจะไม่ตรง
   activity: {
@@ -54,6 +54,7 @@ function setup() {
   Object.keys(defs).forEach(function (key) {
     var def = defs[key];
     var existing = book.getSheetByName(def.name);
+    if (!existing && def.archived) return; // แผ่นเก็บประวัติเดิม ไม่สร้างใหม่ในที่ติดตั้งใหม่
     if (existing) {
       // ชีตเดิมที่เพิ่มคอลัมน์ใหม่ ให้เติมหัวคอลัมน์ที่ยังว่าง
       var headRange = existing.getRange(1, 1, 1, def.head.length);
@@ -316,7 +317,7 @@ function cleanDef_(key, d) {
   return {
     name: String(d.name), head: head,
     numeric: (d.numeric || []).map(Number), timeCols: (d.timeCols || []).map(Number),
-    appendOnly: Boolean(d.appendOnly || d.chain), chain: Boolean(d.chain), lazy: Boolean(d.lazy)
+    appendOnly: Boolean(d.appendOnly || d.chain), chain: Boolean(d.chain), lazy: Boolean(d.lazy), archived: Boolean(d.archived)
   };
 }
 
@@ -340,7 +341,7 @@ function migrate_(req) {
     }
     names[next.name] = key;
     var sheet = book.getSheetByName(next.name);
-    if (!sheet) createSheet_(book, next);
+    if (!sheet) { if (!next.archived) createSheet_(book, next); }
     else {
       var range = sheet.getRange(1, 1, 1, next.head.length), cur = range.getValues()[0], dirty = false;
       next.head.forEach(function (title, i) { if (!cur[i]) { cur[i] = title; dirty = true; } });
