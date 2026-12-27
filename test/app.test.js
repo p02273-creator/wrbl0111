@@ -1383,3 +1383,70 @@ test('a Worker talking to an older script keeps the old 12-column layout and nev
   assert.equal(script({ op: 'verify', sheet: 'activity' }).data.ok, true);
   assert.ok(admin);
 });
+
+/* ---------- ความปลอดภัยพื้นฐาน ---------- */
+
+const legacyHash = (pin, salt) => {
+  let out = salt + pin;
+  for (let i = 0; i < 100; i++) out = createHmac('sha256', salt).update(out).digest('base64');
+  return out;
+};
+
+test('PINs are stored with a salted slow hash, and old hashes upgrade on a correct login', async () => {
+  const { admin } = await start();
+  const stored = (name) => JSON.parse(google.props.get('user:' + name));
+  assert.match(stored('เจ้าหน้าที่').hash, /^v2:/);
+  assert.notEqual(stored('เจ้าหน้าที่').hash, stored('ครู').hash);
+  assert.ok(!JSON.stringify([...google.props]).includes('739104'));
+  // ผู้ใช้เดิมที่ยังเป็นแฮชรุ่นแรก
+  const old = { ...stored('เจ้าหน้าที่'), hash: legacyHash('739104', stored('เจ้าหน้าที่').salt) };
+  google.props.set('user:เจ้าหน้าที่', JSON.stringify(old));
+  assert.equal((await api('login', { name: 'เจ้าหน้าที่', pin: '000001' })).ok, false);
+  assert.equal(stored('เจ้าหน้าที่').hash, old.hash);
+  const session = await ok('login', { name: 'เจ้าหน้าที่', pin: '739104' });
+  assert.match(stored('เจ้าหน้าที่').hash, /^v2:/);
+  assert.equal(stored('เจ้าหน้าที่').salt, old.salt);
+  // เข้าสู่ระบบอีกครั้งและเซสชันที่ได้มาก่อนหน้านั้นใช้ได้ต่อ
+  assert.equal((await api('load', {}, session.token)).ok, true);
+  assert.equal((await api('login', { name: 'เจ้าหน้าที่', pin: '739104' })).ok, true);
+  assert.equal((await api('login', { name: 'เจ้าหน้าที่', pin: '000001' })).ok, false);
+  // เปลี่ยน PIN และตั้ง PIN ให้ผู้อื่น ได้รุ่นใหม่
+  await ok('changePin', { current: '739104', pin: '918273' }, session.token);
+  assert.match(stored('เจ้าหน้าที่').hash, /^v2:/);
+  assert.equal((await api('login', { name: 'เจ้าหน้าที่', pin: '918273' })).ok, true);
+  await ok('saveUser', { name: 'คนใหม่', pin: '846372' }, admin);
+  assert.match(stored('คนใหม่').hash, /^v2:/);
+});
+
+test('a login for a name that does not exist does the same PIN work, so timing does not reveal real names', async () => {
+  await start();
+  const original = crypto.subtle.deriveBits.bind(crypto.subtle);
+  let calls = 0;
+  Object.defineProperty(crypto.subtle, 'deriveBits', { configurable: true, value: (...args) => { calls++; return original(...args); } });
+  try {
+    await api('login', { name: 'ครู', pin: '000001' });
+    const real = calls;
+    calls = 0;
+    await api('login', { name: 'ไม่มีผู้ใช้นี้', pin: '000001' });
+    assert.equal(real, 1);
+    assert.equal(calls, 1);
+  } finally { delete crypto.subtle.deriveBits; }
+});
+
+test('API responses are not cached or sniffed, and the site sends strict browser security headers', async () => {
+  const res = await worker.fetch(new Request('https://site.example/api', { method: 'POST', body: JSON.stringify({ action: 'nothing' }) }), env);
+  assert.equal(res.headers.get('Cache-Control'), 'no-store');
+  assert.equal(res.headers.get('X-Content-Type-Options'), 'nosniff');
+  assert.equal(res.headers.get('Referrer-Policy'), 'no-referrer');
+  const v1res = await worker.fetch(new Request('https://site.example/v1/inventory'), env);
+  assert.equal(v1res.headers.get('X-Content-Type-Options'), 'nosniff');
+  const headers = readFileSync(new URL('../_headers', import.meta.url), 'utf8');
+  for (const needle of ["default-src 'none'", "script-src 'self'", "frame-ancestors 'none'", "form-action 'none'", 'X-Content-Type-Options: nosniff',
+    'X-Frame-Options: DENY', 'Referrer-Policy: no-referrer', 'Permissions-Policy: camera=()', 'Strict-Transport-Security', 'Cross-Origin-Opener-Policy: same-origin']) {
+    assert.ok(headers.includes(needle), needle);
+  }
+  assert.ok(!/unsafe-inline|unsafe-eval/.test(headers));
+  // หน้าเว็บไม่มีสคริปต์หรือสไตล์ฝังในหน้า จึงใช้นโยบายเข้มนี้ได้
+  const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  assert.ok(!/<script(?![^>]*\bsrc=)[^>]*>/i.test(html) && !/<style/i.test(html) && !/\sstyle=/i.test(html) && !/\son[a-z]+=/i.test(html));
+});

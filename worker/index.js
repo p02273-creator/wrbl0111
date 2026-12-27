@@ -144,7 +144,7 @@ export default {
     }
     // การเขียนจริงบันทึกในคำสั่งเดียวกับข้อมูล ส่วนที่เหลือบันทึกหลังตอบกลับ ผู้ใช้จึงไม่ต้องรอ
     await record(entry, env, ctx);
-    return Response.json(body, { headers: { 'Cache-Control': 'no-store' } });
+    return Response.json(body, { headers: SAFE_HEADERS });
   }
 };
 
@@ -309,6 +309,9 @@ async function store(env, body) {
   fail('Google Sheets ขัดข้อง กรุณาแจ้งครูผู้ดูแล');
 }
 
+// ผลตอบกลับของ API ไม่ถูกเก็บไว้ในแคช และเบราว์เซอร์ไม่เดาชนิดไฟล์เอง
+const SAFE_HEADERS = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' };
+
 let schemaSent = '';
 
 async function readDb(env, extra = {}) {
@@ -361,12 +364,23 @@ const base64url = (bytes) => base64(bytes).replace(/\+/g, '-').replace(/\//g, '_
 const fromBase64url = (text) => Uint8Array.from(atob(text.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
 const hmacKey = (secret) => crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
 
-async function hashPin(pin, salt) {
-  const key = await hmacKey(salt);
-  let out = salt + pin;
-  for (let i = 0; i < 100; i++) out = base64(await crypto.subtle.sign('HMAC', key, encoder.encode(out)));
-  return out;
+// PIN เก็บเป็นแฮชช้าแบบมีเกลือเฉพาะคน (PBKDF2) ไม่ต้องตั้งค่าอะไรเพิ่ม รุ่นเดิม (HMAC 100 รอบ) ยังตรวจได้
+// และถูกเปลี่ยนเป็นรุ่นใหม่เองตอนที่เจ้าของใส่ PIN ถูก โดยไม่ต้องให้ใครตั้ง PIN ใหม่
+const PBKDF2_ROUNDS = 20000;
+
+async function hashPin(pin, salt, version = 2) {
+  if (version === 1) {
+    const key = await hmacKey(salt);
+    let out = salt + pin;
+    for (let i = 0; i < 100; i++) out = base64(await crypto.subtle.sign('HMAC', key, encoder.encode(out)));
+    return out;
+  }
+  const key = await crypto.subtle.importKey('raw', encoder.encode(pin), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: encoder.encode(salt), iterations: PBKDF2_ROUNDS }, key, 256);
+  return 'v2:' + base64(bits);
 }
+
+const pinMatches = async (pin, user) => (await hashPin(pin, user.salt, String(user.hash).startsWith('v2:') ? 2 : 1)) === user.hash;
 
 async function makeUser(name, role, pin, extra = {}) {
   if (!/^\d{6,12}$/.test(pin)) fail('PIN ต้องเป็นตัวเลข 6 ถึง 12 หลัก');
@@ -414,8 +428,12 @@ async function login(data, env, ip, entry) {
   const name = text(data.name, 30);
   const db = await readDb(env, { attempts: attempts(name, ip) });
   const user = db.users.find((u) => u.name === name);
-  checkAttempt(db, Boolean(user) && await hashPin(String(data.pin), user.salt) === user.hash);
-  await store(env, { op: 'commit', ops: finishOps([{ op: 'cacheDel', key: `fail:${name}|${ip}` }, { op: 'cacheDel', key: 'fail:' + name }, auditOp(user, 'เข้าสู่ระบบ', '')], entry) });
+  // ชื่อที่ไม่มีอยู่ก็ใช้เวลาตรวจเท่ากัน คนนอกจึงจับเวลาเดาไม่ได้ว่าชื่อไหนมีอยู่จริง
+  const correct = user ? await pinMatches(String(data.pin), user) : (await hashPin(String(data.pin), 'no-such-user'), false);
+  checkAttempt(db, correct);
+  // PIN รุ่นเดิม เปลี่ยนเป็นรุ่นใหม่ตอนนี้ (ใช้ salt เดิม เซสชันของคนนี้จึงไม่หลุด)
+  const upgrade = String(user.hash).startsWith('v2:') ? [] : [userOp({ ...user, hash: await hashPin(String(data.pin), user.salt, 2) })];
+  await store(env, { op: 'commit', ops: finishOps([{ op: 'cacheDel', key: `fail:${name}|${ip}` }, { op: 'cacheDel', key: 'fail:' + name }, ...upgrade, auditOp(user, 'เข้าสู่ระบบ', upgrade.length ? 'ปรับการเก็บ PIN ให้แข็งแรงขึ้น' : '')], entry) });
   return session(user, env);
 }
 
@@ -553,7 +571,7 @@ async function createMemberAccounts(data, { db, user, ops }) {
 }
 
 async function changePin(data, { user, ops }) {
-  if (await hashPin(String(data.current), user.salt) !== user.hash) fail('PIN เดิมไม่ถูกต้อง');
+  if (!await pinMatches(String(data.current), user)) fail('PIN เดิมไม่ถูกต้อง');
   if (String(data.pin) === String(data.current)) fail('PIN ใหม่ต้องไม่ซ้ำกับ PIN เดิม');
   const saved = await makeUser(user.name, user.role, String(data.pin), { memberId: user.memberId, groupId: user.groupId, perms: user.perms });
   ops.push(userOp(saved), auditOp(user, 'เปลี่ยน PIN', ''));
@@ -1070,7 +1088,7 @@ async function apiFetch(request, env, ctx) {
     body = { ok: false, error: err.userMessage ? message : 'ระบบขัดข้อง กรุณาลองใหม่', code: err.code || '' };
   }
   await record(entry, env, ctx);
-  return Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
+  return Response.json(body, { status, headers: SAFE_HEADERS });
 }
 
 async function readJsonBody(request) {
