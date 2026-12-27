@@ -56,6 +56,8 @@
   const thaiDate = (iso, options = { day: 'numeric', month: 'short', year: '2-digit' }) =>
     new Date(iso + 'T12:00:00').toLocaleDateString('th-TH', options);
   const can = (perm) => state.user.perms.includes(perm);
+  // มีสิทธิ์ทำงานนอกเหนือจากการดูบัญชีของตัวเอง
+  const isStaff = () => state.user.perms.some((p) => !p.startsWith('self.'));
   const allowedTypes = () => TYPES.filter((t) => can('txn.' + t.key) && (t.key !== 'opening' || state.cash === 0));
   const field = (label, input, ...extra) => h('label', {}, label, input, ...extra);
   const cleanAmount = (value) => value.replace(/,/g, '').trim();
@@ -186,28 +188,30 @@
 
   function renderMember() {
     const m = state.member;
+    const hasBalance = m && m.savings !== undefined;
     $('top').replaceChildren(
       h('div', { className: 'bar' }, h('h1', {}, config.schoolName), h('button', { onclick: showAccount, 'aria-label': 'บัญชีของฉัน' }, icon('user'), state.user.name)),
-      m && h('div', { className: 'cash' }, `${m.name} · ${m.room} · ${m.id}`, h('strong', {}, 'เงินฝาก ' + baht(m.savings)), 'หุ้น ' + baht(m.shares)));
+      m && h('div', { className: 'cash' }, `${m.name} · ${m.room} · ${m.id}`,
+        hasBalance && h('strong', {}, 'เงินฝาก ' + baht(m.savings)), hasBalance && 'หุ้น ' + baht(m.shares)));
     $('tabs').hidden = true;
-    $('main').replaceChildren(m ? h('section', {}, h('h2', {}, 'รายการของฉัน'),
-      txnList(state.txns, 'ยังไม่มีรายการ'),
-      h('p', { className: 'hint' }, 'ดูได้อย่างเดียว ถ้ายอดไม่ตรงให้แจ้งฝ่ายการเงิน'))
-      : emptyState('บัญชีนี้ยังไม่ได้เชื่อมกับสมาชิก และยังไม่มีสิทธิ์ใช้งาน กรุณาแจ้งผู้ดูแลระบบ'));
+    $('main').replaceChildren(!m ? emptyState('บัญชีนี้ยังไม่ได้เชื่อมกับสมาชิก และยังไม่มีสิทธิ์ใช้งาน กรุณาแจ้งผู้ดูแลระบบ')
+      : can('self.history') ? h('section', {}, h('h2', {}, 'รายการของฉัน'), txnList(state.txns, 'ยังไม่มีรายการ'),
+        h('p', { className: 'hint' }, 'ดูได้อย่างเดียว ถ้ายอดไม่ตรงให้แจ้งฝ่ายการเงิน'))
+        : emptyState(hasBalance ? 'บัญชีนี้ไม่ได้รับสิทธิ์ดูรายการ ถ้าต้องการ ให้แจ้งผู้ดูแลระบบ' : 'บัญชีนี้ยังไม่ได้รับสิทธิ์ดูข้อมูล กรุณาแจ้งผู้ดูแลระบบ'));
   }
 
   function visibleTabs() {
     const show = {
-      record: () => TYPES.some((t) => can('txn.' + t.key)),
-      members: () => can('members.view'),
-      close: () => can('day.close') || can('day.reopen'),
+      record: () => TYPES.some((t) => can('txn.' + t.key)) || can('txn.viewToday'),
+      members: () => can('users.manage'),
+      close: () => can('day.close') || can('day.reopen') || can('closings.view'),
       report: () => can('report.view')
     };
     return TABS.filter(([key]) => show[key]());
   }
 
   function render() {
-    if (!state.user.perms.length) return renderMember();
+    if (!isStaff()) return renderMember();
     const tabs = visibleTabs();
     if (!tabs.some(([key]) => key === tab) && tabs.length) tab = tabs[0][0];
     $('top').replaceChildren(
@@ -265,7 +269,8 @@
   }
 
   function recordView() {
-    if (state.closed) return [closedNotice(), todaySection()];
+    if (state.closed) return [closedNotice(), can('txn.viewToday') && todaySection()];
+    if (!allowedTypes().length) return [can('txn.viewToday') ? todaySection() : emptyState('ไม่มีรายการให้บันทึก')];
     const allowed = allowedTypes();
     if (!allowed.some((t) => t.key === draft.type)) draft.type = allowed.length ? allowed[0].key : draft.type;
     const type = TYPES.find((t) => t.key === draft.type);
@@ -299,7 +304,7 @@
       type.member || type.admin
         ? h('details', { open: Boolean(draft.note) }, h('summary', {}, 'เพิ่มหมายเหตุ (ไม่ใส่ก็ได้)'), field('หมายเหตุ', note))
         : field('เป็นค่าอะไร', note)
-    ], 'ดูสรุปก่อนบันทึก', async () => confirmTxn(type)), todaySection()];
+    ], 'ดูสรุปก่อนบันทึก', async () => confirmTxn(type)), can('txn.viewToday') && todaySection()];
   }
 
   function confirmTxn(type) {
@@ -368,18 +373,94 @@
 
   /* ---------- สมาชิก ---------- */
 
+  /* ---------- สมาชิกและสิทธิ์การใช้งาน (เฉพาะผู้ดูแลระบบ) ---------- */
+
+  let access = null; // { users, groups, catalog } ใช้ซ้ำจนกว่าจะมีการแก้ไข
+
+  async function loadAccess() {
+    const [users, { groups, catalog }] = await Promise.all([call('listUsers'), call('listGroups')]);
+    access = { users, groups, catalog };
+  }
+
+  // หลังแก้สิทธิ์หรือบัญชี ปิดกล่องข้อความแล้ววาดหน้าสมาชิกใหม่ด้วยข้อมูลล่าสุด
+  function accessChanged() { access = null; $('dialog').close(); render(); }
+
+  const workPerms = (u) => u.perms.filter((p) => !p.startsWith('self.'));
+  const selfPerms = (u) => u.perms.filter((p) => p.startsWith('self.'));
+
+  function accountType(u) {
+    if (!u) return 'ยังไม่มีบัญชี';
+    if (u.role === 'admin') return 'ผู้ดูแลระบบ';
+    if (u.memberId) return u.groupId || workPerms(u).length ? 'สมาชิก + ใช้งานระบบ' : 'สมาชิก ดูยอดตัวเอง';
+    return 'ผู้ใช้งาน';
+  }
+
+  function accessSummary(u, groups) {
+    if (!u) return '';
+    if (u.role === 'admin') return 'ทำได้ทุกอย่าง';
+    const group = (groups.find((g) => g.id === u.groupId) || {}).name;
+    const parts = [group && 'กลุ่ม ' + group, workPerms(u).length && `สิทธิ์เพิ่ม ${workPerms(u).length}`,
+      u.memberId && `ดูข้อมูลตัวเอง ${selfPerms(u).length}/3`].filter(Boolean);
+    return parts.join(' · ') || 'ยังไม่ได้รับสิทธิ์ใช้งาน';
+  }
+
   function membersView() {
+    const body = h('div', {}, skeleton(6));
+    const draw = () => body.replaceChildren(...membersPage());
+    if (access) draw();
+    else loadAccess().then(draw).catch((err) => body.replaceChildren(retryBox(err.message, () => { access = null; render(); })));
+    return [body];
+  }
+
+  function membersPage() {
+    const { users, groups, catalog } = access;
+    const accountOf = (m) => users.find((u) => u.name === m.id);
+    const active = state.members.filter((m) => m.active);
+    const missing = active.filter((m) => !accountOf(m));
+    const others = users.filter((u) => !u.memberId);
+    const error = h('p', { className: 'error', role: 'alert' });
     const list = h('ul', { className: 'list' });
     const search = h('input', { id: 'members-search', type: 'search', placeholder: 'พิมพ์ชื่อ ชั้น หรือรหัส', autocomplete: 'off', oninput: update });
     function update() {
-      list.replaceChildren(...findMembers(search.value).map((m) => h('li', {}, h('button', { className: 'row', onclick: () => showMember(m) },
-        h('span', {}, h('b', {}, m.name), h('small', {}, [m.id, m.room, m.active ? '' : 'ปิดบัญชี'].filter(Boolean).join(' · '))),
-        h('span', {}, h('b', {}, money(m.savings)), h('small', {}, 'หุ้น ' + money(m.shares)))))));
+      list.replaceChildren(...findMembers(search.value).map((m) => {
+        const u = accountOf(m);
+        return h('li', {}, h('button', { className: 'row', onclick: () => showMember(m) },
+          h('span', {}, h('b', {}, m.name), h('small', {}, [m.id, m.room, m.active ? '' : 'ปิดบัญชี'].filter(Boolean).join(' · ')),
+            h('small', { className: u ? '' : 'error' }, [accountType(u), accessSummary(u, groups)].filter(Boolean).join(' · '))),
+          h('span', {}, h('b', {}, money(m.savings)), h('small', {}, 'หุ้น ' + money(m.shares)))));
+      }));
     }
     update();
-    return [h('section', {}, h('h2', {}, `สมาชิก ${state.members.filter((m) => m.active).length} คน`),
-      can('members.manage') && state.members.length > 0 && h('button', { onclick: showAddMembers }, '+ เพิ่มสมาชิก'),
-      state.members.length ? field('ค้นหา', search) : emptyState('ยังไม่มีสมาชิก', can('members.manage') && 'เพิ่มสมาชิกคนแรก', showAddMembers), list)];
+    const name = h('input', { id: 'user-name', autocomplete: 'off', maxLength: 30 });
+    const pin = pinInput('user-pin', 'new-password');
+    const group = h('select', { id: 'user-group' }, h('option', { value: '' }, 'ไม่อยู่ในกลุ่ม'), groups.map((g) => h('option', { value: g.id }, g.name)));
+    return [
+      h('section', {}, h('h2', {}, `สมาชิก ${active.length} คน`),
+        h('p', { className: 'hint' }, `มีบัญชีแล้ว ${active.length - missing.length} คน · ยังไม่มีบัญชี ${missing.length} คน`),
+        missing.length
+          ? h('button', { className: 'primary', onclick: (e) => busy(e.currentTarget, error, async () => {
+            const made = await call('createMemberAccounts');
+            access = null;
+            made.repeated ? (toast(`สร้างบัญชีไปแล้ว ${made.count} คน PIN แสดงได้ครั้งเดียว ถ้าไม่ได้จดให้ตั้ง PIN ใหม่รายคน`), render()) : showNewAccounts(made.accounts);
+          }) }, `สร้างบัญชีให้สมาชิกที่ยังไม่มี (${missing.length} คน)`)
+          : null,
+        h('div', { className: 'pair' },
+          can('members.add') && h('button', { onclick: showAddMembers }, '+ เพิ่มสมาชิก'),
+          h('button', { onclick: showGroups }, `กลุ่มสิทธิ์ (${groups.length})`)),
+        error,
+        state.members.length ? field('ค้นหา', search) : emptyState('ยังไม่มีสมาชิก', can('members.add') && 'เพิ่มสมาชิกคนแรก', showAddMembers), list),
+      h('section', {}, h('h2', {}, 'ผู้ใช้อื่น (ไม่ใช่สมาชิก)'),
+        others.length ? h('ul', { className: 'list' }, others.map((u) => h('li', {}, h('button', { className: 'row', onclick: () => showUserEdit(u, groups, catalog) },
+          h('span', {}, h('b', {}, u.name), h('small', {}, [accountType(u), accessSummary(u, groups)].join(' · '))),
+          h('span', { className: 'hint' }, u.name === state.user.name ? 'คุณ' : 'แก้ไข')))))
+          : h('p', { className: 'hint' }, 'ยังไม่มี'),
+        h('details', {}, h('summary', {}, 'เพิ่มผู้ใช้ใหม่'),
+          form([field('ชื่อผู้ใช้', name), field('PIN ตัวเลข 6 หลักขึ้นไป', pin), field('กลุ่มสิทธิ์', group)], 'เพิ่มผู้ใช้', async () => {
+            await call('saveUser', { name: name.value, pin: pin.value, role: 'user', groupId: group.value });
+            toast('เพิ่มผู้ใช้แล้ว');
+            accessChanged();
+          })))
+    ];
   }
 
   function showAddMembers() {
@@ -395,6 +476,8 @@
   }
 
   async function showMember(m) {
+    const acct = access && access.users.find((u) => u.name === m.id);
+    const accountPin = pinInput('account-pin', 'new-password');
     const history = h('div', {}, skeleton(3));
     const name = h('input', { id: 'edit-name', value: m.name, maxLength: 60 });
     const room = h('input', { id: 'edit-room', value: m.room, maxLength: 20 });
@@ -402,13 +485,22 @@
     status.value = m.active ? 'on' : 'off';
     openDialog(`${m.name} ${m.room}`,
       h('div', { className: 'pair' }, h('p', {}, 'เงินฝาก', h('br'), h('b', {}, baht(m.savings))), h('p', {}, 'หุ้น', h('br'), h('b', {}, baht(m.shares)))),
-      can('members.manage') && h('details', {}, h('summary', {}, 'แก้ไขข้อมูล'),
+      can('members.edit') && h('details', {}, h('summary', {}, 'แก้ไขข้อมูล'),
         form([field('ชื่อ', name), field('ชั้น', room), field('สถานะ', status)], 'บันทึก', async () => {
           await call('updateMember', { id: m.id, name: name.value, room: room.value, active: status.value === 'on' });
           $('dialog').close();
           toast('แก้ไขแล้ว');
           await reload();
         })),
+      access && h('section', {}, h('h3', {}, 'บัญชีและสิทธิ์'),
+        h('p', {}, accountType(acct), acct && h('small', { className: 'hint' }, ' · ' + accessSummary(acct, access.groups))),
+        acct ? h('button', { onclick: () => showUserEdit(acct, access.groups, access.catalog) }, 'จัดการบัญชีและสิทธิ์')
+          : h('details', {}, h('summary', {}, 'สร้างบัญชีให้คนนี้'),
+            form([field('PIN ตัวเลข 6 หลักขึ้นไป', accountPin)], 'สร้างบัญชี', async () => {
+              await call('saveMemberLogin', { id: m.id, pin: accountPin.value });
+              toast('สร้างบัญชีแล้ว สมาชิกต้องตั้ง PIN ใหม่ตอนเข้าครั้งแรก');
+              accessChanged();
+            }))),
       history);
     try {
       const list = await call('memberHistory', { id: m.id });
@@ -422,7 +514,7 @@
   function closedNotice() {
     const error = h('p', { className: 'error' });
     return h('section', {}, h('h2', {}, 'วันนี้ปิดยอดแล้ว'),
-      h('p', {}, `นับเงินได้ ${baht(state.closed.counted)} ${state.closed.diff ? 'ผลต่าง ' + signed(state.closed.diff) + ' บาท' : 'ตรงกับระบบ'}`),
+      state.closed.counted !== undefined && h('p', {}, `นับเงินได้ ${baht(state.closed.counted)} ${state.closed.diff ? 'ผลต่าง ' + signed(state.closed.diff) + ' บาท' : 'ตรงกับระบบ'}`),
       can('day.reopen') ? h('button', { onclick: (e) => busy(e.currentTarget, error, async () => { await call('reopenDay'); await refresh(); }) }, 'เปิดวันอีกครั้ง')
         : h('p', { className: 'hint' }, 'ถ้าต้องแก้ไข ให้แจ้งผู้ดูแลระบบเปิดวันอีกครั้ง'), error);
   }
@@ -441,7 +533,7 @@
       result.textContent = !valid ? '' : diff ? `เงิน${diff > 0 ? 'เกิน' : 'ขาด'} ${baht(Math.abs(diff))}` : 'เงินตรงพอดี';
     }
     return [
-      state.closed ? closedNotice() : h('section', {}, h('h2', {}, 'นับเงินก่อนเลิกงาน'),
+      state.closed ? closedNotice() : !can('day.close') ? null : h('section', {}, h('h2', {}, 'นับเงินก่อนเลิกงาน'),
         form([field('เงินสดที่นับได้จริง (บาท)', counted), result, noteField], 'ปิดยอดวันนี้', async () => {
           if (!validAmount(counted.value)) throw new Error('กรุณาใส่จำนวนเงินที่นับได้ เป็นตัวเลข');
           const diff = toSatang(counted.value) - state.cash;
@@ -456,7 +548,7 @@
               await reload();
             }));
         })),
-      h('section', {}, h('h2', {}, 'ปิดยอดที่ผ่านมา'), closingList(state.closings))
+      can('closings.view') && h('section', {}, h('h2', {}, 'ปิดยอดที่ผ่านมา'), closingList(state.closings))
     ];
   }
 
@@ -500,10 +592,9 @@
   /* ---------- บัญชีผู้ใช้ ---------- */
 
   function showAccount() {
-    const role = state.user.role === 'admin' ? 'ผู้ดูแลระบบ' : state.user.perms.length ? 'ผู้ใช้งาน' : 'สมาชิก';
+    const role = state.user.role === 'admin' ? 'ผู้ดูแลระบบ' : isStaff() ? 'ผู้ใช้งาน' : 'สมาชิก';
     openDialog(state.user.name, h('p', {}, role),
-      can('users.manage') && h('button', { onclick: showUsers }, 'ผู้ใช้และสิทธิ์'),
-      h('button', { onclick: () => showChangePin(false) }, 'เปลี่ยน PIN'),
+      (can('self.pin') || state.user.mustChange) && h('button', { onclick: () => showChangePin(false) }, 'เปลี่ยน PIN'),
       h('button', { onclick: async () => {
         call('logout').catch(() => {});
         saveToken(''); state = null; draft = emptyDraft(); tab = 'record'; nagged = false;
@@ -547,42 +638,9 @@
     } }, label);
   }
 
-  async function showUsers() {
-    const body = h('div', {}, skeleton(5));
-    openDialogWith({}, 'ผู้ใช้และสิทธิ์', body);
-    try {
-      const [users, { groups, catalog }] = await Promise.all([call('listUsers'), call('listGroups')]);
-      const memberOf = (u) => state.members.find((m) => m.id === u.memberId);
-      const describe = (u) => u.role === 'admin' ? 'ผู้ดูแลระบบ ทำได้ทุกอย่าง'
-        : [memberOf(u) && memberOf(u).name, (groups.find((g) => g.id === u.groupId) || {}).name, u.perms.length && `สิทธิ์เพิ่ม ${u.perms.length}`].filter(Boolean).join(' · ') || 'ยังไม่มีสิทธิ์';
-      const missing = state.members.filter((m) => m.active && !users.some((u) => u.name === m.id));
-      const error = h('p', { className: 'error', role: 'alert' });
-      const name = h('input', { id: 'user-name', autocomplete: 'off', maxLength: 30 });
-      const pin = pinInput('user-pin', 'new-password');
-      const group = h('select', { id: 'user-group' }, h('option', { value: '' }, 'ไม่อยู่ในกลุ่ม'), groups.map((g) => h('option', { value: g.id }, g.name)));
-      body.replaceChildren(
-        h('ul', { className: 'list' }, users.map((u) => h('li', {}, h('button', { className: 'row', onclick: () => showUserEdit(u, groups, catalog) },
-          h('span', {}, h('b', {}, u.name), h('small', {}, describe(u))), h('span', { className: 'hint' }, u.name === state.user.name ? 'คุณ' : 'แก้ไข'))))),
-        h('button', { onclick: showGroups }, 'กลุ่มสิทธิ์ (' + groups.length + ')'),
-        missing.length
-          ? h('button', { className: 'primary', onclick: (e) => busy(e.currentTarget, error, async () => {
-            const made = await call('createMemberAccounts');
-            made.repeated ? toast(`สร้างบัญชีไปแล้ว ${made.count} คน PIN แสดงได้ครั้งเดียว ถ้าไม่ได้จดให้ตั้ง PIN ใหม่รายคน`) : showNewAccounts(made.accounts);
-          }) }, `สร้างบัญชีให้สมาชิกที่ยังไม่มี (${missing.length} คน)`)
-          : h('p', { className: 'hint' }, 'สมาชิกทุกคนมีบัญชีแล้ว'),
-        error,
-        h('details', {}, h('summary', {}, 'เพิ่มผู้ใช้ใหม่ (ที่ไม่ใช่สมาชิก)'),
-          form([field('ชื่อผู้ใช้', name), field('PIN ตัวเลข 6 หลักขึ้นไป', pin), field('กลุ่มสิทธิ์', group)], 'เพิ่มผู้ใช้', async () => {
-            await call('saveUser', { name: name.value, pin: pin.value, role: 'user', groupId: group.value });
-            toast('เพิ่มผู้ใช้แล้ว');
-            showUsers();
-          })));
-    } catch (err) { body.replaceChildren(retryBox(err.message, showUsers)); }
-  }
-
   function showNewAccounts(accounts) {
     const lines = accounts.map((a) => `${a.name} ${a.room} | ชื่อผู้ใช้ ${a.id} | PIN ${a.pin}`);
-    openDialogWith({ back: 'เสร็จแล้ว', onBack: showUsers }, `สร้างบัญชีแล้ว ${accounts.length} คน`,
+    openDialogWith({ back: 'เสร็จแล้ว', onBack: accessChanged }, `สร้างบัญชีแล้ว ${accounts.length} คน`,
       h('p', { className: 'error' }, 'จดหรือพิมพ์ตอนนี้ PIN จะไม่แสดงอีก สมาชิกต้องตั้ง PIN ใหม่เองตอนเข้าครั้งแรก'),
       h('ul', { className: 'list' }, accounts.map((a) => h('li', { className: 'row' },
         h('span', {}, h('b', {}, a.name), h('small', {}, a.room)), h('span', { className: 'pinline' }, a.id + '  ' + a.pin)))),
@@ -605,26 +663,26 @@
     group.addEventListener('change', showGroup);
     showGroup();
     const pin = pinInput('edit-pin', 'new-password');
-    openDialogWith({ back: 'กลับ', onBack: showUsers }, u.name,
+    openDialogWith({ back: 'กลับ', onBack: accessChanged }, u.name,
       u.memberId && h('p', {}, 'บัญชีสมาชิก ' + u.memberId),
       u.role === 'admin' ? h('p', { className: 'hint' }, 'ผู้ดูแลระบบมีสิทธิ์ทุกอย่างอยู่แล้ว')
         : form([field('กลุ่มสิทธิ์', group), fromGroup, h('h3', {}, 'สิทธิ์เพิ่มเติมรายคน'), boxes.el], 'บันทึกสิทธิ์', async () => {
           await call('setPermissions', { name: u.name, groupId: group.value, perms: boxes.get() });
           toast('บันทึกสิทธิ์แล้ว มีผลทันที');
-          showUsers();
+          accessChanged();
         }),
       h('details', {}, h('summary', {}, 'ตั้ง PIN ใหม่'),
         form([field('PIN ใหม่ ตัวเลข 6 หลักขึ้นไป', pin)], 'ตั้ง PIN', async () => {
           await (u.memberId ? call('saveMemberLogin', { id: u.memberId, pin: pin.value }) : call('saveUser', { name: u.name, pin: pin.value }));
           toast(self ? 'เปลี่ยน PIN แล้ว กรุณาเข้าสู่ระบบใหม่' : 'ตั้ง PIN ใหม่แล้ว');
-          showUsers();
+          accessChanged();
         })),
-      !self && confirmButton('ลบผู้ใช้นี้', async () => { await call('deleteUser', { name: u.name }); toast('ลบแล้ว'); showUsers(); }, error), error);
+      !self && confirmButton('ลบผู้ใช้นี้', async () => { await call('deleteUser', { name: u.name }); toast('ลบแล้ว'); accessChanged(); }, error), error);
   }
 
   async function showGroups() {
     const body = h('div', {}, skeleton(3));
-    openDialogWith({ back: 'กลับ', onBack: showUsers }, 'กลุ่มสิทธิ์', body);
+    openDialogWith({ back: 'กลับ', onBack: accessChanged }, 'กลุ่มสิทธิ์', body);
     try {
       const { groups, catalog } = await call('listGroups');
       body.replaceChildren(
