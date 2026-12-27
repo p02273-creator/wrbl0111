@@ -21,7 +21,9 @@ const TYPES = {
   refundShare: { label: 'คืนหุ้น', member: true, cash: -1, savings: 0, shares: -1 },
   income: { label: 'รายรับอื่น', member: false, cash: 1, savings: 0, shares: 0, note: true },
   expense: { label: 'รายจ่าย', member: false, cash: -1, savings: 0, shares: 0, note: true },
-  opening: { label: 'เงินสดตั้งต้น', member: false, cash: 1, savings: 0, shares: 0, admin: true }
+  opening: { label: 'เงินสดตั้งต้น', member: false, cash: 1, savings: 0, shares: 0, admin: true },
+  // สร้างได้ทาง API ขายสินค้าเท่านั้น (มีรายการสินค้าและสต็อกกำกับ) หน้าเว็บบันทึกเองไม่ได้
+  sale: { label: 'ขายสินค้า', member: false, cash: 1, savings: 0, shares: 0, internal: true }
 };
 const VOID_LABEL = 'ยกเลิกรายการ';
 
@@ -87,13 +89,19 @@ const ACTIONS = {
   listGroups: { fn: listGroups, perm: 'users.manage' },
   saveGroup: { fn: saveGroup, perm: 'users.manage', write: true },
   deleteGroup: { fn: deleteGroup, perm: 'users.manage', write: true },
+  listApiKeys: { fn: listApiKeys, perm: 'users.manage' },
+  createApiKey: { fn: createApiKey, perm: 'users.manage', write: true, cacheResult: (r) => ({ id: r.id, name: r.name, repeated: true }) },
+  updateApiKey: { fn: updateApiKey, perm: 'users.manage', write: true },
+  deleteApiKey: { fn: deleteApiKey, perm: 'users.manage', write: true },
   activityLog: { fn: activityLog, perm: 'log.view' },
   verifyLog: { fn: verifyLog, perm: 'log.view' }
 };
 
 export default {
   async fetch(request, env, ctx) {
-    if (new URL(request.url).pathname !== '/api') return env.ASSETS.fetch(request);
+    const path = new URL(request.url).pathname;
+    if (path.startsWith('/v1/')) return apiFetch(request, env, ctx);
+    if (path !== '/api') return env.ASSETS.fetch(request);
     if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405 });
     // ทุกคำขอมีบันทึกหนึ่งแถว: ใครทำอะไร จากที่ไหน ผลเป็นอย่างไร (ไม่เก็บ PIN โทเคน หรือรหัสลับ)
     const entry = {
@@ -115,13 +123,16 @@ export default {
       }
     }
     // การเขียนจริงบันทึกในคำสั่งเดียวกับข้อมูล ส่วนที่เหลือบันทึกหลังตอบกลับ ผู้ใช้จึงไม่ต้องรอ
-    if (!entry.logged) {
-      const pending = writeLog(env, entry);
-      if (ctx && ctx.waitUntil) ctx.waitUntil(pending); else await pending;
-    }
+    await record(entry, env, ctx);
     return Response.json(body, { headers: { 'Cache-Control': 'no-store' } });
   }
 };
+
+async function record(entry, env, ctx) {
+  if (entry.logged) return;
+  const pending = writeLog(env, entry);
+  if (ctx && ctx.waitUntil) ctx.waitUntil(pending); else await pending;
+}
 
 /* ---------- บันทึกทุกคำขอ ---------- */
 
@@ -268,15 +279,26 @@ async function store(env, body) {
   fail('Google Sheets ขัดข้อง กรุณาแจ้งครูผู้ดูแล');
 }
 
+let schemaSent = '';
+
 async function readDb(env, extra = {}) {
-  let raw = await store(env, { op: 'read', ...extra });
+  // ถ้าจะอ่านแผ่นใหม่ (เช่น สินค้า) ต้องให้ Apps Script ได้แผนผังก่อน ไม่งั้นการอ่านครั้งแรกล้ม ตรวจครั้งเดียวต่อ isolate
+  if (extra.extra && schemaSent !== await schemaHash()) {
+    try {
+      const info = await store(env, { op: 'info' });
+      if (Number(info.adapter || 0) >= 4 && info.schemaHash !== await schemaHash()) await store(env, { op: 'migrate', hash: await schemaHash(), sheets: SCHEMA });
+      schemaSent = await schemaHash();
+    } catch { /* สคริปต์รุ่นเก่า ไม่มีคำสั่งนี้ ข้ามไป */ }
+  }
+  let raw = await store(env, { op: 'read', props: { keys: 'key:' }, ...extra });
   // Apps Script ยังไม่ได้แผนผังแผ่นงานล่าสุด (เพิ่มแผ่นหรือคอลัมน์ใหม่ใน worker/schema.js) ส่งให้สร้างให้ แล้วอ่านใหม่
   // ผลการนับรหัสผิดและการตรวจคำขอซ้ำใช้ของการอ่านครั้งแรก เพื่อไม่ให้นับซ้ำ
   const wanted = await schemaHash();
   if (Number(raw.adapter || 0) >= 4 && raw.schemaHash !== wanted) {
     const done = await store(env, { op: 'migrate', hash: wanted, sheets: SCHEMA });
     if (done.warnings && done.warnings.length) console.error('schema warnings: ' + done.warnings.join(' | '));
-    const again = await store(env, { op: 'read' });
+    const { attempts, requestKey, revokedKey, ...rest } = extra;
+    const again = await store(env, { op: 'read', props: { keys: 'key:' }, ...rest });
     raw = { ...again, locked: raw.locked, done: raw.done, revoked: raw.revoked };
   }
   const txns = raw.txns.filter((r) => r[0]).map((r) => ({
@@ -295,7 +317,7 @@ async function readDb(env, extra = {}) {
     diff: satang(r[4]), note: String(r[5]), by: String(r[6]), closed: String(r[7]) === 'ปิดแล้ว'
   })).filter((c) => c.date);
   adapterVersion = Number(raw.adapter || 0);
-  return { ...raw, adapter: adapterVersion, txns, members, closings, groups: Array.isArray(raw.groups) ? raw.groups : [] };
+  return { ...raw, adapter: adapterVersion, txns, members, closings, groups: Array.isArray(raw.groups) ? raw.groups : [], keys: ((raw.props || {}).keys || []).filter((k) => k && k.id) };
 }
 
 /* ---------- ผู้ใช้ PIN และการเข้าสู่ระบบ ---------- */
@@ -673,7 +695,7 @@ function findMember(db, id) {
 function addTxn(data, ctx) {
   const { db, user, requestId } = ctx;
   const type = Object.hasOwn(TYPES, data.type) ? TYPES[data.type] : null;
-  if (!type) fail('กรุณาเลือกประเภทรายการ');
+  if (!type || type.internal) fail('กรุณาเลือกประเภทรายการ');
   const same = db.txns.find((t) => t.requestId === requestId);
   if (same) return publicTxn(same);
   requireOpenDay(db);
@@ -691,7 +713,7 @@ function addTxn(data, ctx) {
 }
 
 /** ไม่ลบแถวเดิม แต่ลงรายการกลับยอด เพื่อให้ตรวจย้อนหลังได้ */
-function voidTxn(data, ctx) {
+async function voidTxn(data, ctx) {
   const { db, user, ops } = ctx;
   requireOpenDay(db);
   const reason = required(text(data.reason, 100), 'กรุณาเขียนเหตุผลที่ยกเลิก');
@@ -705,6 +727,13 @@ function voidTxn(data, ctx) {
   };
   checkBalances(db.txns, t.memberId, t);
   const out = writeTxn(t, ctx);
+  // ยกเลิกการขาย ต้องคืนสินค้าเข้าสต็อกด้วย โดยเพิ่มรายการกลับยอด ไม่แก้รายการขายเดิม
+  if (old.label === TYPES.sale.label && old.uid && adapterVersion >= 4) {
+    const sold = await store(ctx.env, { op: 'query', sheet: 'stock', where: [['อ้างอิง', '=', old.uid]], limit: 1000 });
+    for (const { cells } of sold.rows) {
+      ops.push({ op: 'append', sheet: 'stock', rows: [[crypto.randomUUID(), t.date, t.time, String(cells[3]), 'ยกเลิกขาย', -Number(cells[5]), cells[6], 'void:' + old.uid, user.name, reason]] });
+    }
+  }
   ops.push(auditOp(user, 'ยกเลิกรายการ', old.no + ' / ' + reason));
   return out;
 }
@@ -783,8 +812,360 @@ function report(data, { db }) {
   const cashOf = Object.fromEntries(totals.map((t) => [t.key, t.cash]));
   return {
     month, cashBefore: sum(before, 'cash'), cashAfter: sum(upTo, 'cash'), totals,
-    net: cashOf.income + cashOf.expense, savings: sum(upTo, 'savings'), shares: sum(upTo, 'shares'),
+    net: cashOf.income + cashOf.expense + cashOf.sale, savings: sum(upTo, 'savings'), shares: sum(upTo, 'shares'),
     count: inMonth.length,
     closings: db.closings.filter((c) => c.date.slice(0, 7) === month && c.closed)
   };
+}
+
+
+/* ---------- กุญแจ API และ API สำหรับระบบภายนอก ---------- */
+
+// ขอบเขตที่กำหนดให้กุญแจแต่ละดอกได้ เพิ่มรายการที่นี่เมื่อมีข้อมูลประเภทใหม่
+const API_SCOPES = [
+  { key: 'inventory.read', label: 'อ่านรายการสินค้าและยอดสต็อก', area: 'อ่านข้อมูล' },
+  { key: 'products.write', label: 'เพิ่มและแก้สินค้า ราคา', area: 'ส่งข้อมูลเข้า' },
+  { key: 'stock.write', label: 'บันทึกรับสินค้า นับสต็อก ปรับยอด', area: 'ส่งข้อมูลเข้า' },
+  { key: 'sales.write', label: 'บันทึกการขาย (กระทบเงินสดและสต็อก)', area: 'ส่งข้อมูลเข้า' }
+];
+const SCOPE_KEYS = API_SCOPES.map((s) => s.key);
+const MAX_API_ITEMS = 200;
+const MAX_SALES = 50;
+const SKU = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+
+const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+const sha256Hex = async (value) => hex(await crypto.subtle.digest('SHA-256', encoder.encode(value)));
+
+function safeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+/** รูปแบบกุญแจ: wrbl_<รหัส 8 ตัว>_<ความลับ 43 ตัว> เก็บเฉพาะค่าแฮชของความลับ ดูกุญแจเต็มได้ครั้งเดียวตอนสร้าง */
+function parseApiKey(header) {
+  const m = /^Bearer\s+wrbl_([0-9a-f]{8})_([A-Za-z0-9_-]{43})\s*$/.exec(String(header || ''));
+  return m ? { id: m[1], secret: m[2] } : null;
+}
+
+const publicKey = ({ hash, ...k }) => k;
+const keysReply = (keys) => ({ keys: keys.map(publicKey), scopes: API_SCOPES });
+
+function adminOnly(user) { if (!isAdmin(user)) fail(NO_PERM); }
+
+function checkScopes(list) {
+  const scopes = [...new Set((Array.isArray(list) ? list : []).filter((s) => SCOPE_KEYS.includes(s)))];
+  if (!scopes.length) fail('กรุณาเลือกสิ่งที่กุญแจนี้ทำได้อย่างน้อย 1 อย่าง');
+  return scopes;
+}
+
+function listApiKeys(data, { db, user }) { adminOnly(user); return keysReply(db.keys); }
+
+async function createApiKey(data, { db, user, ops }) {
+  adminOnly(user);
+  const name = required(text(data.name, 40), 'กรุณาตั้งชื่อกุญแจ เช่น เครื่องสแกนหน้าร้าน');
+  if (db.keys.some((k) => k.name === name)) fail(`มีกุญแจชื่อ "${name}" อยู่แล้ว`);
+  const scopes = checkScopes(data.scopes);
+  const id = crypto.randomUUID().slice(0, 8);
+  const secret = base64url(crypto.getRandomValues(new Uint8Array(32)));
+  const record = { id, name, scopes, hash: await sha256Hex(secret), created: now().date, createdBy: user.name, disabled: false };
+  ops.push({ op: 'setProp', key: 'key:' + id, value: JSON.stringify(record) }, auditOp(user, 'สร้างกุญแจ API', `${name} / ${scopes.join(',')}`));
+  return { ...keysReply([...db.keys, record]), id, name, key: `wrbl_${id}_${secret}` };
+}
+
+function updateApiKey(data, { db, user, ops }) {
+  adminOnly(user);
+  const old = db.keys.find((k) => k.id === String(data.id)) || fail('ไม่พบกุญแจนี้');
+  const next = { ...old };
+  if (data.scopes !== undefined) next.scopes = checkScopes(data.scopes);
+  if (data.disabled !== undefined) next.disabled = Boolean(data.disabled);
+  if (data.name !== undefined) {
+    next.name = required(text(data.name, 40), 'กรุณาตั้งชื่อกุญแจ');
+    if (db.keys.some((k) => k.id !== old.id && k.name === next.name)) fail(`มีกุญแจชื่อ "${next.name}" อยู่แล้ว`);
+  }
+  ops.push({ op: 'setProp', key: 'key:' + old.id, value: JSON.stringify(next) },
+    auditOp(user, 'แก้กุญแจ API', `${old.name}${next.disabled !== old.disabled ? (next.disabled ? ' / ปิดใช้งาน' : ' / เปิดใช้งาน') : ''} / ${next.scopes.join(',')}`));
+  return keysReply(db.keys.map((k) => (k.id === old.id ? next : k)));
+}
+
+function deleteApiKey(data, { db, user, ops }) {
+  adminOnly(user);
+  const old = db.keys.find((k) => k.id === String(data.id)) || fail('ไม่พบกุญแจนี้');
+  ops.push({ op: 'delProp', key: 'key:' + old.id }, auditOp(user, 'ลบกุญแจ API', old.name));
+  return keysReply(db.keys.filter((k) => k.id !== old.id));
+}
+
+/* ---------- เส้นทาง /v1 ---------- */
+
+function apiFail(status, message, code = '') {
+  throw Object.assign(new Error(message), { userMessage: message, status, code });
+}
+
+// ข้อความผิดพลาดของฟังก์ชันเดิม (parseAmount ฯลฯ) เป็นข้อผิดพลาดของผู้เรียก ใส่เลขลำดับรายการให้หาง่าย
+function atItem(i, work) {
+  try { return work(); } catch (err) {
+    if (err.userMessage && !err.status) {
+      err.userMessage = err.message = `รายการที่ ${i + 1}: ${err.userMessage}`;
+      err.status = 400;
+    }
+    throw err;
+  }
+}
+
+const API_ROUTES = {
+  'GET /v1/inventory': { scope: 'inventory.read', fn: apiInventory },
+  'POST /v1/products': { scope: 'products.write', write: true, fn: apiProducts },
+  'POST /v1/stock': { scope: 'stock.write', write: true, fn: apiStock },
+  'POST /v1/sales': { scope: 'sales.write', write: true, fn: apiSales }
+};
+
+const apiStatus = (err) => err.status || (err.userMessage ? 400 : 500);
+
+async function apiFetch(request, env, ctx) {
+  const url = new URL(request.url);
+  const entry = {
+    id: crypto.randomUUID(), ip: text(request.headers.get('CF-Connecting-IP') || 'unknown', 45), action: text(`${request.method} ${url.pathname}`, 40),
+    user: '', role: 'api', outcome: '', detail: '', note: '', requestId: '', txnUid: '', logged: false
+  };
+  let status = 200, body;
+  try {
+    body = { ok: true, data: await runApi(request, url, env, entry) };
+    entry.outcome = entry.outcome || 'สำเร็จ';
+  } catch (err) {
+    status = apiStatus(err);
+    const message = err.userMessage || 'ระบบขัดข้อง';
+    entry.outcome = status === 401 ? 'ต้องเข้าสู่ระบบ' : status === 403 ? 'ไม่มีสิทธิ์' : status >= 500 ? 'ข้อผิดพลาด' : 'ถูกปฏิเสธ';
+    entry.detail = text([entry.detail, message].filter(Boolean).join(' → '), 500);
+    if (!err.userMessage) console.error(err.stack || err);
+    body = { ok: false, error: err.userMessage ? message : 'ระบบขัดข้อง กรุณาลองใหม่', code: err.code || '' };
+  }
+  await record(entry, env, ctx);
+  return Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
+}
+
+async function readJsonBody(request) {
+  const raw = await request.text();
+  if (raw.length > 200000) apiFail(413, 'ข้อมูลยาวเกินไป ส่งทีละไม่เกิน 200 KB');
+  let body;
+  try { body = JSON.parse(raw); } catch { apiFail(400, 'ข้อมูลที่ส่งมาไม่ใช่ JSON'); }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) apiFail(400, 'ข้อมูลที่ส่งมาต้องเป็นออบเจ็กต์ JSON');
+  return body;
+}
+
+async function runApi(request, url, env, entry) {
+  const route = API_ROUTES[`${request.method} ${url.pathname}`];
+  if (!route) apiFail(404, 'ไม่พบเส้นทางนี้');
+  if (!env.APPS_SCRIPT_URL || !env.API_SECRET) apiFail(503, 'ยังไม่ได้เชื่อม Google Sheets');
+  const given = parseApiKey(request.headers.get('Authorization'));
+  if (!given) apiFail(401, 'ต้องส่ง API key ในหัว Authorization: Bearer wrbl_...');
+  const body = request.method === 'POST' ? await readJsonBody(request) : {};
+  entry.detail = summarize(request.method === 'POST' ? body : Object.fromEntries(url.searchParams));
+  let requestId = '';
+  if (route.write) {
+    requestId = String(body.requestId || '');
+    if (!/^[\w-]{8,64}$/.test(requestId)) apiFail(400, 'ต้องส่ง requestId (8-64 ตัวอักษร) ทุกครั้ง เพื่อกันการบันทึกซ้ำเมื่อส่งใหม่');
+    entry.requestId = requestId;
+  }
+  const secretHash = await sha256Hex(given.secret);
+  for (let turn = 0; turn < RETRIES; turn++) {
+    const db = await readDb(env, {
+      extra: { products: { sheet: 'products', limit: 1000 } },
+      ...(route.write ? { requestKey: `req:api:${given.id}:${requestId}` } : {})
+    });
+    const key = db.keys.find((k) => k.id === given.id);
+    if (!key || key.disabled || !safeEqual(String(key.hash), secretHash)) {
+      entry.user = key ? `key:${key.name}` : '';
+      apiFail(401, 'API key ไม่ถูกต้อง หรือถูกปิดการใช้งานแล้ว');
+    }
+    entry.user = `key:${key.name}`;
+    if (!key.scopes.includes(route.scope)) apiFail(403, `กุญแจนี้ไม่ได้รับสิทธิ์ ${route.scope}`);
+    if (db.adapter < 4) apiFail(503, 'ต้องอัปเดต Apps Script เป็นรุ่นล่าสุดก่อนจึงจะใช้สินค้าและสต็อกได้');
+    if (db.done) { entry.outcome = 'ซ้ำ (ใช้ผลเดิม)'; return db.done.result; }
+
+    const ops = [];
+    const result = await route.fn(body, { db, ops, env, url, requestId, key, by: { name: entry.user }, entry });
+    entry.txnUid = result && Array.isArray(result.sales) ? result.sales.map((s) => s.uid).filter(Boolean).join(',') : '';
+    entry.outcome = 'สำเร็จ';
+    const todo = finishOps(ops, entry);
+    if (!route.write) return result;
+    todo.push({ op: 'append', sheet: 'activity', rows: [logRow(entry)] });
+    const saved = await store(env, { op: 'commit', expect: db.version, requestKey: `req:api:${given.id}:${requestId}`, result, ops: todo });
+    if (saved.done) { entry.outcome = 'ซ้ำ (ใช้ผลเดิม)'; return saved.done.result; }
+    if (!saved.conflict) { entry.logged = true; return result; }
+  }
+  apiFail(409, 'มีการเขียนซ้อนกันหลายครั้ง กรุณาส่งใหม่', 'BUSY');
+}
+
+/* ---------- สินค้าและสต็อก ---------- */
+
+const productsOf = (db) => ((db.extra || {}).products || { rows: [] }).rows.map(({ row, cells: c }) => ({
+  row, sku: String(c[0]), name: String(c[1]), price: satang(c[2]), unit: String(c[3] || ''), active: String(c[4]) !== 'ปิด', uid: String(c[7] || '')
+})).filter((p) => p.sku);
+
+const listOf = (body, name, max = MAX_API_ITEMS) => {
+  const list = body[name];
+  if (!Array.isArray(list) || !list.length) apiFail(400, `ต้องส่ง ${name} เป็นรายการอย่างน้อย 1 รายการ`);
+  if (list.length > max) apiFail(400, `ส่ง ${name} ได้ครั้งละไม่เกิน ${max} รายการ`);
+  return list;
+};
+
+const skuOf = (v, i) => atItem(i, () => {
+  const sku = String(v ?? '').trim();
+  if (!SKU.test(sku)) fail('รหัสสินค้า (sku) ต้องเป็นตัวอักษรอังกฤษหรือตัวเลข ไม่เกิน 32 ตัว');
+  return sku;
+});
+
+const qtyOf = (v, i, { min = 1, max = 100000 } = {}) => atItem(i, () => {
+  const n = typeof v === 'string' && /^-?\d+$/.test(v.trim()) ? Number(v) : v;
+  if (!Number.isInteger(n) || n < min || n > max) fail(`จำนวนต้องเป็นจำนวนเต็มตั้งแต่ ${min} ถึง ${max}`);
+  return n;
+});
+
+/** สต็อกคงเหลือ = ผลรวมของรายการเคลื่อนไหวทั้งหมด ไม่มีตัวเลขที่แก้ตรง ๆ ได้ */
+async function stockLevels(env, skus) {
+  const where = skus ? [['รหัสสินค้า', 'in', skus]] : [];
+  if (adapterVersion >= 5) return (await store(env, { op: 'query', sheet: 'stock', where, groupBy: 'รหัสสินค้า', sum: 'จำนวน' })).groups;
+  const found = await store(env, { op: 'query', sheet: 'stock', where, limit: 1000 });
+  if (found.total > found.rows.length) apiFail(503, 'ข้อมูลสต็อกมากเกินกว่าที่ Apps Script รุ่นนี้รวมยอดได้ กรุณาอัปเดต Apps Script');
+  const groups = {};
+  for (const { cells } of found.rows) groups[String(cells[3])] = (groups[String(cells[3])] || 0) + (Number(cells[5]) || 0);
+  return groups;
+}
+
+const stockRow = (kind, sku, qty, price, ref, by, note, at) => ({ op: 'append', sheet: 'stock', rows: [[crypto.randomUUID(), at.date, at.time, sku, kind, qty, price, ref, by, note]] });
+const bahtNumber = (satangAmount) => satangAmount / 100;
+
+async function apiInventory(body, { db, env, url }) {
+  const only = url.searchParams.get('sku');
+  const levels = await stockLevels(env, only ? [only] : null);
+  const products = productsOf(db).filter((p) => !only || p.sku === only);
+  if (only && !products.length) apiFail(404, 'ไม่พบสินค้านี้');
+  return {
+    count: products.length,
+    products: products.map((p) => ({ sku: p.sku, name: p.name, price: bahtNumber(p.price), unit: p.unit, active: p.active, stock: levels[p.sku] || 0 }))
+  };
+}
+
+function apiProducts(body, { db, ops, by }) {
+  const items = listOf(body, 'products');
+  const have = new Map(productsOf(db).map((p) => [p.sku, p]));
+  const seen = new Set();
+  const at = now();
+  let created = 0, updated = 0, same = 0;
+  const changes = [];
+  items.forEach((item, i) => {
+    if (!item || typeof item !== 'object') apiFail(400, `รายการที่ ${i + 1}: ต้องเป็นออบเจ็กต์`);
+    const sku = skuOf(item.sku, i);
+    if (seen.has(sku)) apiFail(400, `รายการที่ ${i + 1}: รหัสสินค้า ${sku} ซ้ำในคำขอเดียวกัน`);
+    seen.add(sku);
+    const old = have.get(sku);
+    const name = item.name === undefined && old ? old.name : atItem(i, () => required(text(item.name, 60), 'ต้องมีชื่อสินค้า (name)'));
+    const price = item.price === undefined && old ? old.price : atItem(i, () => parseAmount(item.price));
+    const unit = item.unit === undefined ? (old ? old.unit : 'ชิ้น') : (text(item.unit, 10) || 'ชิ้น');
+    const active = typeof item.active === 'boolean' ? item.active : (old ? old.active : true);
+    if (!old) {
+      ops.push({ op: 'append', sheet: 'products', rows: [[sku, name, bahtNumber(price), unit, active ? 'ใช้งาน' : 'ปิด', at.date, at.date, crypto.randomUUID()]] });
+      created++;
+      changes.push(`+${sku} ${baht(price)}`);
+    } else if (old.name === name && old.price === price && old.unit === unit && old.active === active) {
+      same++;
+    } else {
+      ops.push({ op: 'update', sheet: 'products', where: [['รหัสสินค้า', '=', sku]],
+        values: { 'ชื่อสินค้า': name, 'ราคา': bahtNumber(price), 'หน่วย': unit, 'สถานะ': active ? 'ใช้งาน' : 'ปิด', 'แก้ไขล่าสุด': at.date } });
+      updated++;
+      changes.push(old.price !== price ? `${sku} ${baht(old.price)} → ${baht(price)}` : old.active !== active ? `${sku} ${active ? 'เปิด' : 'ปิด'}` : `${sku} แก้ไข`);
+    }
+  });
+  if (created || updated) ops.push(auditOp(by, 'นำเข้าสินค้า', `เพิ่ม ${created} แก้ ${updated}: ${changes.join('; ')}`.slice(0, 300)));
+  return { created, updated, unchanged: same };
+}
+
+const STOCK_KINDS = { receive: 'รับเข้า', count: 'นับสต็อก', adjust: 'ปรับยอด' };
+
+async function apiStock(body, { db, ops, env, requestId, by }) {
+  const items = listOf(body, 'items');
+  const have = new Map(productsOf(db).map((p) => [p.sku, p]));
+  const skus = [...new Set(items.map((it, i) => skuOf(it && it.sku, i)))];
+  const level = await stockLevels(env, skus);
+  const at = now();
+  const out = [];
+  items.forEach((item, i) => {
+    const sku = skuOf(item.sku, i);
+    if (!have.has(sku)) apiFail(400, `รายการที่ ${i + 1}: ไม่พบสินค้า ${sku} ให้เพิ่มสินค้าก่อน`);
+    if (!Object.hasOwn(STOCK_KINDS, item.kind)) apiFail(400, `รายการที่ ${i + 1}: kind ต้องเป็น receive, count หรือ adjust`);
+    const note = text(item.note, 100);
+    const before = level[sku] || 0;
+    let delta;
+    if (item.kind === 'receive') delta = qtyOf(item.qty, i);
+    else if (item.kind === 'count') delta = qtyOf(item.qty, i, { min: 0 }) - before;
+    else {
+      delta = qtyOf(item.qty, i, { min: -100000 });
+      if (delta === 0) apiFail(400, `รายการที่ ${i + 1}: จำนวนปรับยอดต้องไม่เป็นศูนย์`);
+      if (!note) apiFail(400, `รายการที่ ${i + 1}: การปรับยอดต้องเขียนเหตุผลใน note`);
+    }
+    if (before + delta < 0) apiFail(409, `รายการที่ ${i + 1}: สินค้า ${sku} มีในสต็อก ${before} ไม่พอให้ลด ${-delta}`);
+    if (delta !== 0) ops.push(stockRow(STOCK_KINDS[item.kind], sku, delta, '', requestId, by.name, note, at));
+    level[sku] = before + delta;
+    out.push({ sku, kind: item.kind, previous: before, change: delta, stock: before + delta });
+  });
+  ops.push(auditOp(by, 'บันทึกสต็อก', `${out.length} รายการ`));
+  return { items: out };
+}
+
+async function apiSales(body, { db, ops, env, requestId, key, by }) {
+  const sales = listOf(body, 'sales', MAX_SALES);
+  const products = new Map(productsOf(db).map((p) => [p.sku, p]));
+  const prepared = [], results = [], wanted = {};
+  sales.forEach((sale, i) => {
+    if (!sale || typeof sale !== 'object') apiFail(400, `รายการที่ ${i + 1}: ต้องเป็นออบเจ็กต์`);
+    const externalId = sale.externalId === undefined ? '' : String(sale.externalId);
+    if (externalId && !/^[\w.-]{1,40}$/.test(externalId)) apiFail(400, `รายการที่ ${i + 1}: externalId ต้องเป็นตัวอักษร ตัวเลข . _ - ไม่เกิน 40 ตัว`);
+    // ส่งซ้ำด้วย externalId เดิม จะได้รายการเดิม แม้ผ่านไปนานแล้ว เพราะตรวจจากชีตโดยตรง
+    const reqId = externalId ? `api:${key.id}:${externalId}` : `${requestId}:${i}`;
+    const found = db.txns.find((t) => t.requestId === reqId);
+    if (found) { results.push({ externalId, no: found.no, uid: found.uid, amount: bahtNumber(found.amount), repeated: true }); return; }
+    const lines = listOf(sale, 'lines', 30);
+    let amount = 0;
+    const cleaned = lines.map((line, j) => {
+      const sku = skuOf(line && line.sku, i);
+      const p = products.get(sku);
+      if (!p) apiFail(400, `รายการที่ ${i + 1}: ไม่พบสินค้า ${sku}`);
+      if (!p.active) apiFail(400, `รายการที่ ${i + 1}: สินค้า ${sku} ปิดการขายแล้ว`);
+      const qty = qtyOf(line.qty, i, { max: 1000 });
+      amount += p.price * qty;
+      wanted[sku] = (wanted[sku] || 0) + qty;
+      return { sku, qty, price: p.price };
+    });
+    // ยอดเงินคำนวณที่เซิร์ฟเวอร์จากราคาในระบบ ค่าที่ส่งมาเป็นราคาหรือยอดรวมไม่มีผล
+    if (amount <= 0 || amount > MAX_BAHT * 100) apiFail(400, `รายการที่ ${i + 1}: ยอดรวมต้องมากกว่า 0 และไม่เกิน ${baht(MAX_BAHT * 100)}`);
+    let member = null;
+    if (sale.memberId) {
+      member = atItem(i, () => findMember(db, sale.memberId));
+      if (!member.active) apiFail(400, `รายการที่ ${i + 1}: สมาชิกคนนี้ปิดบัญชีแล้ว`);
+    }
+    prepared.push({ i, externalId, reqId, cleaned, amount, member });
+  });
+  if (prepared.length) {
+    // ส่งซ้ำรายการเดิมหลังปิดยอดแล้วยังได้ผลเดิม แต่ขายใหม่ไม่ได้ (409 = สถานะของระบบไม่ให้ทำ ไม่ใช่ข้อมูลผิด)
+    try { requireOpenDay(db); } catch (err) { err.status = 409; err.code = 'CLOSED'; throw err; }
+    const level = await stockLevels(env, Object.keys(wanted));
+    for (const [sku, qty] of Object.entries(wanted)) {
+      if ((level[sku] || 0) < qty) apiFail(409, `สินค้า ${sku} มีในสต็อก ${level[sku] || 0} ไม่พอขาย ${qty}`, 'STOCK');
+    }
+  }
+  const at = now();
+  for (const s of prepared) {
+    const t = {
+      label: TYPES.sale.label, memberId: s.member ? s.member.id : '', name: s.member ? s.member.name : '',
+      amount: s.amount, note: s.externalId ? 'อ้างอิง ' + s.externalId : '', cash: s.amount, savings: 0, shares: 0, voids: '', voidedBy: ''
+    };
+    const saved = writeTxn(t, { db, user: by, ops, requestId: s.reqId });
+    t.requestId = s.reqId;
+    db.txns.push(t);
+    for (const line of s.cleaned) ops.push(stockRow('ขาย', line.sku, -line.qty, bahtNumber(line.price), t.uid, by.name, '', at));
+    results.push({ externalId: s.externalId, no: t.no, uid: t.uid, amount: bahtNumber(s.amount), lines: s.cleaned.length });
+  }
+  if (prepared.length) ops.push(auditOp(by, 'บันทึกการขายผ่าน API', `${prepared.length} รายการ รวม ${baht(prepared.reduce((n, s) => n + s.amount, 0))}`));
+  return { sales: results };
 }
