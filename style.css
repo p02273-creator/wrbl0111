@@ -44,6 +44,9 @@ header { background: var(--teal); color: #fff; }
 .ico { display: inline-flex; }
 .ico svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .cash { padding-bottom: 18px; }
+.boxes { display: flex; flex-wrap: wrap; gap: 4px 24px; }
+.boxes span { display: grid; font-size: 15px; }
+.cash .boxes strong { font-size: 30px; }
 .cash strong { display: block; font-size: 40px; line-height: 1.15; font-variant-numeric: tabular-nums; }
 
 main { padding-block: 20px 110px; display: grid; gap: 28px; }

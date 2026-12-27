@@ -9,8 +9,12 @@
     { key: 'refundShare', label: 'คืนหุ้น', member: true },
     { key: 'income', label: 'รายรับอื่น' },
     { key: 'expense', label: 'รายจ่าย' },
-    { key: 'opening', label: 'เงินสดตั้งต้น', admin: true }
+    { key: 'opening', label: 'เงินสดตั้งต้น (ร้านค้า)', admin: true },
+    { key: 'openingShares', label: 'เงินสดตั้งต้น (เงินหุ้น)', admin: true }
   ];
+  // เงินสองกล่อง: ซื้อหุ้นและคืนหุ้นอยู่กล่องเงินหุ้น ที่เหลืออยู่กล่องร้านค้า (ตรงกับ TYPES.box ของ Worker)
+  const BOXES = { shop: 'เงินร้านค้า', shares: 'เงินหุ้น' };
+  const boxOf = (key) => ({ buyShare: 'shares', refundShare: 'shares', openingShares: 'shares' }[key] || 'shop');
   const TABS = [['record', 'บันทึก'], ['members', 'สมาชิก'], ['close', 'ปิดยอด'], ['report', 'รายงาน']];
   // ไอคอนที่คนทั่วไปคุ้นเคย เป็นข้อความคงที่ในโค้ด ไม่ได้มาจากข้อมูลผู้ใช้
   const svg = (inner) => `<svg viewBox="0 0 24 24" aria-hidden="true">${inner}</svg>`;
@@ -58,7 +62,8 @@
   const can = (perm) => state.user.perms.includes(perm);
   // มีสิทธิ์ทำงานนอกเหนือจากการดูบัญชีของตัวเอง
   const isStaff = () => state.user.perms.some((p) => !p.startsWith('self.'));
-  const allowedTypes = () => TYPES.filter((t) => can('txn.' + t.key) && (t.key !== 'opening' || state.cash === 0));
+  // เงินสดตั้งต้นตั้งได้เฉพาะตอนที่กล่องนั้นยังไม่มีเงิน
+  const allowedTypes = () => TYPES.filter((t) => can('txn.' + t.key) && (!t.admin || (state.cash && state.cash[boxOf(t.key)] === 0)));
   const field = (label, input, ...extra) => h('label', {}, label, input, ...extra);
   const cleanAmount = (value) => value.replace(/,/g, '').trim();
   const validAmount = (value) => /^\d+(\.\d{1,2})?$/.test(cleanAmount(value));
@@ -135,7 +140,7 @@
 
   // ใช้หลังเซิร์ฟเวอร์ยืนยันว่าบันทึกแล้วเท่านั้น หน้าจอจึงเปลี่ยนทันที แล้วโหลดยอดจริงมาทับอีกครั้งเพื่อความถูกต้อง
   function applySaved(t) {
-    if (state.cash !== null) state.cash += t.cash;
+    if (state.cash !== null && t.box) state.cash[t.box] += t.cash;
     if (t.voids) { const old = state.todayTxns.find((x) => x.no === t.voids); if (old) old.voidedBy = t.no; }
     if (t.date === state.today) state.todayTxns.unshift({ ...t });
     const m = state.members.find((x) => x.id === t.memberId);
@@ -217,7 +222,8 @@
     $('top').replaceChildren(
       h('div', { className: 'bar' }, h('h1', {}, config.schoolName),
         h('button', { onclick: showAccount, 'aria-label': 'บัญชีของฉัน' }, icon('user'), state.user.name)),
-      h('div', { className: 'cash' }, state.cash === null ? 'วันนี้' : 'เงินสดที่ควรมีตอนนี้', state.cash !== null && h('strong', {}, baht(state.cash)),
+      h('div', { className: 'cash' }, state.cash === null ? 'วันนี้' : 'เงินสดที่ควรมีตอนนี้',
+        state.cash !== null && h('div', { className: 'boxes' }, Object.keys(BOXES).map((b) => h('span', {}, BOXES[b], h('strong', {}, baht(state.cash[b]))))),
         thaiDate(state.today, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })));
     $('tabs').hidden = !tabs.length;
     $('tabs').replaceChildren(...tabs.map(([key, label]) => h('button', {
@@ -269,11 +275,17 @@
   }
 
   function recordView() {
-    if (state.closed) return [closedNotice(), can('txn.viewToday') && todaySection()];
+    if (state.closed.shop && state.closed.shares) return [closedNotice('shop'), closedNotice('shares'), can('txn.viewToday') && todaySection()];
     if (!allowedTypes().length) return [can('txn.viewToday') ? todaySection() : emptyState('ไม่มีรายการให้บันทึก')];
     const allowed = allowedTypes();
     if (!allowed.some((t) => t.key === draft.type)) draft.type = allowed.length ? allowed[0].key : draft.type;
     const type = TYPES.find((t) => t.key === draft.type);
+    const typeButtons = h('div', { className: 'types', role: 'group', 'aria-label': 'ประเภทรายการ' },
+      allowedTypes().map((t) => h('button', {
+        type: 'button', 'aria-pressed': String(t.key === draft.type), onclick: () => { draft.type = t.key; render(); }
+      }, t.label)));
+    // กล่องเงินของรายการนี้ปิดยอดแล้ว บันทึกไม่ได้ ส่วนอีกกล่องยังบันทึกได้ตามปกติ
+    if (state.closed[boxOf(type.key)]) return [h('section', {}, typeButtons, closedNotice(boxOf(type.key))), can('txn.viewToday') && todaySection()];
     const amount = h('input', { id: 'amount', className: 'money', inputMode: 'decimal', autocomplete: 'off', placeholder: '0', value: draft.amount, oninput: () => { draft.amount = amount.value; checkAmount(); }, onblur: () => checkAmount() });
     const amountMsg = h('small', { className: 'field-msg', 'aria-live': 'polite' });
     // ตรวจทันทีระหว่างพิมพ์ ส่วนเซิร์ฟเวอร์ยังตรวจซ้ำทุกครั้งตอนบันทึก
@@ -292,10 +304,7 @@
     }
     const note = h('input', { id: 'note', maxLength: 100, value: draft.note, autocomplete: 'off', placeholder: type.member || type.admin ? '' : 'เช่น ค่าถุงพลาสติก', oninput: () => { draft.note = note.value; } });
     return [form([
-      h('div', { className: 'types', role: 'group', 'aria-label': 'ประเภทรายการ' },
-        allowedTypes().map((t) => h('button', {
-          type: 'button', 'aria-pressed': String(t.key === draft.type), onclick: () => { draft.type = t.key; render(); }
-        }, t.label))),
+      typeButtons,
       type.member && memberPicker(),
       field('จำนวนเงิน (บาท)', amount, amountMsg),
       h('div', { className: 'quick' }, [10, 20, 50, 100].map((n) => h('button', {
@@ -352,7 +361,7 @@
   }
 
   function showTxn(t) {
-    const canVoid = can('txn.void') && !t.voids && !t.voidedBy && !state.closed;
+    const canVoid = can('txn.void') && !t.voids && !t.voidedBy && !state.closed[t.box || 'shop'];
     const reason = h('input', { id: 'void-reason', maxLength: 100, autocomplete: 'off', placeholder: 'เช่น ใส่จำนวนเงินผิด' });
     openDialog(`${t.label} เลขที่ ${t.no}`, h('p', { className: 'big' }, baht(t.amount)),
       receiptLines(t).map((line) => h('p', {}, line)),
@@ -511,43 +520,52 @@
 
   /* ---------- ปิดยอด ---------- */
 
-  function closedNotice() {
+  function closedNotice(box) {
     const error = h('p', { className: 'error' });
-    return h('section', {}, h('h2', {}, 'วันนี้ปิดยอดแล้ว'),
-      state.closed.counted !== undefined && h('p', {}, `นับเงินได้ ${baht(state.closed.counted)} ${state.closed.diff ? 'ผลต่าง ' + signed(state.closed.diff) + ' บาท' : 'ตรงกับระบบ'}`),
-      can('day.reopen') ? h('button', { onclick: (e) => busy(e.currentTarget, error, async () => { await call('reopenDay'); await refresh(); }) }, 'เปิดวันอีกครั้ง')
+    const c = state.closed[box];
+    return h('section', {}, h('h2', {}, `วันนี้ปิดยอด${BOXES[box]}แล้ว`),
+      c.counted !== undefined && h('p', {}, `นับเงินได้ ${baht(c.counted)} ${c.diff ? 'ผลต่าง ' + signed(c.diff) + ' บาท' : 'ตรงกับระบบ'}`),
+      can('day.reopen') ? h('button', { onclick: (e) => busy(e.currentTarget, error, async () => { await call('reopenDay', { box }); await refresh(); }) }, `เปิดวัน${BOXES[box]}อีกครั้ง`)
         : h('p', { className: 'hint' }, 'ถ้าต้องแก้ไข ให้แจ้งผู้ดูแลระบบเปิดวันอีกครั้ง'), error);
   }
 
-  function closeView() {
-    const counted = h('input', { id: 'counted', className: 'money', inputMode: 'decimal', autocomplete: 'off', placeholder: '0', oninput: compare });
-    const note = h('input', { id: 'close-note', maxLength: 100, autocomplete: 'off' });
+  // นับและปิดยอดทีละกล่อง กล่องหนึ่งไม่ตรง ไม่กระทบอีกกล่อง
+  function closeBox(box) {
+    if (state.closed[box]) return closedNotice(box);
+    if (!can('day.close')) return null;
+    const counted = h('input', { id: 'counted-' + box, className: 'money', inputMode: 'decimal', autocomplete: 'off', placeholder: '0', oninput: compare });
+    const note = h('input', { id: 'close-note-' + box, maxLength: 100, autocomplete: 'off' });
     const result = h('p', { 'aria-live': 'polite' });
     const noteField = field('สาเหตุที่เงินไม่ตรง', note);
     noteField.hidden = true;
+    const expected = () => state.cash[box];
     function compare() {
       const valid = validAmount(counted.value);
-      const diff = valid ? toSatang(counted.value) - state.cash : 0;
+      const diff = valid ? toSatang(counted.value) - expected() : 0;
       noteField.hidden = !diff;
       result.className = diff ? 'error' : 'total';
       result.textContent = !valid ? '' : diff ? `เงิน${diff > 0 ? 'เกิน' : 'ขาด'} ${baht(Math.abs(diff))}` : 'เงินตรงพอดี';
     }
+    return h('section', {}, h('h2', {}, `นับ${BOXES[box]}ก่อนเลิกงาน`),
+      form([field(`${BOXES[box]}ที่นับได้จริง (บาท)`, counted), result, noteField], `ปิดยอด${BOXES[box]}`, async () => {
+        if (!validAmount(counted.value)) throw new Error('กรุณาใส่จำนวนเงินที่นับได้ เป็นตัวเลข');
+        const diff = toSatang(counted.value) - expected();
+        if (diff && !note.value.trim()) throw new Error('เงินไม่ตรง กรุณาเขียนสาเหตุก่อนปิดยอด');
+        openDialogWith({ back: 'กลับไปนับใหม่' }, `ปิดยอด${BOXES[box]}?`, h('p', { className: 'big' }, baht(toSatang(counted.value))),
+          h('p', {}, diff ? `เงิน${diff > 0 ? 'เกิน' : 'ขาด'} ${baht(Math.abs(diff))}` : 'เงินตรงกับระบบ'),
+          h('p', { className: 'hint' }, `หลังปิดยอดจะบันทึกรายการของ${BOXES[box]}เพิ่มไม่ได้ จนกว่าจะเปิดวันอีกครั้ง`),
+          form([], 'ยืนยันปิดยอด', async () => {
+            await call('closeDay', { box, counted: counted.value, note: note.value });
+            $('dialog').close();
+            toast('ปิดยอดแล้ว');
+            await reload();
+          }));
+      }));
+  }
+
+  function closeView() {
     return [
-      state.closed ? closedNotice() : !can('day.close') ? null : h('section', {}, h('h2', {}, 'นับเงินก่อนเลิกงาน'),
-        form([field('เงินสดที่นับได้จริง (บาท)', counted), result, noteField], 'ปิดยอดวันนี้', async () => {
-          if (!validAmount(counted.value)) throw new Error('กรุณาใส่จำนวนเงินที่นับได้ เป็นตัวเลข');
-          const diff = toSatang(counted.value) - state.cash;
-          if (diff && !note.value.trim()) throw new Error('เงินไม่ตรง กรุณาเขียนสาเหตุก่อนปิดยอด');
-          openDialogWith({ back: 'กลับไปนับใหม่' }, 'ปิดยอดวันนี้?', h('p', { className: 'big' }, baht(toSatang(counted.value))),
-            h('p', {}, diff ? `เงิน${diff > 0 ? 'เกิน' : 'ขาด'} ${baht(Math.abs(diff))}` : 'เงินตรงกับระบบ'),
-            h('p', { className: 'hint' }, 'หลังปิดยอดจะบันทึกเพิ่มไม่ได้ จนกว่าจะเปิดวันอีกครั้ง'),
-            form([], 'ยืนยันปิดยอด', async () => {
-              await call('closeDay', { counted: counted.value, note: note.value });
-              $('dialog').close();
-              toast('ปิดยอดแล้ว');
-              await reload();
-            }));
-        })),
+      closeBox('shop'), closeBox('shares'),
       can('closings.view') && h('section', {}, h('h2', {}, 'ปิดยอดที่ผ่านมา'), closingList(state.closings))
     ];
   }
@@ -555,7 +573,7 @@
   function closingList(list) {
     if (!list.length) return h('p', { className: 'hint' }, 'ยังไม่มีการปิดยอด');
     return h('ul', { className: 'list' }, list.map((c) => h('li', { className: 'row' },
-      h('span', {}, h('b', {}, thaiDate(c.date)), h('small', {}, [c.by, c.closed ? '' : 'เปิดใหม่ภายหลัง', c.note].filter(Boolean).join(' · '))),
+      h('span', {}, h('b', {}, thaiDate(c.date) + ' ' + (BOXES[c.box] || 'ทุกกล่อง')), h('small', {}, [c.by, c.closed ? '' : 'เปิดใหม่ภายหลัง', c.note].filter(Boolean).join(' · '))),
       h('span', {}, money(c.counted), h('small', { className: c.diff ? 'error' : '' }, c.diff ? signed(c.diff) : 'ตรง')))));
   }
 
@@ -581,8 +599,9 @@
     return h('section', {},
       h('h2', {}, 'สรุปเดือน' + thaiDate(r.month + '-01', { month: 'long', year: 'numeric' })),
       h('ul', { className: 'list' }, line('เงินสดยกมา', money(r.cashBefore)),
-        r.totals.filter((t) => t.cash || t.key !== 'opening').map((t) => line(t.label, signed(t.cash))),
-        line('เงินสดสิ้นเดือน', baht(r.cashAfter), true)),
+        r.totals.filter((t) => t.cash || !t.key.startsWith('opening')).map((t) => line(t.label, signed(t.cash))),
+        line('เงินสดสิ้นเดือน', baht(r.cashAfter), true),
+        r.boxes && Object.values(r.boxes).map((b) => line(`${b.label} สิ้นเดือน`, baht(b.after)))),
       h('ul', { className: 'list' }, line('รายรับหักรายจ่าย', baht(r.net), true),
         line('เงินฝากของสมาชิกทั้งหมด', baht(r.savings)), line('หุ้นทั้งหมด', baht(r.shares)), line('จำนวนรายการ', String(r.count))),
       h('h2', {}, 'การปิดยอด'), closingList(r.closings),
