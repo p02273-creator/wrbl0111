@@ -1568,3 +1568,126 @@ test('sellers get the member names for a sale (no balances), and the sale is tie
   assert.equal((await ok('load', {}, admin)).members[0].purchases, 1500);
   assert.ok(sold);
 });
+
+/* ---------- ผู้ดูแลระบบเปิด/ปิดฟีเจอร์ ---------- */
+
+const setFeature = (key, enabled, token) => api('setFeature', { key, enabled }, token);
+
+test('only an admin can switch features, everything starts on, and the choice is stored and logged', async () => {
+  const { admin, staff } = await start();
+  const list = (await ok('listFeatures', {}, admin)).features;
+  assert.deepEqual(list.map((f) => [f.key, f.enabled]), [['savings', true], ['shares', true], ['shop', true], ['api', true], ['memberLogin', true]]);
+  assert.ok(list.every((f) => f.label && f.description));
+  assert.equal((await api('listFeatures', {}, staff)).ok, false);
+  assert.equal((await setFeature('shop', false, staff)).ok, false);
+  const helper = await userWith(admin, 'mgr2', ['users.manage']);
+  assert.equal((await setFeature('shop', false, helper.token)).ok, false);
+  assert.equal((await setFeature('nonsense', false, admin)).ok, false);
+  const off = await ok('setFeature', { key: 'shop', enabled: false }, admin);
+  assert.equal(off.features.find((f) => f.key === 'shop').enabled, false);
+  assert.deepEqual(JSON.parse(google.props.get('feature:shop')), { key: 'shop', enabled: false, by: 'ครู', at: (await ok('load', {}, admin)).today });
+  assert.equal((await ok('load', {}, admin)).features.shop, false);
+  assert.match(google.rows(LOG).filter((r) => r[6] === 'setFeature').at(-1)[12], /ปิดฟีเจอร์: ร้านค้า/);
+  await ok('setFeature', { key: 'shop', enabled: true }, admin);
+  assert.equal((await ok('load', {}, admin)).features.shop, true);
+});
+
+test('with savings off, deposits and withdrawals are refused but a mistaken entry can still be voided', async () => {
+  const { admin, txn } = await start();
+  const dep = (await txn('deposit', '50')).data;
+  assert.match((await setFeature('savings', false, admin)).error, /ต้องถอนให้หมด/);
+  await ok('voidTxn', { no: dep.no, reason: 'ผิด' }, admin);
+  await ok('setFeature', { key: 'savings', enabled: false }, admin);
+  for (const type of ['deposit', 'withdraw']) {
+    const r = await txn(type, '1');
+    assert.equal(r.ok, false);
+    assert.match(r.error, /เงินฝากสมาชิก.*ถูกปิดใช้งาน/);
+  }
+  assert.equal((await api('addTxn', { type: 'income', amount: '5', note: 'ขาย' }, admin)).ok, true);
+  assert.equal((await txn('buyShare', '10')).ok, true);
+  // เปิดกลับมาใช้ได้ทันที
+  await ok('setFeature', { key: 'savings', enabled: true }, admin);
+  assert.equal((await txn('deposit', '1')).ok, true);
+});
+
+test('shares can only be switched off once no shares, share cash or refund requests remain', async () => {
+  const { admin, staff, txn } = await start();
+  await txn('buyShare', '100');
+  assert.match((await setFeature('shares', false, admin)).error, /ยังมีหุ้น/);
+  const asked = await ok('requestRefund', { memberId: 'M001', amount: '100' }, staff);
+  assert.match((await setFeature('shares', false, admin)).error, /ยังมีหุ้น/);
+  await ok('decideRefund', { id: asked.id, decision: 'approve' }, admin);
+  assert.deepEqual((await ok('load', {}, admin)).cash, { shop: 0, shares: 0 });
+  await txn('buyShare', '10');
+  const second = await ok('requestRefund', { memberId: 'M001', amount: '10' }, staff);
+  assert.match((await setFeature('shares', false, admin)).error, /ยังมีหุ้น|รออนุมัติ/);
+  await ok('cancelRefund', { id: second.id }, staff);
+  const bought = (await ok('load', {}, admin)).todayTxns.filter((t) => t.label === 'ซื้อหุ้น')[0];
+  await ok('voidTxn', { no: bought.no, reason: 'ผิด' }, admin);
+  await ok('setFeature', { key: 'shares', enabled: false }, admin);
+  for (const type of ['buyShare', 'openingShares']) assert.equal((await api('addTxn', { type, amount: '1', memberId: 'M001' }, admin)).ok, false, type);
+  for (const action of ['requestRefund', 'decideRefund']) assert.equal((await api(action, { memberId: 'M001', amount: '1', id: asked.id, decision: 'approve' }, admin)).ok, false, action);
+  assert.equal((await txn('deposit', '5')).ok, true);
+});
+
+test('with the shop off, the web shop, the shop API and sales all stop, while keys can still be listed and removed', async () => {
+  const { admin, key, seller, stockOf } = await shop().then(async (b) => ({ ...b, seller: await userWith(b.admin, 'seller3', ['shop.sell', 'shop.view']) }));
+  const sale = () => v1('POST', '/v1/sales', { requestId: rid(), sales: [{ lines: [{ sku: 'PEN', qty: 1 }] }] }, key);
+  assert.equal((await sale()).status, 200);
+  await ok('setFeature', { key: 'shop', enabled: false }, admin);
+  assert.equal((await api('inventory', {}, seller.token)).ok, false);
+  assert.equal((await api('sellItems', { lines: [{ sku: 'PEN', qty: 1 }] }, seller.token)).ok, false);
+  assert.equal((await api('saveStock', { items: [{ sku: 'PEN', kind: 'receive', qty: 1 }] }, admin)).ok, false);
+  assert.equal((await api('saveProducts', { products: [{ sku: 'PEN', price: '1' }] }, admin)).ok, false);
+  for (const [method, path, body] of [['GET', '/v1/inventory'], ['POST', '/v1/sales', { requestId: rid(), sales: [{ lines: [{ sku: 'PEN', qty: 1 }] }] }]]) {
+    const r = await v1(method, path, body, key);
+    assert.equal(r.status, 503, path);
+    assert.match(r.error, /ร้านค้า/);
+  }
+  assert.equal(google.rows(SALES).length, 1);
+  assert.equal((await ok('listApiKeys', {}, admin)).keys.length, 1);
+  await ok('setFeature', { key: 'shop', enabled: true }, admin);
+  assert.equal((await sale()).status, 200);
+  assert.equal(await stockOf('PEN'), 8);
+});
+
+test('with the API off, keys keep their records but nothing gets in, and no new key can be made', async () => {
+  const { admin, key } = await shop();
+  await ok('setFeature', { key: 'api', enabled: false }, admin);
+  const r = await v1('GET', '/v1/inventory', undefined, key);
+  assert.equal(r.status, 503);
+  assert.match(r.error, /API/);
+  assert.equal((await api('createApiKey', { name: 'ใหม่', scopes: ['inventory.read'] }, admin)).ok, false);
+  assert.equal((await ok('listApiKeys', {}, admin)).keys.length, 1);
+  // เว็บร้านค้ายังใช้ได้ เพราะเป็นคนละฟีเจอร์
+  assert.equal((await ok('inventory', {}, admin)).products.length, 2);
+  await ok('deleteApiKey', { id: (await ok('listApiKeys', {}, admin)).keys[0].id }, admin);
+  await ok('setFeature', { key: 'api', enabled: true }, admin);
+  assert.equal((await v1('GET', '/v1/inventory', undefined, key)).status, 401);
+});
+
+test('with member login off, members cannot get in but people who run the system are not affected', async () => {
+  const { admin, staff } = await start();
+  const made = await ok('createMemberAccounts', {}, admin);
+  const pin = made.accounts[0].pin;
+  assert.equal((await api('login', { name: 'M001', pin })).ok, true);
+  const mine = (await ok('login', { name: 'M001', pin })).token;
+  await ok('setFeature', { key: 'memberLogin', enabled: false }, admin);
+  const blocked = await api('login', { name: 'M001', pin });
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.error, /ปิดไม่ให้สมาชิก/);
+  // คนที่ใส่ PIN ผิดไม่ได้รู้ว่าปิดอยู่หรือไม่
+  assert.match((await api('login', { name: 'M001', pin: '000001' })).error, /ชื่อหรือรหัสไม่ถูกต้อง/);
+  // เซสชันที่เข้าไว้แล้วก็ใช้ต่อไม่ได้ แต่ออกจากระบบได้
+  assert.equal((await api('load', {}, mine)).ok, false);
+  assert.equal((await api('logout', {}, mine)).ok, true);
+  assert.equal((await api('login', { name: 'เจ้าหน้าที่', pin: '739104' })).ok, true);
+  assert.equal((await api('login', { name: 'ครู', pin: '482913' })).ok, true);
+  assert.equal((await api('load', {}, staff)).ok, true);
+  await ok('setFeature', { key: 'memberLogin', enabled: true }, admin);
+  assert.equal((await api('login', { name: 'M001', pin })).ok, true);
+  // สมาชิกที่ได้สิทธิ์ทำงาน (เช่น คนขาย) ไม่ถูกกระทบ
+  await ok('setPermissions', { name: 'M001', groupId: '', perms: ['self.balance', 'shop.view'] }, admin);
+  await ok('setFeature', { key: 'memberLogin', enabled: false }, admin);
+  assert.equal((await api('login', { name: 'M001', pin })).ok, true);
+});
