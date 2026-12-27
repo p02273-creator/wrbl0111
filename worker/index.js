@@ -17,15 +17,21 @@ const RETRIES = 5;
 const TYPES = {
   deposit: { label: 'ฝากเงิน', member: true, cash: 1, savings: 1, shares: 0 },
   withdraw: { label: 'ถอนเงิน', member: true, cash: -1, savings: -1, shares: 0 },
-  buyShare: { label: 'ซื้อหุ้น', member: true, cash: 1, savings: 0, shares: 1 },
-  refundShare: { label: 'คืนหุ้น', member: true, cash: -1, savings: 0, shares: -1 },
+  buyShare: { label: 'ซื้อหุ้น', member: true, cash: 1, savings: 0, shares: 1, box: 'shares' },
+  refundShare: { label: 'คืนหุ้น', member: true, cash: -1, savings: 0, shares: -1, box: 'shares' },
   income: { label: 'รายรับอื่น', member: false, cash: 1, savings: 0, shares: 0, note: true },
   expense: { label: 'รายจ่าย', member: false, cash: -1, savings: 0, shares: 0, note: true },
   opening: { label: 'เงินสดตั้งต้น', member: false, cash: 1, savings: 0, shares: 0, admin: true },
+  openingShares: { label: 'เงินสดตั้งต้น (เงินหุ้น)', member: false, cash: 1, savings: 0, shares: 0, admin: true, box: 'shares' },
   // สร้างได้ทาง API ขายสินค้าเท่านั้น (มีรายการสินค้าและสต็อกกำกับ) หน้าเว็บบันทึกเองไม่ได้
   sale: { label: 'ขายสินค้า', member: false, cash: 1, savings: 0, shares: 0, internal: true }
 };
 const VOID_LABEL = 'ยกเลิกรายการ';
+
+// เงินสดแยกเป็นสองกล่อง นับและปิดยอดแยกกัน และเงินกล่องหนึ่งไม่ถูกใช้จ่ายแทนอีกกล่อง
+// รายการเงินทุกประเภทอยู่กล่องร้านค้า ยกเว้นซื้อหุ้นและคืนหุ้นที่อยู่กล่องเงินหุ้น (กำหนดที่ TYPES.box)
+const BOXES = { shop: 'เงินร้านค้า', shares: 'เงินหุ้น' };
+const boxOfLabel = (label) => (Object.values(TYPES).find((t) => t.label === label) || {}).box || 'shop';
 
 // สิทธิ์ทั้งหมดที่ระบบมี ใช้ทั้งตรวจฝั่งเซิร์ฟเวอร์และแสดงในหน้าตั้งสิทธิ์
 const CATALOG = [
@@ -35,7 +41,8 @@ const CATALOG = [
   { key: 'txn.refundShare', label: 'คืนหุ้น', area: 'บันทึกรายการ' },
   { key: 'txn.income', label: 'รายรับอื่น', area: 'บันทึกรายการ' },
   { key: 'txn.expense', label: 'รายจ่าย', area: 'บันทึกรายการ' },
-  { key: 'txn.opening', label: 'ตั้งเงินสดตั้งต้น', area: 'บันทึกรายการ' },
+  { key: 'txn.opening', label: 'ตั้งเงินสดตั้งต้น (เงินร้านค้า)', area: 'บันทึกรายการ' },
+  { key: 'txn.openingShares', label: 'ตั้งเงินสดตั้งต้น (เงินหุ้น)', area: 'บันทึกรายการ' },
   { key: 'txn.viewToday', label: 'ดูรายการของวันนี้', area: 'รายการ' },
   { key: 'txn.void', label: 'ยกเลิกรายการ', area: 'รายการ' },
   { key: 'day.close', label: 'ปิดยอดประจำวัน (รวมสิทธิ์เห็นยอดเงินสดและประวัติปิดยอด)', area: 'ปิดยอดและเงินสด' },
@@ -308,13 +315,15 @@ async function readDb(env, extra = {}) {
   }));
   const byNo = new Map(txns.map((t) => [t.no, t]));
   for (const t of txns) if (t.voids && byNo.has(t.voids)) byNo.get(t.voids).voidedBy = t.no;
+  // รายการยกเลิกอยู่กล่องเดียวกับรายการเดิม
+  for (const t of txns) t.box = boxOfLabel(t.voids && byNo.has(t.voids) ? byNo.get(t.voids).label : t.label);
   // row คือเลขแถวจริงในแผ่นงาน จึงต้องจำไว้ก่อนกรองแถวว่าง
   const members = raw.members.map((r, i) => ({
     row: i + 2, id: String(r[0]), name: String(r[1]), room: String(r[2]), active: String(r[3]) !== 'ปิด', savings: 0, shares: 0
   })).filter((m) => m.id);
   const closings = raw.closings.map((r, i) => ({
     row: i + 2, date: String(r[0]), time: String(r[1]), expected: satang(r[2]), counted: satang(r[3]),
-    diff: satang(r[4]), note: String(r[5]), by: String(r[6]), closed: String(r[7]) === 'ปิดแล้ว'
+    diff: satang(r[4]), note: String(r[5]), by: String(r[6]), closed: String(r[7]) === 'ปิดแล้ว', box: String(r[8] || '')
   })).filter((c) => c.date);
   adapterVersion = Number(raw.adapter || 0);
   return { ...raw, adapter: adapterVersion, txns, members, closings, groups: Array.isArray(raw.groups) ? raw.groups : [], keys: ((raw.props || {}).keys || []).filter((k) => k && k.id) };
@@ -624,13 +633,17 @@ function baht(amount) {
 
 const sum = (list, field) => list.reduce((total, t) => total + t[field], 0);
 
-function closedToday(db) {
+// แถวปิดยอดเก่าที่ไม่มีช่องกล่องเงิน (ก่อนแยกกล่อง) ถือว่าปิดทั้งสองกล่อง
+function closedToday(db, box) {
   const today = now().date;
-  return db.closings.find((c) => c.date === today && c.closed) || null;
+  return db.closings.find((c) => c.date === today && c.closed && (c.box === box || c.box === '')) || null;
 }
 
-function requireOpenDay(db) {
-  if (closedToday(db)) fail('วันนี้ปิดยอดแล้ว ให้ครูผู้ดูแลเปิดวันอีกครั้งก่อน');
+const cashIn = (txns, box) => sum(txns.filter((t) => t.box === box), 'cash');
+const checkBox = (box) => (Object.hasOwn(BOXES, box) ? box : fail('กรุณาเลือกกล่องเงิน'));
+
+function requireOpenDay(db, box = 'shop') {
+  if (closedToday(db, box)) fail(`วันนี้ปิดยอด${BOXES[box]}แล้ว ให้ผู้ดูแลระบบเปิดวันอีกครั้งก่อน`);
 }
 
 /* ---------- คำสั่งจากหน้าเว็บ ---------- */
@@ -638,7 +651,7 @@ function requireOpenDay(db) {
 function publicTxn(t) {
   return {
     uid: t.uid, no: t.no, date: t.date, time: t.time, label: t.label, memberId: t.memberId, name: t.name, amount: t.amount,
-    note: t.note, by: t.by, cash: t.cash, voids: t.voids, voidedBy: t.voidedBy
+    note: t.note, by: t.by, cash: t.cash, box: t.box, voids: t.voids, voidedBy: t.voidedBy
   };
 }
 
@@ -672,15 +685,16 @@ function load(data, { db, user, perms }) {
     m.shares += t.shares;
   }
   const seesMembers = perms.has('members.view') || ['deposit', 'withdraw', 'buyShare', 'refundShare'].some((k) => perms.has('txn.' + k));
-  const closed = closedToday(db);
+  const seesClosings = perms.has('closings.view');
+  const closedOf = (box) => { const c = closedToday(db, box); return c && (seesClosings ? { ...c, box } : { date: c.date, closed: true, box }); };
   return {
     user: identity(user, perms), today,
-    cash: perms.has('cash.view') ? sum(db.txns, 'cash') : null,
+    cash: perms.has('cash.view') ? { shop: cashIn(db.txns, 'shop'), shares: cashIn(db.txns, 'shares') } : null,
     members: seesMembers ? db.members.map(publicMember) : [],
     todayTxns: perms.has('txn.viewToday') ? db.txns.filter((t) => t.date === today).map(publicTxn).reverse() : [],
     // คนที่ไม่เห็นยอดเงินสด จะรู้แค่ว่าวันนี้ปิดยอดแล้วหรือยัง ไม่เห็นตัวเลข
-    closed: closed && (perms.has('closings.view') ? closed : { date: closed.date, closed: true }),
-    closings: perms.has('closings.view') ? [...db.closings].reverse().slice(0, 15) : []
+    closed: { shop: closedOf('shop'), shares: closedOf('shares') },
+    closings: seesClosings ? [...db.closings].reverse().slice(0, 15) : []
   };
 }
 
@@ -690,8 +704,8 @@ function nextNo(txns, date) {
   return prefix + String(max + 1).padStart(4, '0');
 }
 
-function checkBalances(txns, memberId, change) {
-  if (sum(txns, 'cash') + change.cash < 0) fail('เงินสดในระบบไม่พอ มีอยู่ ' + baht(sum(txns, 'cash')));
+function checkBalances(txns, memberId, change, box = 'shop') {
+  if (cashIn(txns, box) + change.cash < 0) fail(`${BOXES[box]}ในระบบไม่พอ มีอยู่ ` + baht(cashIn(txns, box)));
   if (!memberId) return;
   const own = txns.filter((t) => t.memberId === memberId);
   if (sum(own, 'savings') + change.savings < 0) fail('เงินฝากไม่พอ มีอยู่ ' + baht(sum(own, 'savings')));
@@ -718,7 +732,8 @@ function addTxn(data, ctx) {
   if (!type || type.internal) fail('กรุณาเลือกประเภทรายการ');
   const same = db.txns.find((t) => t.requestId === requestId);
   if (same) return publicTxn(same);
-  requireOpenDay(db);
+  const box = type.box || 'shop';
+  requireOpenDay(db, box);
   const amount = parseAmount(data.amount);
   const note = text(data.note, 100);
   if (type.note) required(note, 'กรุณาเขียนว่าเป็นค่าอะไร');
@@ -726,26 +741,26 @@ function addTxn(data, ctx) {
   if (member && !member.active) fail('สมาชิกคนนี้ปิดบัญชีแล้ว');
   const t = {
     label: type.label, memberId: member ? member.id : '', name: member ? member.name : '', amount, note,
-    cash: type.cash * amount, savings: type.savings * amount, shares: type.shares * amount, voids: '', voidedBy: ''
+    cash: type.cash * amount, savings: type.savings * amount, shares: type.shares * amount, voids: '', voidedBy: '', box
   };
-  checkBalances(db.txns, t.memberId, t);
+  checkBalances(db.txns, t.memberId, t, box);
   return writeTxn(t, ctx);
 }
 
 /** ไม่ลบแถวเดิม แต่ลงรายการกลับยอด เพื่อให้ตรวจย้อนหลังได้ */
 async function voidTxn(data, ctx) {
   const { db, user, ops } = ctx;
-  requireOpenDay(db);
   const reason = required(text(data.reason, 100), 'กรุณาเขียนเหตุผลที่ยกเลิก');
   const old = db.txns.find((t) => t.no === String(data.no));
   if (!old) fail('ไม่พบรายการนี้');
+  requireOpenDay(db, old.box);
   if (old.voids) fail('รายการนี้เป็นรายการยกเลิกอยู่แล้ว');
   if (old.voidedBy) fail('รายการนี้ถูกยกเลิกไปแล้ว');
   const t = {
     label: VOID_LABEL, memberId: old.memberId, name: old.name, amount: old.amount, note: reason,
-    cash: -old.cash, savings: -old.savings, shares: -old.shares, voids: old.no, voidedBy: ''
+    cash: -old.cash, savings: -old.savings, shares: -old.shares, voids: old.no, voidedBy: '', box: old.box
   };
-  checkBalances(db.txns, t.memberId, t);
+  checkBalances(db.txns, t.memberId, t, old.box);
   const out = writeTxn(t, ctx);
   // ยกเลิกการขาย ต้องคืนสินค้าเข้าสต็อกด้วย โดยเพิ่มรายการกลับยอด ไม่แก้รายการขายเดิม
   if (old.label === TYPES.sale.label && old.uid && adapterVersion >= 4) {
@@ -759,23 +774,25 @@ async function voidTxn(data, ctx) {
 }
 
 function closeDay(data, { db, user, ops }) {
-  requireOpenDay(db);
+  const box = checkBox(data.box);
+  requireOpenDay(db, box);
   const counted = parseAmount(data.counted, true);
-  const expected = sum(db.txns, 'cash');
+  const expected = cashIn(db.txns, box);
   const diff = counted - expected;
   const note = text(data.note, 100);
   if (diff !== 0) required(note, 'เงินไม่ตรง ' + baht(Math.abs(diff)) + ' กรุณานับอีกครั้ง หรือเขียนสาเหตุ');
   const at = now();
   ops.push(
-    { op: 'append', sheet: 'closings', rows: [[at.date, at.time, expected / 100, counted / 100, diff / 100, note, user.name, 'ปิดแล้ว']] },
-    auditOp(user, 'ปิดยอด', 'ผลต่าง ' + (diff < 0 ? '-' : '') + baht(Math.abs(diff))));
-  return { date: at.date, time: at.time, expected, counted, diff, note, by: user.name, closed: true };
+    { op: 'append', sheet: 'closings', rows: [[at.date, at.time, expected / 100, counted / 100, diff / 100, note, user.name, 'ปิดแล้ว', box]] },
+    auditOp(user, 'ปิดยอด' + BOXES[box], 'ผลต่าง ' + (diff < 0 ? '-' : '') + baht(Math.abs(diff))));
+  return { date: at.date, time: at.time, expected, counted, diff, note, by: user.name, closed: true, box };
 }
 
 function reopenDay(data, { db, user, ops }) {
-  const c = closedToday(db);
-  if (!c) fail('วันนี้ยังไม่ได้ปิดยอด');
-  ops.push({ op: 'set', sheet: 'closings', row: c.row, col: 8, values: ['เปิดใหม่'] }, auditOp(user, 'เปิดวันอีกครั้ง', c.date));
+  const box = checkBox(data.box);
+  const c = closedToday(db, box);
+  if (!c) fail(`วันนี้ยังไม่ได้ปิดยอด${BOXES[box]}`);
+  ops.push({ op: 'set', sheet: 'closings', row: c.row, col: 8, values: ['เปิดใหม่'] }, auditOp(user, 'เปิดวันอีกครั้ง', `${BOXES[box]} ${c.date}`));
   return true;
 }
 
@@ -832,6 +849,7 @@ function report(data, { db }) {
   const cashOf = Object.fromEntries(totals.map((t) => [t.key, t.cash]));
   return {
     month, cashBefore: sum(before, 'cash'), cashAfter: sum(upTo, 'cash'), totals,
+    boxes: Object.fromEntries(Object.keys(BOXES).map((b) => [b, { label: BOXES[b], before: cashIn(before, b), after: cashIn(upTo, b) }])),
     net: cashOf.income + cashOf.expense + cashOf.sale, savings: sum(upTo, 'savings'), shares: sum(upTo, 'shares'),
     count: inMonth.length,
     closings: db.closings.filter((c) => c.date.slice(0, 7) === month && c.closed)
@@ -1168,7 +1186,7 @@ async function apiSales(body, { db, ops, env, requestId, key, by }) {
   });
   if (prepared.length) {
     // ส่งซ้ำรายการเดิมหลังปิดยอดแล้วยังได้ผลเดิม แต่ขายใหม่ไม่ได้ (409 = สถานะของระบบไม่ให้ทำ ไม่ใช่ข้อมูลผิด)
-    try { requireOpenDay(db); } catch (err) { err.status = 409; err.code = 'CLOSED'; throw err; }
+    try { requireOpenDay(db, 'shop'); } catch (err) { err.status = 409; err.code = 'CLOSED'; throw err; }
     const level = await stockLevels(env, Object.keys(wanted));
     for (const [sku, qty] of Object.entries(wanted)) {
       if ((level[sku] || 0) < qty) apiFail(409, `สินค้า ${sku} มีในสต็อก ${level[sku] || 0} ไม่พอขาย ${qty}`, 'STOCK');
@@ -1178,7 +1196,7 @@ async function apiSales(body, { db, ops, env, requestId, key, by }) {
   for (const s of prepared) {
     const t = {
       label: TYPES.sale.label, memberId: s.member ? s.member.id : '', name: s.member ? s.member.name : '',
-      amount: s.amount, note: s.externalId ? 'อ้างอิง ' + s.externalId : '', cash: s.amount, savings: 0, shares: 0, voids: '', voidedBy: ''
+      amount: s.amount, note: s.externalId ? 'อ้างอิง ' + s.externalId : '', cash: s.amount, savings: 0, shares: 0, voids: '', voidedBy: '', box: 'shop'
     };
     const saved = writeTxn(t, { db, user: by, ops, requestId: s.reqId });
     t.requestId = s.reqId;

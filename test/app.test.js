@@ -85,7 +85,7 @@ test('balances, receipt numbers and void by reversing entry', async () => {
   assert.equal(second.savingsAfter, 9990);
   await ok('voidTxn', { no: second.no, reason: 'ผิด' }, admin);
   const state = await ok('load', {}, admin);
-  assert.equal(state.cash, 10010);
+  assert.equal(state.cash.shop, 10010);
   assert.equal(state.members[0].savings, 10010);
   assert.equal(google.rows('รายการเงิน').length, 3);
   assert.equal((await api('voidTxn', { no: second.no, reason: 'ซ้ำ' }, admin)).ok, false);
@@ -102,10 +102,10 @@ test('over-withdrawal and over-refund are blocked', async () => {
 test('closed day refuses entries until a teacher reopens', async () => {
   const { admin, staff, txn } = await start();
   await txn('deposit', '20');
-  await ok('closeDay', { counted: '20' }, staff);
+  await ok('closeDay', { counted: '20', box: 'shop' }, staff);
   assert.equal((await txn('deposit', '1')).ok, false);
-  assert.equal((await api('reopenDay', {}, staff)).ok, false);
-  await ok('reopenDay', {}, admin);
+  assert.equal((await api('reopenDay', { box: 'shop' }, staff)).ok, false);
+  await ok('reopenDay', { box: 'shop' }, admin);
   assert.equal((await txn('deposit', '1')).ok, true);
 });
 
@@ -334,14 +334,15 @@ test('what a screen shows depends on its own permission', async () => {
 
   await v.set(['cash.view']);
   view = await ok('load', {}, v.token);
-  assert.equal(view.cash, 10000);
+  assert.deepEqual(view.cash, { shop: 10000, shares: 0 });
   assert.equal(view.todayTxns.length, 0);
 
-  await ok('closeDay', { counted: '99', note: 'ทอนผิด' }, staff);
-  assert.deepEqual((await ok('load', {}, v.token)).closed, { date: (await ok('load', {}, admin)).today, closed: true });
+  await ok('closeDay', { counted: '99', note: 'ทอนผิด', box: 'shop' }, staff);
+  assert.deepEqual((await ok('load', {}, v.token)).closed, { shop: { date: (await ok('load', {}, admin)).today, closed: true, box: 'shop' }, shares: null });
   await v.set(['closings.view']);
   view = await ok('load', {}, v.token);
-  assert.equal(view.closed.counted, 9900);
+  assert.equal(view.closed.shop.counted, 9900);
+  assert.equal(view.closed.shares, null);
   assert.equal(view.closings.length, 1);
   assert.equal(view.cash, null);
 });
@@ -350,12 +351,12 @@ test('closing the day brings the cash figure with it', async () => {
   const { admin } = await start();
   const c = await userWith(admin, 'closer', ['day.close']);
   const view = await ok('load', {}, c.token);
-  assert.equal(view.cash, 0);
+  assert.deepEqual(view.cash, { shop: 0, shares: 0 });
   assert.deepEqual(view.user.perms.sort(), ['cash.view', 'closings.view', 'day.close']);
   assert.equal((await api('report', { month: '2026-12' }, c.token)).ok, false);
   const r = await userWith(admin, 'reader', ['report.view']);
   assert.equal((await api('report', { month: '2026-12' }, r.token)).ok, true);
-  assert.equal((await api('closeDay', { counted: '0' }, r.token)).ok, false);
+  assert.equal((await api('closeDay', { counted: '0', box: 'shop' }, r.token)).ok, false);
 });
 
 test('member permissions are separate: view, history, add, edit', async () => {
@@ -703,13 +704,13 @@ test('readable change messages live in the one log, with its IDs, and the old sh
   const dep = (await txn('deposit', '50')).data;
   const v = await ok('voidTxn', { no: dep.no, reason: 'ใส่ผิด' }, admin);
   await ok('saveGroup', { name: 'ผู้ขาย', perms: ['txn.deposit'] }, admin);
-  await ok('closeDay', { counted: '0' }, staff);
+  await ok('closeDay', { counted: '0', box: 'shop' }, staff);
   const rows = google.rows(LOG);
   const row = (action) => rows.filter((r) => r[6] === action).at(-1);
   assert.match(row('voidTxn')[8], new RegExp(`ยกเลิกรายการ: ${dep.no} / ใส่ผิด`));
   assert.equal(row('voidTxn')[10], v.uid);
   assert.match(row('saveGroup')[8], /ตั้งกลุ่มสิทธิ์: ผู้ขาย/);
-  assert.match(row('closeDay')[8], /ปิดยอด: ผลต่าง/);
+  assert.match(row('closeDay')[8], /ปิดยอดเงินร้านค้า: ผลต่าง/);
   assert.match(row('login')[8], /เข้าสู่ระบบ/);
   assert.ok(rows.every((r) => UUID.test(r[0])));
   assert.equal((await ok('verifyLog', {}, admin)).ok, true);
@@ -877,7 +878,7 @@ test('sales: amount is worked out on the server, cash and stock move together', 
   assert.equal(await stockOf('PEN'), 7);
   assert.equal(await stockOf('BK1'), 3);
   const view = await ok('load', {}, admin);
-  assert.equal(view.cash, 7050);
+  assert.equal(view.cash.shop, 7050);
   const txns = google.rows(SALES);
   assert.deepEqual([txns[0][3], txns[0][4], txns[0][5], txns[0][8], txns[0][9]], ['ขายสินค้า', 'M001', 'สมมติ หนึ่ง', 'key:ร้านค้า', 55.5]);
   assert.equal(txns[0][10], 0);
@@ -914,10 +915,10 @@ test('sales are refused on a closed day, but a retry of an old sale still return
   const { key, admin } = await shop();
   const sale = (extra) => v1('POST', '/v1/sales', { requestId: rid(), sales: [{ externalId: 'E1', lines: [{ sku: 'PEN', qty: 1 }], ...extra }] }, key);
   const first = await sale();
-  await ok('closeDay', { counted: '15' }, admin);
+  await ok('closeDay', { counted: '15', box: 'shop' }, admin);
   assert.equal((await v1('POST', '/v1/sales', { requestId: rid(), sales: [{ externalId: 'E2', lines: [{ sku: 'PEN', qty: 1 }] }] }, key)).status, 409);
   assert.equal((await sale()).data.sales[0].uid, first.data.sales[0].uid);
-  await ok('reopenDay', {}, admin);
+  await ok('reopenDay', { box: 'shop' }, admin);
   assert.equal((await v1('POST', '/v1/sales', { requestId: rid(), sales: [{ externalId: 'E2', lines: [{ sku: 'PEN', qty: 1 }] }] }, key)).status, 200);
 });
 
@@ -933,7 +934,7 @@ test('voiding a sale on the web puts the goods back, and the web cannot make a s
   assert.deepEqual(google.rows('ความเคลื่อนไหวสต็อก').filter((m) => m[4] === 'ยกเลิกขาย').map((m) => [m[3], m[5], m[7]]), [['PEN', 3, 'void:' + made.uid], ['BK1', 2, 'void:' + made.uid]]);
   assert.equal((await api('voidTxn', { no: made.no, reason: 'ซ้ำ' }, admin)).ok, false);
   assert.equal(await stockOf('PEN'), 10);
-  assert.equal((await ok('load', {}, admin)).cash, 0);
+  assert.equal((await ok('load', {}, admin)).cash.shop, 0);
   assert.equal((await api('addTxn', { type: 'sale', amount: '100' }, admin)).ok, false);
   const month = (await ok('report', { month: new Date().toISOString().slice(0, 7) }, admin));
   assert.ok(month.totals.some((t) => t.key === 'sale' && t.label === 'ขายสินค้า'));
@@ -1013,4 +1014,105 @@ test('with a PIN_PEPPER set, PINs are stored with a secret that Google never hol
     assert.match((await api('login', { name: 'ใหม่', pin: '918273' })).error, /PIN_PEPPER/);
     assert.equal((await api('login', { name: 'ครู', pin: '482913' })).ok, true);
   } finally { delete env.PIN_PEPPER; }
+});
+
+/* ---------- เงินสองกล่อง: ร้านค้า และเงินหุ้น ---------- */
+
+
+test('share money and shop money are two separate boxes', async () => {
+  const { admin, staff, txn } = await start();
+  await api('addTxn', { type: 'income', amount: '500', note: 'ขายของ' }, staff);
+  await txn('buyShare', '100');
+  await txn('buyShare', '50');
+  let view = await ok('load', {}, admin);
+  assert.deepEqual(view.cash, { shop: 50000, shares: 15000 });
+  // คืนหุ้นได้ไม่เกินเงินในกล่องหุ้น แม้กล่องร้านค้าจะมีเงินพอ
+  const refund = await txn('refundShare', '150.01');
+  assert.equal(refund.ok, false);
+  const tooMuch = await api('addTxn', { type: 'refundShare', amount: '200', memberId: 'M001' }, staff);
+  assert.equal(tooMuch.ok, false);
+  assert.match(tooMuch.error, /หุ้น/);
+  // ถอนเงินฝากจ่ายจากกล่องร้านค้าเท่านั้น
+  await txn('deposit', '20');
+  assert.equal((await txn('withdraw', '20')).ok, true);
+  view = await ok('load', {}, admin);
+  assert.deepEqual(view.cash, { shop: 50000, shares: 15000 });
+  const txns = view.todayTxns;
+  assert.deepEqual(txns.filter((t) => t.label === 'ซื้อหุ้น').map((t) => t.box), ['shares', 'shares']);
+  assert.deepEqual(txns.filter((t) => t.label === 'ฝากเงิน').map((t) => t.box), ['shop']);
+});
+
+test('an expense cannot be paid from share money, and a void stays in its own box', async () => {
+  const { admin, staff, txn } = await start();
+  await txn('buyShare', '100');
+  const exp = await api('addTxn', { type: 'expense', amount: '10', note: 'ค่าถุง' }, staff);
+  assert.equal(exp.ok, false);
+  assert.match(exp.error, /เงินร้านค้า/);
+  await api('addTxn', { type: 'income', amount: '30', note: 'ขายของ' }, staff);
+  const share = (await ok('load', {}, admin)).todayTxns.find((t) => t.label === 'ซื้อหุ้น');
+  const v = await ok('voidTxn', { no: share.no, reason: 'ผิด' }, admin);
+  assert.equal(v.box, 'shares');
+  assert.deepEqual((await ok('load', {}, admin)).cash, { shop: 3000, shares: 0 });
+});
+
+test('each box is counted and closed on its own', async () => {
+  const { admin, staff, txn } = await start();
+  await txn('buyShare', '100');
+  await api('addTxn', { type: 'income', amount: '40', note: 'ขายของ' }, staff);
+  assert.equal((await api('closeDay', { counted: '40' }, staff)).ok, false);
+  assert.equal((await api('closeDay', { counted: '40', box: 'bank' }, staff)).ok, false);
+  const shop = await ok('closeDay', { counted: '40', box: 'shop' }, staff);
+  assert.equal(shop.box, 'shop');
+  assert.equal(shop.expected, 4000);
+  // ปิดกล่องร้านค้าแล้ว ยังซื้อหุ้นได้ แต่รับรายได้ไม่ได้
+  assert.equal((await txn('buyShare', '10')).ok, true);
+  const blocked = await api('addTxn', { type: 'income', amount: '1', note: 'x' }, staff);
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.error, /ปิดยอดเงินร้านค้า/);
+  const shares = await ok('closeDay', { counted: '109', note: 'ขาด 1 บาท', box: 'shares' }, staff);
+  assert.equal(shares.expected, 11000);
+  assert.equal(shares.diff, -100);
+  assert.equal((await api('closeDay', { counted: '110', box: 'shares' }, staff)).ok, false);
+  assert.equal((await txn('buyShare', '10')).ok, false);
+  const view = await ok('load', {}, admin);
+  assert.equal(view.closed.shop.box, 'shop');
+  assert.equal(view.closed.shares.diff, -100);
+  assert.deepEqual(view.closings.map((c) => c.box).sort(), ['shares', 'shop']);
+  // เปิดวันทีละกล่อง
+  assert.equal((await api('reopenDay', { box: 'shares' }, staff)).ok, false);
+  await ok('reopenDay', { box: 'shares' }, admin);
+  assert.equal((await txn('buyShare', '10')).ok, true);
+  assert.equal((await ok('load', {}, admin)).closed.shop.box, 'shop');
+  assert.equal((await api('reopenDay', { box: 'shares' }, admin)).ok, false);
+  // ยกเลิกรายการต้องเปิดกล่องของรายการนั้น
+  const income = (await ok('load', {}, admin)).todayTxns.find((t) => t.label === 'รายรับอื่น');
+  assert.equal((await api('voidTxn', { no: income.no, reason: 'x' }, admin)).ok, false);
+});
+
+test('old closing rows without a box close both boxes', async () => {
+  const { admin, txn } = await start();
+  const today = (await ok('load', {}, admin)).today;
+  assert.equal(script({ op: 'commit', ops: [{ op: 'append', sheet: 'closings', rows: [[today, '17:00', 0, 0, 0, '', 'เดิม', 'ปิดแล้ว']] }] }).ok, true);
+  const view = await ok('load', {}, admin);
+  assert.ok(view.closed.shop && view.closed.shares);
+  assert.equal((await txn('buyShare', '10')).ok, false);
+  assert.equal((await txn('deposit', '10')).ok, false);
+  await ok('reopenDay', { box: 'shop' }, admin);
+  assert.equal((await txn('deposit', '10')).ok, true);
+  assert.equal((await txn('buyShare', '10')).ok, true);
+});
+
+test('starting cash can be set for each box, and the monthly report shows both', async () => {
+  const { admin, staff } = await start();
+  assert.equal((await api('addTxn', { type: 'openingShares', amount: '1000' }, staff)).ok, false);
+  await ok('addTxn', { type: 'opening', amount: '300' }, admin);
+  await ok('addTxn', { type: 'openingShares', amount: '1000' }, admin);
+  assert.deepEqual((await ok('load', {}, admin)).cash, { shop: 30000, shares: 100000 });
+  const month = (await ok('load', {}, admin)).today.slice(0, 7);
+  const r = await ok('report', { month }, admin);
+  assert.deepEqual(r.boxes.shop, { label: 'เงินร้านค้า', before: 0, after: 30000 });
+  assert.deepEqual(r.boxes.shares, { label: 'เงินหุ้น', before: 0, after: 100000 });
+  assert.equal(r.cashAfter, 130000);
+  const types = (await ok('listGroups', {}, admin)).catalog.map((p) => p.key);
+  assert.ok(types.includes('txn.openingShares'));
 });
