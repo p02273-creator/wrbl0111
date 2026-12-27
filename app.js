@@ -6,7 +6,7 @@
     { key: 'deposit', label: 'ฝากเงิน', member: true },
     { key: 'withdraw', label: 'ถอนเงิน', member: true },
     { key: 'buyShare', label: 'ซื้อหุ้น', member: true },
-    { key: 'refundShare', label: 'คืนหุ้น', member: true },
+    { key: 'refundShare', label: 'ขอคืนหุ้น', member: true },
     { key: 'income', label: 'รายรับอื่น' },
     { key: 'expense', label: 'รายจ่าย' },
     { key: 'opening', label: 'เงินสดตั้งต้น (ร้านค้า)', admin: true },
@@ -15,7 +15,7 @@
   // เงินสองกล่อง: ซื้อหุ้นและคืนหุ้นอยู่กล่องเงินหุ้น ที่เหลืออยู่กล่องร้านค้า (ตรงกับ TYPES.box ของ Worker)
   const BOXES = { shop: 'เงินร้านค้า', shares: 'เงินหุ้น' };
   const boxOf = (key) => ({ buyShare: 'shares', refundShare: 'shares', openingShares: 'shares' }[key] || 'shop');
-  const TABS = [['record', 'บันทึก'], ['members', 'สมาชิก'], ['close', 'ปิดยอด'], ['report', 'รายงาน']];
+  const TABS = [['record', 'บันทึก'], ['shop', 'ร้านค้า'], ['members', 'สมาชิก'], ['close', 'ปิดยอด'], ['report', 'รายงาน']];
   // ไอคอนที่คนทั่วไปคุ้นเคย เป็นข้อความคงที่ในโค้ด ไม่ได้มาจากข้อมูลผู้ใช้
   const svg = (inner) => `<svg viewBox="0 0 24 24" aria-hidden="true">${inner}</svg>`;
   const ICONS = {
@@ -23,6 +23,7 @@
     members: svg('<circle cx="9" cy="8" r="3"/><path d="M3 19c0-3 3-5 6-5s6 2 6 5"/><circle cx="17" cy="9" r="2.5"/><path d="M16 14c3 0 5 1.5 5 4"/>'),
     close: svg('<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>'),
     report: svg('<path d="M5 20V10M12 20V4M19 20v-7"/>'),
+    shop: svg('<path d="M4 4h2l2 11h10l2-8H7"/><circle cx="9" cy="19" r="1.5"/><circle cx="17" cy="19" r="1.5"/>'),
     user: svg('<circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 4-6 8-6s8 2 8 6"/>')
   };
   const icon = (key) => h('span', { className: 'ico', innerHTML: ICONS[key] });
@@ -207,7 +208,8 @@
 
   function visibleTabs() {
     const show = {
-      record: () => TYPES.some((t) => can('txn.' + t.key)) || can('txn.viewToday'),
+      record: () => TYPES.some((t) => can('txn.' + t.key)) || can('txn.viewToday') || can('refund.approve'),
+      shop: () => ['shop.view', 'shop.sell', 'shop.stock', 'shop.products'].some(can),
       members: () => can('users.manage'),
       close: () => can('day.close') || can('day.reopen') || can('closings.view'),
       report: () => can('report.view')
@@ -228,8 +230,8 @@
     $('tabs').hidden = !tabs.length;
     $('tabs').replaceChildren(...tabs.map(([key, label]) => h('button', {
       onclick: () => { tab = key; render(); scrollTo(0, 0); }, ...(tab === key ? { 'aria-current': 'page' } : {})
-    }, icon(key), label)));
-    $('main').replaceChildren(...(tabs.length ? { record: recordView, members: membersView, close: closeView, report: reportView }[tab]()
+    }, icon(key), label, key === 'record' && pendingForMe() > 0 && h('span', { className: 'badge', 'aria-label': `รออนุมัติ ${pendingForMe()} รายการ` }, String(pendingForMe())))));
+    $('main').replaceChildren(...(tabs.length ? { record: recordView, shop: shopView, members: membersView, close: closeView, report: reportView }[tab]()
       : [emptyState('เมนูจัดการผู้ใช้และสิทธิ์อยู่ที่ปุ่มชื่อบัญชีด้านบน')]));
   }
 
@@ -275,8 +277,8 @@
   }
 
   function recordView() {
-    if (state.closed.shop && state.closed.shares) return [closedNotice('shop'), closedNotice('shares'), can('txn.viewToday') && todaySection()];
-    if (!allowedTypes().length) return [can('txn.viewToday') ? todaySection() : emptyState('ไม่มีรายการให้บันทึก')];
+    if (state.closed.shop && state.closed.shares) return [closedNotice('shop'), closedNotice('shares'), refundSection(), can('txn.viewToday') && todaySection()];
+    if (!allowedTypes().length) return [refundSection(), can('txn.viewToday') ? todaySection() : (can('refund.approve') ? null : emptyState('ไม่มีรายการให้บันทึก'))];
     const allowed = allowedTypes();
     if (!allowed.some((t) => t.key === draft.type)) draft.type = allowed.length ? allowed[0].key : draft.type;
     const type = TYPES.find((t) => t.key === draft.type);
@@ -285,7 +287,7 @@
         type: 'button', 'aria-pressed': String(t.key === draft.type), onclick: () => { draft.type = t.key; render(); }
       }, t.label)));
     // กล่องเงินของรายการนี้ปิดยอดแล้ว บันทึกไม่ได้ ส่วนอีกกล่องยังบันทึกได้ตามปกติ
-    if (state.closed[boxOf(type.key)]) return [h('section', {}, typeButtons, closedNotice(boxOf(type.key))), can('txn.viewToday') && todaySection()];
+    if (state.closed[boxOf(type.key)]) return [h('section', {}, typeButtons, closedNotice(boxOf(type.key))), refundSection(), can('txn.viewToday') && todaySection()];
     const amount = h('input', { id: 'amount', className: 'money', inputMode: 'decimal', autocomplete: 'off', placeholder: '0', value: draft.amount, oninput: () => { draft.amount = amount.value; checkAmount(); }, onblur: () => checkAmount() });
     const amountMsg = h('small', { className: 'field-msg', 'aria-live': 'polite' });
     // ตรวจทันทีระหว่างพิมพ์ ส่วนเซิร์ฟเวอร์ยังตรวจซ้ำทุกครั้งตอนบันทึก
@@ -313,7 +315,7 @@
       type.member || type.admin
         ? h('details', { open: Boolean(draft.note) }, h('summary', {}, 'เพิ่มหมายเหตุ (ไม่ใส่ก็ได้)'), field('หมายเหตุ', note))
         : field('เป็นค่าอะไร', note)
-    ], 'ดูสรุปก่อนบันทึก', async () => confirmTxn(type)), can('txn.viewToday') && todaySection()];
+    ], 'ดูสรุปก่อนบันทึก', async () => confirmTxn(type)), refundSection(), can('txn.viewToday') && todaySection()];
   }
 
   function confirmTxn(type) {
@@ -322,6 +324,19 @@
     if (!validAmount(draft.amount) || !toSatang(draft.amount)) throw new Error('กรุณาใส่จำนวนเงินให้ถูกต้อง');
     if (!type.member && !type.admin && !draft.note.trim()) throw new Error('กรุณาเขียนว่าเป็นค่าอะไร');
     const data = { type: type.key, memberId: member ? member.id : '', amount: cleanAmount(draft.amount), note: draft.note.trim() };
+    // คืนหุ้นจ่ายเงินทันทีไม่ได้ ต้องส่งคำขอให้อีกคนอนุมัติก่อน
+    if (type.key === 'refundShare') {
+      return openDialogWith({ back: 'กลับไปแก้ไข' }, 'ส่งคำขอคืนหุ้น', h('p', { className: 'big' }, baht(toSatang(data.amount))),
+        h('p', {}, `${member.name} ${member.room}`), data.note && h('p', {}, data.note),
+        h('p', { className: 'hint' }, 'ยังไม่จ่ายเงิน ต้องให้คนอื่นที่มีสิทธิ์อนุมัติก่อน'),
+        form([], 'ส่งคำขอ', async () => {
+          await call('requestRefund', { memberId: member.id, amount: data.amount, note: data.note });
+          draft = { ...emptyDraft(), type: type.key };
+          $('dialog').close();
+          toast('ส่งคำขอแล้ว รอคนอื่นอนุมัติ');
+          await reload();
+        }));
+    }
     openDialogWith({ back: 'กลับไปแก้ไข' }, type.label, h('p', { className: 'big' }, baht(toSatang(data.amount))),
       member && h('p', {}, `${member.name} ${member.room}`), data.note && h('p', {}, data.note),
       form([], 'บันทึก', async () => {
@@ -373,6 +388,44 @@
           showReceipt(saved);
           await reload();
         }, 'destructive')));
+  }
+
+  /* ---------- คำขอคืนหุ้น ---------- */
+
+  const pendingForMe = () => (state && state.user && can('refund.approve') ? (state.refunds || []).filter((r) => r.status === 'รออนุมัติ' && r.requestedBy !== state.user.name).length : 0);
+
+  function refundSection() {
+    const list = state.refunds || [];
+    if (!list.length) return null;
+    return h('section', {}, h('h2', {}, 'คำขอคืนหุ้น'),
+      h('ul', { className: 'list' }, list.map((r) => h('li', {}, h('button', { className: 'row', onclick: () => showRefund(r) },
+        h('span', {}, h('b', {}, r.name), h('small', {}, [`ขอโดย ${r.requestedBy}`, r.status === 'รออนุมัติ' ? '' : `${r.status}โดย ${r.decidedBy}`, r.note].filter(Boolean).join(' · '))),
+        h('span', {}, h('b', {}, money(r.amount)), h('small', { className: r.status === 'รออนุมัติ' ? '' : r.status === 'อนุมัติแล้ว' ? 'hint' : 'error' }, r.status)))))));
+  }
+
+  function showRefund(r) {
+    const error = h('p', { className: 'error', role: 'alert' });
+    const mine = r.requestedBy === state.user.name;
+    const reason = h('input', { id: 'refund-reason', maxLength: 100, placeholder: 'เช่น ยังไม่ครบกำหนด', autocomplete: 'off' });
+    openDialog(`ขอคืนหุ้น ${r.name}`, h('p', { className: 'big' }, baht(r.amount)),
+      h('p', {}, `ขอโดย ${r.requestedBy} เมื่อ ${thaiDate(r.date)} ${r.time} น.`), r.note && h('p', {}, 'หมายเหตุ: ' + r.note),
+      h('p', {}, 'สถานะ: ' + r.status + (r.decidedBy ? ` โดย ${r.decidedBy}` : '')), r.decisionNote && h('p', {}, 'เหตุผล: ' + r.decisionNote),
+      r.status === 'รออนุมัติ' && !mine && can('refund.approve') && h('button', { className: 'primary', onclick: (e) => busy(e.currentTarget, error, async () => {
+        const saved = await call('decideRefund', { id: r.id, decision: 'approve' });
+        applySaved(saved);
+        showReceipt(saved);
+        await reload();
+      }) }, `อนุมัติ จ่ายเงินหุ้น ${baht(r.amount)}`),
+      r.status === 'รออนุมัติ' && !mine && can('refund.approve') && h('details', {}, h('summary', { className: 'danger' }, 'ไม่อนุมัติ'),
+        form([field('เหตุผล', reason)], 'ยืนยันไม่อนุมัติ', async () => {
+          await call('decideRefund', { id: r.id, decision: 'reject', note: reason.value });
+          $('dialog').close();
+          toast('ไม่อนุมัติแล้ว');
+          await reload();
+        }, 'destructive')),
+      r.status === 'รออนุมัติ' && mine && h('p', { className: 'hint' }, 'ต้องให้คนอื่นอนุมัติ ผู้ขอเองอนุมัติไม่ได้'),
+      r.status === 'รออนุมัติ' && mine && confirmButton('ยกเลิกคำขอนี้', async () => { await call('cancelRefund', { id: r.id }); $('dialog').close(); toast('ยกเลิกคำขอแล้ว'); await reload(); }, error),
+      error);
   }
 
   function todaySection() {
@@ -618,7 +671,7 @@
       (can('self.pin') || state.user.mustChange) && h('button', { onclick: () => showChangePin(false) }, 'เปลี่ยน PIN'),
       h('button', { onclick: async () => {
         call('logout').catch(() => {});
-        saveToken(''); state = null; draft = emptyDraft(); tab = 'record'; nagged = false;
+        saveToken(''); state = null; draft = emptyDraft(); tab = 'record'; nagged = false; cart = []; shop = null; cartMember = '';
         $('dialog').close();
         showLogin();
       } }, 'ออกจากระบบ'));
@@ -789,6 +842,133 @@
         showGroups();
       }),
       g && confirmButton('ลบกลุ่มนี้', async () => { await call('deleteGroup', { id: g.id }); toast('ลบกลุ่มแล้ว'); showGroups(); }, error), error);
+  }
+
+  /* ---------- ร้านค้า: ขาย สต็อก สินค้า ---------- */
+
+  let shop = null;     // { products: [{ sku, name, price, unit, active, stock }] }
+  let cart = [];       // [{ sku, qty }]
+  let shopMode = '';
+  let cartMember = '';
+
+  const priceOf = (p) => Math.round(p.price * 100);
+  const loadShop = async () => { shop = await call('inventory'); };
+  const shopChanged = () => { shop = null; render(); };
+
+  function shopView() {
+    const modes = [['sell', 'ขาย', can('shop.sell')], ['stock', 'สต็อก', true], ['products', 'สินค้า', true]].filter((m) => m[2]);
+    if (!modes.some((m) => m[0] === shopMode)) shopMode = modes[0][0];
+    const body = h('div', {}, skeleton(5));
+    const draw = () => body.replaceChildren(...{ sell: sellPanel, stock: stockPanel, products: productsPanel }[shopMode]());
+    if (shop) draw();
+    else loadShop().then(draw).catch((err) => body.replaceChildren(retryBox(err.message, shopChanged)));
+    return [h('div', { className: 'seg', role: 'group', 'aria-label': 'เมนูร้านค้า' }, modes.map(([key, label]) => h('button', {
+      type: 'button', 'aria-pressed': String(key === shopMode), onclick: () => { shopMode = key; render(); }
+    }, label))), body];
+  }
+
+  function sellPanel() {
+    const bySku = new Map(shop.products.map((p) => [p.sku, p]));
+    const inCart = (sku) => (cart.find((l) => l.sku === sku) || { qty: 0 }).qty;
+    const lines = cart.filter((l) => bySku.has(l.sku));
+    const total = lines.reduce((n, l) => n + priceOf(bySku.get(l.sku)) * l.qty, 0);
+    const redraw = () => { render(); };
+    const bump = (sku, by) => {
+      const line = cart.find((l) => l.sku === sku);
+      if (line) line.qty += by; else cart.push({ sku, qty: by });
+      cart = cart.filter((l) => l.qty > 0);
+      redraw();
+    };
+    const sellable = shop.products.filter((p) => p.active);
+    const members = state.members.filter((m) => m.active);
+    const who = h('select', { id: 'cart-member', onchange: () => { cartMember = who.value; } }, h('option', { value: '' }, 'ไม่ระบุสมาชิก'),
+      members.map((m) => h('option', { value: m.id }, `${m.name} ${m.room}`)));
+    who.value = cartMember;
+    return [
+      sellable.length ? h('div', { className: 'tiles' }, sellable.map((p) => h('button', {
+        type: 'button', className: 'tile', disabled: p.stock - inCart(p.sku) <= 0, onclick: () => bump(p.sku, 1)
+      }, h('b', {}, p.name), h('span', {}, baht(priceOf(p))), h('small', {}, p.stock - inCart(p.sku) <= 0 ? 'หมด' : `เหลือ ${p.stock - inCart(p.sku)}`))))
+        : emptyState('ยังไม่มีสินค้าที่ขายได้ เพิ่มสินค้าที่เมนู "สินค้า"'),
+      lines.length ? h('section', {}, h('h2', {}, 'ตะกร้า'),
+        h('ul', { className: 'list' }, lines.map((l) => {
+          const p = bySku.get(l.sku);
+          return h('li', { className: 'row' }, h('span', {}, h('b', {}, p.name), h('small', {}, `${baht(priceOf(p))} × ${l.qty}`)),
+            h('span', { className: 'qty' }, h('button', { type: 'button', 'aria-label': 'ลด', onclick: () => bump(l.sku, -1) }, '−'), h('b', {}, String(l.qty)),
+              h('button', { type: 'button', 'aria-label': 'เพิ่ม', disabled: p.stock - l.qty <= 0, onclick: () => bump(l.sku, 1) }, '+')));
+        })),
+        h('p', { className: 'big' }, baht(total)),
+        members.length > 0 && field('สมาชิก (ไม่ใส่ก็ได้)', who),
+        h('button', { className: 'primary', onclick: () => confirmSale(lines, bySku, total) }, 'ดูสรุปก่อนขาย'),
+        h('button', { className: 'link danger', onclick: () => { cart = []; redraw(); } }, 'ล้างตะกร้า')) : null
+    ];
+  }
+
+  function confirmSale(lines, bySku, total) {
+    openDialogWith({ back: 'กลับไปแก้ไข' }, 'ขายสินค้า', h('p', { className: 'big' }, baht(total)),
+      h('ul', { className: 'list' }, lines.map((l) => h('li', { className: 'row' }, h('span', {}, bySku.get(l.sku).name), h('span', {}, `× ${l.qty}`)))),
+      cartMember && h('p', {}, state.members.find((m) => m.id === cartMember)?.name),
+      h('p', { className: 'hint' }, 'ราคาคิดจากราคาในระบบ เงินจะเข้ากล่องเงินร้านค้า'),
+      form([], 'บันทึกการขาย', async () => {
+        const made = (await call('sellItems', { lines: lines.map((l) => ({ sku: l.sku, qty: l.qty })), memberId: cartMember || undefined })).sales[0];
+        cart = []; cartMember = ''; shop = null;
+        openDialog(`ขายแล้ว เลขที่ ${made.no}`, h('p', { className: 'big' }, baht(Math.round(made.amount * 100))), h('p', { className: 'hint' }, 'รหัสอ้างอิง: ' + made.uid));
+        await reload();
+      }));
+  }
+
+  function stockPanel() {
+    const canEdit = can('shop.stock');
+    return [h('section', {}, h('h2', {}, 'สต็อกคงเหลือ'),
+      shop.products.length ? h('ul', { className: 'list' }, shop.products.map((p) => h('li', {}, h(canEdit ? 'button' : 'div', canEdit ? { className: 'row', onclick: () => showStock(p) } : { className: 'row' },
+        h('span', { className: p.active ? '' : 'void' }, h('b', {}, p.name), h('small', {}, p.sku + (p.active ? '' : ' · ปิดการขาย'))),
+        h('span', {}, h('b', { className: p.stock <= 0 ? 'error' : '' }, String(p.stock)), h('small', {}, p.unit))))))
+        : emptyState('ยังไม่มีสินค้า'),
+      canEdit && h('p', { className: 'hint' }, 'แตะสินค้าเพื่อรับเข้า นับสต็อก หรือปรับยอด'))];
+  }
+
+  function showStock(p) {
+    const kind = h('select', { id: 'stock-kind' }, h('option', { value: 'receive' }, 'รับสินค้าเข้า'), h('option', { value: 'count' }, 'นับสต็อกจริง'), h('option', { value: 'adjust' }, 'ปรับยอด (ชำรุด หาย)'));
+    const qty = h('input', { id: 'stock-qty', inputMode: 'numeric', autocomplete: 'off', placeholder: '0' });
+    const note = h('input', { id: 'stock-note', maxLength: 100, autocomplete: 'off', placeholder: 'เหตุผล (ต้องใส่เมื่อปรับยอด)' });
+    const hint = h('p', { className: 'hint' });
+    const sync = () => { hint.textContent = { receive: 'ใส่จำนวนที่รับเข้ามา', count: `ใส่จำนวนที่นับได้จริง ระบบคำนวณส่วนต่างจาก ${p.stock} เอง`, adjust: 'ใส่ + เพื่อเพิ่ม หรือ − เพื่อลด เช่น -2' }[kind.value]; };
+    kind.addEventListener('change', sync);
+    sync();
+    openDialogWith({ back: 'กลับ' }, `${p.name} (มี ${p.stock} ${p.unit})`,
+      form([field('ทำอะไร', kind), hint, field('จำนวน', qty), field('เหตุผล', note)], 'บันทึก', async () => {
+        if (!/^-?\d+$/.test(qty.value.trim())) throw new Error('กรุณาใส่จำนวนเป็นตัวเลขจำนวนเต็ม');
+        await call('saveStock', { items: [{ sku: p.sku, kind: kind.value, qty: Number(qty.value.trim()), note: note.value }] });
+        $('dialog').close();
+        toast('บันทึกสต็อกแล้ว');
+        shopChanged();
+      }));
+  }
+
+  function productsPanel() {
+    const canEdit = can('shop.products');
+    return [h('section', {}, h('h2', {}, `สินค้า ${shop.products.length} รายการ`),
+      canEdit && h('button', { onclick: () => showProduct(null) }, '+ เพิ่มสินค้า'),
+      shop.products.length ? h('ul', { className: 'list' }, shop.products.map((p) => h('li', {}, h(canEdit ? 'button' : 'div', canEdit ? { className: 'row', onclick: () => showProduct(p) } : { className: 'row' },
+        h('span', { className: p.active ? '' : 'void' }, h('b', {}, p.name), h('small', {}, p.sku + (p.active ? '' : ' · ปิดการขาย'))),
+        h('span', {}, h('b', {}, baht(priceOf(p))), h('small', {}, p.unit))))))
+        : emptyState('ยังไม่มีสินค้า', canEdit && 'เพิ่มสินค้าชิ้นแรก', () => showProduct(null)))];
+  }
+
+  function showProduct(p) {
+    const sku = h('input', { id: 'product-sku', maxLength: 32, autocomplete: 'off', value: p ? p.sku : '', disabled: Boolean(p), placeholder: 'เช่น PEN01' });
+    const name = h('input', { id: 'product-name', maxLength: 60, autocomplete: 'off', value: p ? p.name : '', placeholder: 'เช่น ปากกาลูกลื่น' });
+    const price = h('input', { id: 'product-price', inputMode: 'decimal', autocomplete: 'off', value: p ? String(p.price) : '', placeholder: '0' });
+    const unit = h('input', { id: 'product-unit', maxLength: 10, autocomplete: 'off', value: p ? p.unit : 'ชิ้น' });
+    const active = h('select', { id: 'product-active' }, h('option', { value: 'on' }, 'ขายอยู่'), h('option', { value: 'off' }, 'ปิดการขาย'));
+    active.value = !p || p.active ? 'on' : 'off';
+    openDialogWith({ back: 'กลับ' }, p ? p.name : 'เพิ่มสินค้า',
+      form([field('รหัสสินค้า', sku), field('ชื่อสินค้า', name), field('ราคา (บาท)', price), field('หน่วย', unit), p && field('สถานะ', active)], 'บันทึก', async () => {
+        if (!validAmount(price.value)) throw new Error('กรุณาใส่ราคาเป็นตัวเลข');
+        await call('saveProducts', { products: [{ sku: sku.value.trim(), name: name.value, price: cleanAmount(price.value), unit: unit.value, active: active.value === 'on' }] });
+        $('dialog').close();
+        toast('บันทึกสินค้าแล้ว');
+        shopChanged();
+      }));
   }
 
   /* ---------- เริ่ม ---------- */
