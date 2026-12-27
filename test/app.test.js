@@ -982,40 +982,6 @@ test('totals by group are calculated by the script, not stored', async () => {
   assert.ok(key);
 });
 
-test('with a PIN_PEPPER set, PINs are stored with a secret that Google never holds, and old ones upgrade on login', async () => {
-  const { admin } = await start();
-  const user = () => JSON.parse(google.props.get('user:เจ้าหน้าที่'));
-  assert.ok(!user().hash.startsWith('v2:'));
-  env.PIN_PEPPER = 'p'.repeat(32);
-  try {
-    const old = user().hash;
-    assert.equal((await api('login', { name: 'เจ้าหน้าที่', pin: '000001' })).ok, false);
-    const login = await ok('login', { name: 'เจ้าหน้าที่', pin: '739104' });
-    assert.ok(user().hash.startsWith('v2:') && user().hash !== old);
-    assert.equal(user().salt, JSON.parse(JSON.stringify(user())).salt);
-    // เซสชันเดิมยังใช้ได้ เพราะไม่ได้เปลี่ยน salt
-    assert.equal((await api('load', {}, login.token)).ok, true);
-    assert.equal((await api('login', { name: 'เจ้าหน้าที่', pin: '000001' })).ok, false);
-    assert.equal((await api('login', { name: 'เจ้าหน้าที่', pin: '739104' })).ok, true);
-    // ผู้ใช้ใหม่และการเปลี่ยน PIN ใช้รุ่น 2
-    await ok('saveUser', { name: 'ใหม่', pin: '846372' }, admin);
-    assert.ok(JSON.parse(google.props.get('user:ใหม่')).hash.startsWith('v2:'));
-    const t = (await ok('login', { name: 'ใหม่', pin: '846372' })).token;
-    await ok('changePin', { current: '846372', pin: '918273' }, t);
-    assert.ok(JSON.parse(google.props.get('user:ใหม่')).hash.startsWith('v2:'));
-    assert.equal((await api('login', { name: 'ใหม่', pin: '918273' })).ok, true);
-    // ค่าลับต่างกัน ผลแฮชต่างกัน ข้อมูลจาก Google อย่างเดียวจึงเดา PIN ไม่ได้
-    const stolen = google.props.get('user:ใหม่');
-    env.PIN_PEPPER = 'q'.repeat(32);
-    assert.equal((await api('login', { name: 'ใหม่', pin: '918273' })).ok, false);
-    assert.ok(stolen.includes('v2:'));
-    // ลืมตั้งค่าลับ ต้องบอกชัดเจน ไม่ใช่ให้เข้าได้หรือเข้าไม่ได้เฉย ๆ
-    delete env.PIN_PEPPER;
-    assert.match((await api('login', { name: 'ใหม่', pin: '918273' })).error, /PIN_PEPPER/);
-    assert.equal((await api('login', { name: 'ครู', pin: '482913' })).ok, true);
-  } finally { delete env.PIN_PEPPER; }
-});
-
 /* ---------- เงินสองกล่อง: ร้านค้า และเงินหุ้น ---------- */
 
 

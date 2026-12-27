@@ -361,37 +361,20 @@ const base64url = (bytes) => base64(bytes).replace(/\+/g, '-').replace(/\//g, '_
 const fromBase64url = (text) => Uint8Array.from(atob(text.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
 const hmacKey = (secret) => crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
 
-const PBKDF2_ROUNDS = 20000;
-const hasPepper = (env) => typeof env.PIN_PEPPER === 'string' && env.PIN_PEPPER.length >= 16;
-
-/**
- * รุ่น 1 (เดิม): HMAC 100 รอบ ถ้าคนได้ข้อมูลใน Script Properties ไปก็ลองเดา PIN 6 หลักได้เร็วมาก
- * รุ่น 2: PBKDF2 ผสมค่าลับ PIN_PEPPER ที่เก็บเฉพาะใน Cloudflare ไม่อยู่ใน Google เลย
- *         ใครได้ข้อมูลจาก Google อย่างเดียวจึงเดา PIN ไม่ได้ ใช้รุ่น 2 เมื่อตั้ง PIN_PEPPER แล้ว
- */
-async function hashPin(pin, salt, env = {}, version = hasPepper(env) ? 2 : 1) {
-  if (version === 1) {
-    const key = await hmacKey(salt);
-    let out = salt + pin;
-    for (let i = 0; i < 100; i++) out = base64(await crypto.subtle.sign('HMAC', key, encoder.encode(out)));
-    return out;
-  }
-  if (!hasPepper(env)) fail('ระบบยังไม่ได้ตั้งค่า PIN_PEPPER ใน Cloudflare จึงตรวจ PIN นี้ไม่ได้ กรุณาแจ้งผู้ดูแลระบบ');
-  const key = await crypto.subtle.importKey('raw', encoder.encode(pin), 'PBKDF2', false, ['deriveBits']);
-  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: encoder.encode(`${salt}|${env.PIN_PEPPER}`), iterations: PBKDF2_ROUNDS }, key, 256);
-  return 'v2:' + base64(bits);
+async function hashPin(pin, salt) {
+  const key = await hmacKey(salt);
+  let out = salt + pin;
+  for (let i = 0; i < 100; i++) out = base64(await crypto.subtle.sign('HMAC', key, encoder.encode(out)));
+  return out;
 }
 
-/** ตรวจ PIN ตามรุ่นของ hash ที่เก็บไว้ */
-const pinMatches = async (pin, user, env) => (await hashPin(pin, user.salt, env, String(user.hash).startsWith('v2:') ? 2 : 1)) === user.hash;
-
-async function makeUser(name, role, pin, extra = {}, env = {}) {
+async function makeUser(name, role, pin, extra = {}) {
   if (!/^\d{6,12}$/.test(pin)) fail('PIN ต้องเป็นตัวเลข 6 ถึง 12 หลัก');
   if (/^(\d)\1+$/.test(pin) || '01234567890123'.includes(pin)) fail('PIN นี้เดาง่ายเกินไป กรุณาเปลี่ยน');
   const salt = crypto.randomUUID();
   const keep = {};
   for (const k of ['memberId', 'groupId', 'perms', 'mustChange']) if (extra[k]) keep[k] = extra[k];
-  return { name, role, salt, hash: await hashPin(pin, salt, env), ...keep };
+  return { name, role, salt, hash: await hashPin(pin, salt), ...keep };
 }
 
 const userOp = (user) => ({ op: 'setProp', key: 'user:' + user.name, value: JSON.stringify(user) });
@@ -431,11 +414,8 @@ async function login(data, env, ip, entry) {
   const name = text(data.name, 30);
   const db = await readDb(env, { attempts: attempts(name, ip) });
   const user = db.users.find((u) => u.name === name);
-  const correct = Boolean(user) && await pinMatches(String(data.pin), user, env);
-  checkAttempt(db, correct);
-  // ตั้ง PIN_PEPPER แล้ว แต่ PIN ของคนนี้ยังเป็นรุ่นเดิม ยกระดับให้ตอนที่เขาใส่ PIN ถูก (ไม่ต้องให้ใครตั้ง PIN ใหม่ และไม่ทำให้เซสชันเดิมหลุด)
-  const upgrade = hasPepper(env) && !String(user.hash).startsWith('v2:') ? [userOp({ ...user, hash: await hashPin(String(data.pin), user.salt, env, 2) })] : [];
-  await store(env, { op: 'commit', ops: finishOps([{ op: 'cacheDel', key: `fail:${name}|${ip}` }, { op: 'cacheDel', key: 'fail:' + name }, ...upgrade, auditOp(user, 'เข้าสู่ระบบ', upgrade.length ? 'ยกระดับการเก็บ PIN' : '')], entry) });
+  checkAttempt(db, Boolean(user) && await hashPin(String(data.pin), user.salt) === user.hash);
+  await store(env, { op: 'commit', ops: finishOps([{ op: 'cacheDel', key: `fail:${name}|${ip}` }, { op: 'cacheDel', key: 'fail:' + name }, auditOp(user, 'เข้าสู่ระบบ', '')], entry) });
   return session(user, env);
 }
 
@@ -443,7 +423,7 @@ async function createFirstAdmin(data, env, ip, entry) {
   const db = await readDb(env, { attempts: [['#setup', MAX_FAILS]] });
   checkAttempt(db, Boolean(db.setupCode) && String(data.code).trim().toUpperCase() === db.setupCode);
   const name = required(text(data.name, 30), 'กรุณาใส่ชื่อผู้ใช้');
-  const user = await makeUser(name, 'admin', String(data.pin), {}, env);
+  const user = await makeUser(name, 'admin', String(data.pin));
   const saved = await store(env, {
     op: 'commit', expect: db.version,
     ops: finishOps([userOp(user), { op: 'delProp', key: 'setupCode' }, { op: 'cacheDel', key: 'fail:#setup' }, auditOp(user, 'ตั้งครูผู้ดูแล', name)], entry)
@@ -487,7 +467,7 @@ function checkGroupId(db, groupId) {
   return id;
 }
 
-async function saveUser(data, { db, user, ops, env }) {
+async function saveUser(data, { db, user, ops }) {
   const name = required(text(data.name, 30), 'กรุณาใส่ชื่อผู้ใช้');
   const old = db.users.find((u) => u.name === name);
   if (old && old.memberId) fail('ชื่อนี้เป็นบัญชีสมาชิก ให้ตั้ง PIN ที่หน้าของสมาชิกคนนั้น');
@@ -502,7 +482,7 @@ async function saveUser(data, { db, user, ops, env }) {
   else if (old) perms = ownPerms(old);
   else perms = legacyStaff ? STAFF_DEFAULT : ['self.pin'];
   if (!isAdmin(user) && ((perms || []).includes('users.manage') || groupGrantsUsers(db, groupId))) fail(NO_PERM);
-  const saved = await makeUser(name, role, String(data.pin), { groupId, perms }, env);
+  const saved = await makeUser(name, role, String(data.pin), { groupId, perms });
   ops.push(userOp(saved), auditOp(user, 'ตั้งผู้ใช้', name + (role === 'admin' ? ' / ผู้ดูแลระบบ' : '')));
   return listUsers([...db.users.filter((u) => u.name !== name), saved]);
 }
@@ -559,34 +539,34 @@ function randomPin() {
 }
 
 /** สร้างบัญชีให้สมาชิกที่ยังไม่มี ใช้รหัสสมาชิกเป็นชื่อผู้ใช้ PIN สุ่มแสดงครั้งเดียว และบังคับให้เปลี่ยนตอนเข้าครั้งแรก */
-async function createMemberAccounts(data, { db, user, ops, env }) {
+async function createMemberAccounts(data, { db, user, ops }) {
   const missing = db.members.filter((m) => m.active && !db.users.some((u) => u.name === m.id));
   if (!missing.length) fail('สมาชิกทุกคนมีบัญชีแล้ว');
   const accounts = [];
   for (const m of missing) {
     const pin = randomPin();
-    ops.push(userOp(await makeUser(m.id, 'member', pin, { memberId: m.id, perms: SELF_DEFAULT, mustChange: true }, env)));
+    ops.push(userOp(await makeUser(m.id, 'member', pin, { memberId: m.id, perms: SELF_DEFAULT, mustChange: true })));
     accounts.push({ id: m.id, name: m.name, room: m.room, pin });
   }
   ops.push(auditOp(user, 'สร้างบัญชีสมาชิก', accounts.length + ' คน'));
   return { accounts };
 }
 
-async function changePin(data, { user, ops, env }) {
-  if (!await pinMatches(String(data.current), user, env)) fail('PIN เดิมไม่ถูกต้อง');
+async function changePin(data, { user, ops }) {
+  if (await hashPin(String(data.current), user.salt) !== user.hash) fail('PIN เดิมไม่ถูกต้อง');
   if (String(data.pin) === String(data.current)) fail('PIN ใหม่ต้องไม่ซ้ำกับ PIN เดิม');
-  const saved = await makeUser(user.name, user.role, String(data.pin), { memberId: user.memberId, groupId: user.groupId, perms: user.perms }, env);
+  const saved = await makeUser(user.name, user.role, String(data.pin), { memberId: user.memberId, groupId: user.groupId, perms: user.perms });
   ops.push(userOp(saved), auditOp(user, 'เปลี่ยน PIN', ''));
   return true;
 }
 
-async function saveMemberLogin(data, { db, user, ops, env }) {
+async function saveMemberLogin(data, { db, user, ops }) {
   const member = findMember(db, data.id);
   if (!member.active) fail('สมาชิกนี้ปิดบัญชีแล้ว');
   // ชื่อผู้ใช้ของสมาชิกคือรหัสสมาชิก เช่น M001
   const old = db.users.find((u) => u.name === member.id);
   if (old && old.role !== 'member') fail('ชื่อนี้ถูกใช้เป็นบัญชีเจ้าหน้าที่แล้ว');
-  const saved = await makeUser(member.id, 'member', String(data.pin), { memberId: member.id, groupId: old && old.groupId, perms: old ? old.perms : SELF_DEFAULT, mustChange: true }, env);
+  const saved = await makeUser(member.id, 'member', String(data.pin), { memberId: member.id, groupId: old && old.groupId, perms: old ? old.perms : SELF_DEFAULT, mustChange: true });
   ops.push(userOp(saved), auditOp(user, 'ตั้งบัญชีสมาชิก', member.id));
   return listUsers([...db.users.filter((u) => u.name !== member.id), saved]);
 }
