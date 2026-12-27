@@ -4,6 +4,8 @@
  * ค่าลับที่ต้องตั้งใน Cloudflare: APPS_SCRIPT_URL และ API_SECRET
  */
 
+import { SCHEMA, schemaHash } from './schema.js';
+
 const TZ = 'Asia/Bangkok';
 const SESSION_SECONDS = 6 * 60 * 60;
 const MAX_FAILS = 5;       // ต่อชื่อผู้ใช้ต่อเครื่อง (IP)
@@ -96,7 +98,7 @@ export default {
     // ทุกคำขอมีบันทึกหนึ่งแถว: ใครทำอะไร จากที่ไหน ผลเป็นอย่างไร (ไม่เก็บ PIN โทเคน หรือรหัสลับ)
     const entry = {
       id: crypto.randomUUID(), ip: text(request.headers.get('CF-Connecting-IP') || 'unknown', 45), action: '', user: '', role: '',
-      outcome: '', detail: '', requestId: '', txnUid: '', logged: false
+      outcome: '', detail: '', note: '', requestId: '', txnUid: '', logged: false
     };
     let body;
     try {
@@ -143,7 +145,7 @@ function summarize(data) {
 
 function logRow(e) {
   const at = now();
-  return [e.id, at.date, at.time, text(e.user, 30), e.role, e.ip, e.action, e.outcome, text(e.detail, 500), e.requestId, e.txnUid, ''];
+  return [e.id, at.date, at.time, text(e.user, 30), e.role, e.ip, e.action, e.outcome, text([e.note, e.detail].filter(Boolean).join(' | '), 500), e.requestId, e.txnUid, ''];
 }
 
 async function writeLog(env, entry) {
@@ -156,12 +158,18 @@ async function writeLog(env, entry) {
 }
 
 async function activityLog(data, { env }) {
-  const { total, rows } = await store(env, { op: 'logTail', limit: Math.min(Number(data.limit) || 100, 300) });
+  const limit = Math.min(Number(data.limit) || 100, 300);
+  let total, rows;
+  if (adapterVersion >= 4) {
+    const found = await store(env, { op: 'query', sheet: 'activity', order: 'desc', limit });
+    total = found.total;
+    rows = found.rows.map((r) => r.cells);
+  } else ({ total, rows } = await store(env, { op: 'logTail', limit }));
   const keys = ['id', 'date', 'time', 'user', 'role', 'ip', 'action', 'outcome', 'detail', 'requestId', 'txnUid'];
   return { total, rows: rows.map((r) => Object.fromEntries(keys.map((k, i) => [k, r[i]]))) };
 }
 
-function verifyLog(data, { env }) { return store(env, { op: 'verifyLog' }); }
+function verifyLog(data, { env }) { return store(env, adapterVersion >= 4 ? { op: 'verify', sheet: 'activity' } : { op: 'verifyLog' }); }
 
 function fail(message, code) {
   throw Object.assign(new Error(message), { userMessage: message, code });
@@ -186,7 +194,7 @@ async function handle(req, env, ip, entry) {
   entry.detail = summarize(data);
   if (action.open) {
     entry.user = text(data.name, 30); // ชื่อที่พยายามเข้าสู่ระบบ แม้ไม่มีผู้ใช้นี้ก็บันทึก
-    return action.fn(data, env, ip);
+    return action.fn(data, env, ip, entry);
   }
 
   const session = await verifyToken(req.token, env);
@@ -216,16 +224,17 @@ async function handle(req, env, ip, entry) {
     const result = await action.fn(data, { db, user, perms, ops, requestId, session, env });
     entry.txnUid = result && typeof result.uid === 'string' ? result.uid : '';
     entry.outcome = 'สำเร็จ';
+    const todo = finishOps(ops, entry);
     // บันทึกคำขอไปพร้อมกับข้อมูลในคำสั่งเดียวกัน จึงไม่มีทางที่ข้อมูลเปลี่ยนแต่ไม่มีบันทึก
     if (!action.write) {
-      if (ops.length) {
-        await store(env, { op: 'commit', ops: hasLog(db) ? [...ops, { op: 'append', sheet: 'activity', rows: [logRow(entry)] }] : ops });
+      if (todo.length) {
+        await store(env, { op: 'commit', ops: hasLog(db) ? [...todo, { op: 'append', sheet: 'activity', rows: [logRow(entry)] }] : todo });
         entry.logged = hasLog(db);
       }
       return result;
     }
-    if (hasLog(db)) ops.push({ op: 'append', sheet: 'activity', rows: [logRow(entry)] });
-    const saved = await store(env, { op: 'commit', expect: db.version, requestKey: read.requestKey, result: action.cacheResult ? action.cacheResult(result) : result, ops });
+    if (hasLog(db)) todo.push({ op: 'append', sheet: 'activity', rows: [logRow(entry)] });
+    const saved = await store(env, { op: 'commit', expect: db.version, requestKey: read.requestKey, result: action.cacheResult ? action.cacheResult(result) : result, ops: todo });
     if (saved.done) { entry.outcome = 'ซ้ำ (ใช้ผลเดิม)'; return saved.done.result; }
     if (!saved.conflict) { entry.logged = hasLog(db); return result; }
   }
@@ -260,7 +269,16 @@ async function store(env, body) {
 }
 
 async function readDb(env, extra = {}) {
-  const raw = await store(env, { op: 'read', ...extra });
+  let raw = await store(env, { op: 'read', ...extra });
+  // Apps Script ยังไม่ได้แผนผังแผ่นงานล่าสุด (เพิ่มแผ่นหรือคอลัมน์ใหม่ใน worker/schema.js) ส่งให้สร้างให้ แล้วอ่านใหม่
+  // ผลการนับรหัสผิดและการตรวจคำขอซ้ำใช้ของการอ่านครั้งแรก เพื่อไม่ให้นับซ้ำ
+  const wanted = await schemaHash();
+  if (Number(raw.adapter || 0) >= 4 && raw.schemaHash !== wanted) {
+    const done = await store(env, { op: 'migrate', hash: wanted, sheets: SCHEMA });
+    if (done.warnings && done.warnings.length) console.error('schema warnings: ' + done.warnings.join(' | '));
+    const again = await store(env, { op: 'read' });
+    raw = { ...again, locked: raw.locked, done: raw.done, revoked: raw.revoked };
+  }
   const txns = raw.txns.filter((r) => r[0]).map((r) => ({
     no: String(r[0]), date: String(r[1]), time: String(r[2]), label: String(r[3]), memberId: String(r[4]),
     name: String(r[5]), amount: satang(r[6]), note: String(r[7]), by: String(r[8]), cash: satang(r[9]),
@@ -337,23 +355,23 @@ function checkAttempt(db, correct) {
   if (!correct) fail('ชื่อหรือรหัสไม่ถูกต้อง');
 }
 
-async function login(data, env, ip) {
+async function login(data, env, ip, entry) {
   const name = text(data.name, 30);
   const db = await readDb(env, { attempts: attempts(name, ip) });
   const user = db.users.find((u) => u.name === name);
   checkAttempt(db, Boolean(user) && await hashPin(String(data.pin), user.salt) === user.hash);
-  await store(env, { op: 'commit', ops: [{ op: 'cacheDel', key: `fail:${name}|${ip}` }, { op: 'cacheDel', key: 'fail:' + name }, auditOp(user, 'เข้าสู่ระบบ', '')] });
+  await store(env, { op: 'commit', ops: finishOps([{ op: 'cacheDel', key: `fail:${name}|${ip}` }, { op: 'cacheDel', key: 'fail:' + name }, auditOp(user, 'เข้าสู่ระบบ', '')], entry) });
   return session(user, env);
 }
 
-async function createFirstAdmin(data, env) {
+async function createFirstAdmin(data, env, ip, entry) {
   const db = await readDb(env, { attempts: [['#setup', MAX_FAILS]] });
   checkAttempt(db, Boolean(db.setupCode) && String(data.code).trim().toUpperCase() === db.setupCode);
   const name = required(text(data.name, 30), 'กรุณาใส่ชื่อผู้ใช้');
   const user = await makeUser(name, 'admin', String(data.pin));
   const saved = await store(env, {
     op: 'commit', expect: db.version,
-    ops: [userOp(user), { op: 'delProp', key: 'setupCode' }, { op: 'cacheDel', key: 'fail:#setup' }, auditOp(user, 'ตั้งครูผู้ดูแล', name)]
+    ops: finishOps([userOp(user), { op: 'delProp', key: 'setupCode' }, { op: 'cacheDel', key: 'fail:#setup' }, auditOp(user, 'ตั้งครูผู้ดูแล', name)], entry)
   });
   if (saved.conflict) fail('มีคนใช้งานพร้อมกันหลายคน กรุณาลองใหม่');
   return session(user, env);
@@ -515,9 +533,25 @@ function now() {
   return { date: `${parts.year}-${parts.month}-${parts.day}`, time: `${parts.hour}:${parts.minute}` };
 }
 
+/**
+ * ข้อความอ่านง่ายของการเปลี่ยนแปลง เช่น "ยกเลิกรายการ: 2569-0002 / ใส่ผิด" ไม่เขียนลงแผ่นเดิมแล้ว
+ * แต่ไปอยู่ในช่องรายละเอียดของแถวบันทึกทุกคำขอ (ดู finishOps) จึงมีรหัสบันทึกและรหัสรายการกำกับเสมอ
+ */
 function auditOp(user, action, detail) {
-  const t = now();
-  return { op: 'append', sheet: 'audit', rows: [[t.date, t.time, user.name, action, detail]] };
+  return { op: 'audit', user: user.name, action, detail: String(detail || '') };
+}
+
+/** แยกข้อความ audit ออกจากคำสั่งเขียน ใส่ไว้ในบันทึกของคำขอนี้ ถ้า Apps Script ยังเป็นรุ่นเก่าที่ไม่มีบันทึก ให้เขียนแผ่นเดิมต่อไป */
+function finishOps(ops, entry) {
+  const notes = ops.filter((o) => o.op === 'audit');
+  if (!notes.length) return ops;
+  const rest = ops.filter((o) => o.op !== 'audit');
+  entry.note = notes.map((n) => (n.detail ? `${n.action}: ${n.detail}` : n.action)).join(' ; ');
+  if (!hasLog()) {
+    const t = now();
+    for (const n of notes) rest.push({ op: 'append', sheet: 'audit', rows: [[t.date, t.time, n.user, n.action, n.detail]] });
+  }
+  return rest;
 }
 
 /** ตัดช่องว่าง และตัดเครื่องหมายนำหน้าที่ Google Sheets จะตีความเป็นสูตร */
