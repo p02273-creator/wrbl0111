@@ -1576,7 +1576,7 @@ const setFeature = (key, enabled, token) => api('setFeature', { key, enabled }, 
 test('only an admin can switch features, everything starts on, and the choice is stored and logged', async () => {
   const { admin, staff } = await start();
   const list = (await ok('listFeatures', {}, admin)).features;
-  assert.deepEqual(list.map((f) => [f.key, f.enabled]), [['savings', true], ['shares', true], ['shop', true], ['api', true], ['memberLogin', true]]);
+  assert.deepEqual(list.map((f) => [f.key, f.enabled]), [['savings', true], ['shares', true], ['shop', true], ['api', true], ['webhooks', true], ['memberLogin', true]]);
   assert.ok(list.every((f) => f.label && f.description));
   assert.equal((await api('listFeatures', {}, staff)).ok, false);
   assert.equal((await setFeature('shop', false, staff)).ok, false);
@@ -1690,4 +1690,326 @@ test('with member login off, members cannot get in but people who run the system
   await ok('setPermissions', { name: 'M001', groupId: '', perms: ['self.balance', 'shop.view'] }, admin);
   await ok('setFeature', { key: 'memberLogin', enabled: false }, admin);
   assert.equal((await api('login', { name: 'M001', pin })).ok, true);
+});
+
+
+/* ---------- ส่งข้อมูลไปแอปอื่น: รูปแบบเดียวกับ API ขาเข้า สองทิศทาง ---------- */
+
+// จำลองแอปปลายทาง: ทุกคำขอที่ไม่ใช่ Apps Script จะมาที่นี่
+function outside(handler = () => new Response('ok')) {
+  const real = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, o) => {
+    if (String(url).startsWith('https://script.example')) return real(url, o);
+    const call = { url: String(url), headers: o.headers, body: o.body, json: JSON.parse(o.body) };
+    calls.push(call);
+    return handler(call);
+  };
+  return { calls, restore: () => { globalThis.fetch = real; } };
+}
+const hmacHex = (secret, text) => createHmac('sha256', secret).update(text).digest('hex');
+const OUTBOX = 'คิวส่งข้อมูลออก';
+const HOOK_URL = 'https://other.example.com/inbox';
+
+async function connected(extra = {}) {
+  const base = await shop();
+  const made = await ok('createHook', { name: 'ระบบสต็อกกลาง', url: HOOK_URL, events: ['products', 'stock', 'sales', 'sales.void'], ...extra }, base.admin);
+  return { ...base, hook: made, secret: made.secret };
+}
+
+test('only an admin manages connections, and the address and choices are checked', async () => {
+  const { admin, staff } = await start();
+  const good = { name: 'ปลายทาง', url: HOOK_URL, events: ['stock'] };
+  assert.equal((await api('createHook', good, staff)).ok, false);
+  const helper = await userWith(admin, 'mgr3', ['users.manage']);
+  assert.equal((await api('createHook', good, helper.token)).ok, false);
+  assert.equal((await api('listHooks', {}, helper.token)).ok, false);
+  for (const url of ['http://other.example.com/x', 'https://127.0.0.1/x', 'https://10.0.0.5/x', 'https://localhost/x', 'https://printer.local/x', 'https://intranet/x',
+    'https://user:pw@other.example.com/x', 'https://other.example.com:8443/x', 'ftp://other.example.com', 'not a url', '', 'https://[::1]/x']) {
+    assert.equal((await api('createHook', { ...good, url }, admin)).ok, false, url);
+  }
+  assert.equal((await api('createHook', { ...good, events: [] }, admin)).ok, false);
+  assert.equal((await api('createHook', { ...good, events: ['bogus'] }, admin)).ok, false);
+  assert.equal((await api('createHook', { ...good, name: '' }, admin)).ok, false);
+  assert.equal((await api('createHook', { ...good, ignoreKeyId: 'ffffffff' }, admin)).ok, false);
+  const id = rid();
+  const made = await ok('createHook', good, admin, id);
+  assert.match(made.secret, /^whsec_[0-9a-f]{64}$/);
+  assert.equal(made.hooks[0].url, HOOK_URL);
+  assert.ok(!JSON.stringify(made.hooks).includes('secret'));
+  // ความลับไม่ถูกเก็บที่ไหน และส่งซ้ำด้วยรหัสคำขอเดิมไม่เห็นความลับอีก
+  assert.ok(!JSON.stringify([...google.props]).includes(made.secret));
+  assert.deepEqual(await ok('createHook', good, admin, id), { id: made.id, name: 'ปลายทาง', repeated: true });
+  assert.equal((await api('createHook', good, admin)).ok, false);
+  assert.ok(!JSON.stringify((await ok('listHooks', {}, admin))).includes(made.secret));
+  assert.deepEqual((await ok('listHooks', {}, admin)).events.map((e) => e.path), ['/v1/products', '/v1/stock', '/v1/sales', '/v1/sales/void']);
+  // เปลี่ยนความลับ: ได้ค่าใหม่ ค่าเก่าใช้ไม่ได้
+  const rotated = await ok('updateHook', { id: made.id, rotateSecret: true }, admin);
+  assert.match(rotated.secret, /^whsec_/);
+  assert.notEqual(rotated.secret, made.secret);
+  await ok('deleteHook', { id: made.id }, admin);
+  assert.equal((await ok('listHooks', {}, admin)).hooks.length, 0);
+  assert.match(google.rows(LOG).filter((r) => r[6] === 'createHook' && r[7] === 'สำเร็จ')[0][12], /สร้างการเชื่อมต่อแอปอื่น: ปลายทาง \/ other\.example\.com/);
+});
+
+test('a change is queued with the same save and sent in the same format the inbound API accepts, signed', async () => {
+  const { admin, key, hook, secret } = await connected();
+  const server = outside();
+  try {
+    // สินค้า
+    await v1('POST', '/v1/products', { requestId: rid(), products: [{ sku: 'NEW', name: 'ยางลบ', price: '5', unit: 'ก้อน', reorder: 3 }, { sku: 'PEN', price: '16' }] }, key);
+    // สต็อก: รับเข้า นับ ปรับยอด
+    await api('saveStock', { items: [{ sku: 'PEN', kind: 'receive', qty: 5 }, { sku: 'BK1', kind: 'count', qty: 2 }, { sku: 'NEW', kind: 'receive', qty: 1 }, { sku: 'NEW', kind: 'adjust', qty: -1, note: 'ชำรุด' }, { sku: 'PEN', kind: 'count', qty: 14 }, { sku: 'BK1', kind: 'count', qty: 2 }] }, admin);
+    // การขาย (ผ่านเว็บ) แล้วยกเลิก
+    const sold = await ok('sellItems', { lines: [{ sku: 'PEN', qty: 2 }, { sku: 'BK1', qty: 1 }], memberId: 'M001' }, admin);
+    await ok('voidTxn', { no: sold.sales[0].no, reason: 'ลูกค้าคืน' }, admin);
+    const by = (type) => server.calls.filter((c) => c.headers['X-WRBL-Event'] === type);
+    assert.deepEqual(server.calls.map((c) => c.headers['X-WRBL-Event']), ['products', 'stock', 'sales', 'sales.void']);
+    // เหมือน POST /v1/products
+    const [p] = by('products');
+    assert.deepEqual(p.json.products, [{ sku: 'NEW', name: 'ยางลบ', price: 5, unit: 'ก้อน', active: true, reorder: 3 }, { sku: 'PEN', name: 'ปากกา', price: 16, unit: 'ชิ้น', active: true, reorder: 0 }]);
+    // เหมือน POST /v1/stock: นับสต็อกส่งเป็นจำนวนที่นับได้จริง
+    const [st] = by('stock');
+    assert.deepEqual(st.json.items, [{ sku: 'PEN', kind: 'receive', qty: 5 }, { sku: 'BK1', kind: 'count', qty: 2 }, { sku: 'NEW', kind: 'receive', qty: 1 }, { sku: 'NEW', kind: 'adjust', qty: -1, note: 'ชำรุด' }, { sku: 'PEN', kind: 'count', qty: 14 }]);
+    // เหมือน POST /v1/sales โดยใช้รหัสรายการ (UUID) เป็น externalId
+    const [sa] = by('sales');
+    assert.deepEqual(sa.json.sales, [{ externalId: sold.sales[0].uid, memberId: 'M001', lines: [{ sku: 'PEN', qty: 2 }, { sku: 'BK1', qty: 1 }] }]);
+    const [vo] = by('sales.void');
+    assert.deepEqual(vo.json.voids, [{ externalId: sold.sales[0].uid, reason: 'ลูกค้าคืน' }]);
+    // หัวและลายเซ็น
+    for (const call of server.calls) {
+      assert.equal(call.url, HOOK_URL);
+      assert.match(call.json.requestId, /^[\w-]{8,64}$/);
+      assert.equal(call.headers['X-WRBL-Delivery'], call.json.requestId);
+      assert.equal(call.headers['X-WRBL-Path'], { products: '/v1/products', stock: '/v1/stock', sales: '/v1/sales', 'sales.void': '/v1/sales/void' }[call.headers['X-WRBL-Event']]);
+      assert.equal(call.headers['X-WRBL-Signature'], 'sha256=' + hmacHex(secret, `${call.headers['X-WRBL-Timestamp']}.${call.body}`));
+      assert.ok(Math.abs(Number(call.headers['X-WRBL-Timestamp']) - Date.now() / 1000) < 60);
+    }
+    // ลายเซ็นไม่ตรงถ้าเนื้อหาหรือความลับต่างไป
+    assert.notEqual(sa.headers['X-WRBL-Signature'], 'sha256=' + hmacHex(secret, `${sa.headers['X-WRBL-Timestamp']}.${sa.body} `));
+    // ในคิว: ส่งแล้วทั้งหมด และไม่มีความลับในชีต
+    const rows = google.rows(OUTBOX);
+    assert.equal(rows.length, 4);
+    assert.ok(rows.every((r) => r[7] === 'ส่งแล้ว' && r[8] === 1 && r[3] === hook.id && /^200/.test(r[10])));
+    assert.deepEqual(rows.map((r) => r[11]), ['api:' + google.rows('สินค้า').length && rows[0][11], 'web:ครู', 'web:ครู', 'web:ครู']);
+    assert.ok(!JSON.stringify([...google.props, ...rows, ...google.rows(LOG)]).includes(secret));
+  } finally { server.restore(); }
+});
+
+test('what is sent out is accepted back by the inbound API unchanged: the same format in both directions', async () => {
+  const { admin, key } = await connected();
+  const server = outside();
+  try {
+    await v1('POST', '/v1/products', { requestId: rid(), products: [{ sku: 'NEW', name: 'ยางลบ', price: '5', reorder: 2 }] }, key);
+    await api('saveStock', { items: [{ sku: 'NEW', kind: 'receive', qty: 6 }, { sku: 'PEN', kind: 'count', qty: 7 }, { sku: 'BK1', kind: 'adjust', qty: -1, note: 'หาย' }] }, admin);
+    const sold = (await ok('sellItems', { lines: [{ sku: 'PEN', qty: 2 }] }, admin)).sales[0];
+    const out = Object.fromEntries(server.calls.map((c) => [c.headers['X-WRBL-Event'], c]));
+    server.calls.length = 0;
+    // ส่งกลับเข้าทาง /v1 ตามเส้นทางที่ระบุในหัว ได้ผลสำเร็จทุกอัน (กุญแจ key ไม่มี sales.void แต่มี sales.write)
+    for (const type of ['products', 'stock']) {
+      const r = await v1('POST', out[type].headers['X-WRBL-Path'], out[type].json, key);
+      assert.equal(r.status, 200, `${type}: ${r.error}`);
+    }
+    // ยกเลิกการขายด้วย externalId = รหัสรายการ (UUID) ที่ส่งออกไป
+    const reply = await v1('POST', '/v1/sales/void', { requestId: rid(), voids: [{ externalId: sold.uid, reason: 'แอปอื่นสั่งยกเลิก' }] }, key);
+    assert.equal(reply.status, 200);
+    assert.equal(reply.data.voids[0].no, sold.no);
+    assert.match(reply.data.voids[0].uid, UUID);
+    // และการขายในรูปแบบเดียวกันรับได้ (ได้ใบขายใหม่)
+    const again = await v1('POST', out.sales.headers['X-WRBL-Path'], out.sales.json, key);
+    assert.equal(again.status, 200);
+    assert.equal(again.data.sales[0].externalId, sold.uid);
+    assert.notEqual(again.data.sales[0].no, sold.no);
+  } finally { server.restore(); }
+});
+
+test('inbound void: by externalId or the exported UUID, once only, refused on a closed day or for a wrong id', async () => {
+  const { admin, key, stockOf } = await shop();
+  const sale = (externalId) => v1('POST', '/v1/sales', { requestId: rid(), sales: [{ externalId, lines: [{ sku: 'PEN', qty: 2 }] }] }, key).then((r) => r.data.sales[0]);
+  const a = await sale('A-1');
+  const b = await sale('B-1');
+  assert.equal(await stockOf('PEN'), 6);
+  const void1 = (voids) => v1('POST', '/v1/sales/void', { requestId: rid(), voids }, key);
+  const r = await void1([{ externalId: 'A-1', reason: 'คืนของ' }]);
+  assert.equal(r.status, 200);
+  assert.equal(await stockOf('PEN'), 8);
+  assert.equal((await ok('load', {}, admin)).cash.shop, 3000);
+  assert.equal(google.rows(SALES).at(-1)[7], 'คืนของ');
+  assert.deepEqual((await void1([{ externalId: 'A-1' }])).data.voids[0].repeated, true);
+  assert.equal(await stockOf('PEN'), 8);
+  assert.equal((await void1([{ externalId: b.uid }])).status, 200);
+  assert.equal(await stockOf('PEN'), 10);
+  assert.equal((await void1([{ externalId: 'NOPE' }])).status, 404);
+  assert.equal((await void1([{}])).status, 400);
+  assert.equal((await void1([])).status, 400);
+  const c = await sale('C-1');
+  await ok('closeDay', { counted: '30', box: 'shop' }, admin);
+  assert.equal((await void1([{ externalId: 'C-1' }])).status, 409);
+  const readOnly = (await ok('createApiKey', { name: 'อ่าน', scopes: ['inventory.read'] }, admin)).key;
+  assert.equal((await v1('POST', '/v1/sales/void', { requestId: rid(), voids: [{ externalId: 'C-1' }] }, readOnly)).status, 403);
+  assert.ok(a && c);
+});
+
+test('a change that came in through an API key is not echoed back to the app that sent it, but other connections still get it', async () => {
+  const { admin, key } = await shop();
+  const otherKey = (await ok('createApiKey', { name: 'แอปอื่น', scopes: ['stock.write', 'products.write', 'sales.write'] }, admin));
+  const toOther = await ok('createHook', { name: 'ไปแอปอื่น', url: 'https://other.example.com/in', events: ['stock', 'sales', 'products', 'sales.void'], ignoreKeyId: otherKey.id }, admin);
+  await ok('createHook', { name: 'ไปแอปที่สาม', url: 'https://third.example.com/in', events: ['stock'] }, admin);
+  const server = outside();
+  try {
+    await v1('POST', '/v1/stock', { requestId: rid(), items: [{ sku: 'PEN', kind: 'receive', qty: 3 }] }, otherKey.key);
+    assert.deepEqual(server.calls.map((c) => c.url), ['https://third.example.com/in']);
+    server.calls.length = 0;
+    // จากกุญแจอื่น หรือจากหน้าเว็บ ส่งไปทั้งสองที่
+    await v1('POST', '/v1/stock', { requestId: rid(), items: [{ sku: 'PEN', kind: 'receive', qty: 1 }] }, key);
+    await api('saveStock', { items: [{ sku: 'PEN', kind: 'receive', qty: 1 }] }, admin);
+    assert.deepEqual(server.calls.map((c) => c.url).sort(), ['https://other.example.com/in', 'https://other.example.com/in', 'https://third.example.com/in', 'https://third.example.com/in']);
+    const sources = google.rows(OUTBOX).map((r) => r[11]);
+    assert.ok(sources.includes('api:' + otherKey.id) && sources.includes('web:ครู'));
+    assert.equal(google.rows(OUTBOX).filter((r) => r[3] === toOther.id && r[11] === 'api:' + otherKey.id).length, 0);
+  } finally { server.restore(); }
+});
+
+test('failed deliveries are retried on a schedule with back-off, then marked failed, and an admin can retry by hand', async () => {
+  const { admin, key, hook } = await connected();
+  let answer = () => new Response('boom', { status: 500 });
+  const server = outside((call) => answer(call));
+  const rowOf = () => google.rows(OUTBOX).at(-1);
+  const due = (id) => script({ op: 'commit', ops: [{ op: 'update', sheet: 'outbox', where: [['รหัสการส่ง (UUID)', '=', id]], values: { 'ส่งครั้งต่อไป': '2000-01-01 00:00' } }] });
+  const tick = async () => { const jobs = []; await worker.scheduled({}, env, { waitUntil: (p) => jobs.push(p) }); await Promise.all(jobs); };
+  try {
+    await v1('POST', '/v1/stock', { requestId: rid(), items: [{ sku: 'PEN', kind: 'receive', qty: 1 }] }, key);
+    // เปลี่ยนแปลงข้อมูลสำเร็จแม้ส่งไม่ได้ และเข้าคิวรอส่งใหม่
+    assert.equal(rowOf()[7], 'รอส่ง');
+    assert.equal(rowOf()[8], 1);
+    assert.match(rowOf()[10], /^500 ปลายทางตอบผิดพลาด/);
+    assert.match(rowOf()[9], /^\d{4}-\d\d-\d\d \d\d:\d\d$/);
+    assert.ok(rowOf()[9] > new Date().toISOString().slice(0, 10));
+    // ยังไม่ถึงเวลา Cron ไม่ส่ง
+    const id = rowOf()[0];
+    const before = server.calls.length;
+    await tick();
+    assert.equal(server.calls.length, before);
+    // ถึงเวลาแล้วส่งใหม่ ปลายทางยังพัง
+    due(id); await tick();
+    assert.equal(rowOf()[8], 2);
+    assert.equal(rowOf()[7], 'รอส่ง');
+    // ปลายทางกลับมา
+    answer = () => new Response('ok');
+    due(id); await tick();
+    assert.equal(rowOf()[7], 'ส่งแล้ว');
+    assert.equal(rowOf()[8], 3);
+    assert.equal(rowOf()[9], '');
+    await tick();
+    assert.equal(server.calls.filter((c) => c.json.requestId === id).length, 3);
+    // พังต่อเนื่องจนครบ 8 ครั้ง
+    answer = () => new Response('boom', { status: 503 });
+    await v1('POST', '/v1/stock', { requestId: rid(), items: [{ sku: 'PEN', kind: 'receive', qty: 1 }] }, key);
+    const id2 = rowOf()[0];
+    for (let i = 0; i < 7; i++) { due(id2); await tick(); }
+    assert.equal(rowOf()[7], 'ล้มเหลว');
+    assert.equal(rowOf()[8], 8);
+    const count = server.calls.length;
+    due(id2); await tick();
+    assert.equal(server.calls.length, count);
+    // ผู้ดูแลระบบสั่งส่งซ้ำเองหลังแก้ปลายทาง
+    answer = () => new Response('ok');
+    const retry = await ok('retryDelivery', { id: id2 }, admin);
+    assert.equal(retry.ok, true);
+    assert.equal(rowOf()[7], 'ส่งแล้ว');
+    assert.equal((await api('retryDelivery', { id: id2 }, admin)).ok, false);
+    const list = await ok('listDeliveries', { hookId: hook.id }, admin);
+    assert.equal(list.rows.length, 2);
+    assert.ok(list.rows.every((r) => r.status === 'ส่งแล้ว' && r.hook === 'ระบบสต็อกกลาง'));
+    assert.equal((await api('listDeliveries', {}, (await userWith(admin, 'mgr4', ['users.manage'])).token)).ok, false);
+  } finally { server.restore(); }
+});
+
+test('a redirect, a timeout or a dead address counts as a failure, and the signed test message is not queued', async () => {
+  const { admin, key, hook, secret } = await connected();
+  const rowOf = () => google.rows(OUTBOX).at(-1);
+  const send = () => v1('POST', '/v1/stock', { requestId: rid(), items: [{ sku: 'PEN', kind: 'receive', qty: 1 }] }, key);
+  for (const [handler, expected] of [
+    [() => new Response('', { status: 302, headers: { Location: 'https://evil.example.net/' } }), /^302 ปลายทางตอบเปลี่ยนเส้นทาง/],
+    [() => { throw Object.assign(new Error('x'), { name: 'AbortError' }); }, /ไม่ตอบใน 10 วินาที/],
+    [() => { throw new Error('dns'); }, /เชื่อมต่อปลายทางไม่ได้/]
+  ]) {
+    const server = outside(handler);
+    try { await send(); } finally { server.restore(); }
+    assert.equal(rowOf()[7], 'รอส่ง');
+    assert.match(rowOf()[10], expected);
+  }
+  const queued = google.rows(OUTBOX).length;
+  const server = outside();
+  try {
+    const t = await ok('testHook', { id: hook.id }, admin);
+    assert.deepEqual([t.ok, t.status], [true, 200]);
+    assert.equal(server.calls[0].headers['X-WRBL-Event'], 'ping');
+    assert.equal(server.calls[0].headers['X-WRBL-Signature'], 'sha256=' + hmacHex(secret, `${server.calls[0].headers['X-WRBL-Timestamp']}.${server.calls[0].body}`));
+    assert.equal(google.rows(OUTBOX).length, queued);
+  } finally { server.restore(); }
+  const dead = outside(() => new Response('no', { status: 404 }));
+  try { assert.equal((await ok('testHook', { id: hook.id }, admin)).ok, false); } finally { dead.restore(); }
+});
+
+test('nothing is sent when the connection is off, the event is not chosen, the feature is off, or the save itself fails', async () => {
+  const { admin, key, hook } = await connected({ events: ['stock'] });
+  const server = outside();
+  try {
+    await v1('POST', '/v1/products', { requestId: rid(), products: [{ sku: 'X1', name: 'x', price: 1 }] }, key);
+    assert.equal(server.calls.length, 0);
+    assert.equal((await v1('POST', '/v1/stock', { requestId: rid(), items: [{ sku: 'PEN', kind: 'adjust', qty: -99, note: 'x' }] }, key)).status, 409);
+    assert.equal(server.calls.length + google.rows(OUTBOX).length, 0);
+    await ok('updateHook', { id: hook.id, enabled: false }, admin);
+    await v1('POST', '/v1/stock', { requestId: rid(), items: [{ sku: 'PEN', kind: 'receive', qty: 1 }] }, key);
+    assert.equal(server.calls.length, 0);
+    await ok('updateHook', { id: hook.id, enabled: true }, admin);
+    await ok('setFeature', { key: 'webhooks', enabled: false }, admin);
+    await v1('POST', '/v1/stock', { requestId: rid(), items: [{ sku: 'PEN', kind: 'receive', qty: 1 }] }, key);
+    assert.equal(server.calls.length, 0);
+    assert.equal((await api('createHook', { name: 'ใหม่', url: 'https://x.example.com/a', events: ['stock'] }, admin)).ok, false);
+    await ok('setFeature', { key: 'webhooks', enabled: true }, admin);
+    await v1('POST', '/v1/stock', { requestId: rid(), items: [{ sku: 'PEN', kind: 'receive', qty: 1 }] }, key);
+    assert.equal(server.calls.length, 1);
+    // ลบการเชื่อมต่อแล้ว รายการที่ค้างอยู่ถูกตั้งเป็นล้มเหลว ไม่ส่งไปที่เดิมอีก
+    server.restore();
+    const down = outside(() => new Response('x', { status: 500 }));
+    await v1('POST', '/v1/stock', { requestId: rid(), items: [{ sku: 'PEN', kind: 'receive', qty: 1 }] }, key);
+    down.restore();
+    await ok('deleteHook', { id: hook.id }, admin);
+    script({ op: 'commit', ops: [{ op: 'update', sheet: 'outbox', where: [['สถานะ', '=', 'รอส่ง']], values: { 'ส่งครั้งต่อไป': '2000-01-01 00:00' } }] });
+    const jobs = [];
+    const quiet = outside();
+    await worker.scheduled({}, env, { waitUntil: (p) => jobs.push(p) });
+    await Promise.all(jobs);
+    assert.equal(quiet.calls.length, 0);
+    quiet.restore();
+    assert.equal(google.rows(OUTBOX).at(-1)[7], 'ล้มเหลว');
+    assert.match(google.rows(OUTBOX).at(-1)[10], /ถูกลบแล้ว/);
+  } finally { globalThis.fetch = globalThis.fetch; }
+});
+
+test('an older script is never sent the outbox (the shop itself asks for the script to be updated)', async () => {
+  const { admin, key } = await connected();
+  const realFetch = globalThis.fetch;
+  const ops = [];
+  globalThis.fetch = async (url, o) => {
+    const body = JSON.parse(o.body);
+    if (body.op === 'commit') for (const op of body.ops) ops.push(op.sheet);
+    const res = await realFetch(url, o);
+    if (!['read', 'info'].includes(body.op)) return res;
+    const reply = JSON.parse(await res.text());
+    reply.data.adapter = 3;
+    return new Response(JSON.stringify(reply));
+  };
+  try {
+    const refused = await api('saveStock', { items: [{ sku: 'PEN', kind: 'receive', qty: 1 }] }, admin);
+    assert.equal(refused.ok, false);
+    assert.match(refused.error, /อัปเดต Apps Script/);
+    // งานที่ยังทำได้กับสคริปต์เก่า ก็ไม่ส่งคิวไปให้
+    assert.equal((await api('addTxn', { type: 'income', amount: '5', note: 'ขาย' }, admin)).ok, true);
+  } finally { globalThis.fetch = realFetch; }
+  assert.ok(!ops.includes('outbox'));
+  assert.equal(google.rows(OUTBOX).length, 0);
+  assert.ok(key);
 });

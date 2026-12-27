@@ -677,6 +677,7 @@
     openDialog(state.user.name, h('p', {}, role),
       can('log.view') && h('button', { onclick: showLog }, 'บันทึกการใช้งาน'),
       state.user.role === 'admin' && on('api') && h('button', { onclick: () => showApiKeys() }, 'กุญแจ API'),
+      state.user.role === 'admin' && on('webhooks') && h('button', { onclick: () => showHooks() }, 'เชื่อมต่อแอปอื่น'),
       state.user.role === 'admin' && h('button', { onclick: () => showFeatures() }, 'เปิด-ปิดฟีเจอร์'),
       (can('self.pin') || state.user.mustChange) && h('button', { onclick: () => showChangePin(false) }, 'เปลี่ยน PIN'),
       h('button', { onclick: async () => {
@@ -685,6 +686,77 @@
         $('dialog').close();
         showLogin();
       } }, 'ออกจากระบบ'));
+  }
+
+  /* ---------- เชื่อมต่อแอปอื่น: ส่งข้อมูลออกในรูปแบบเดียวกับ API ขาเข้า (เฉพาะผู้ดูแลระบบ) ---------- */
+
+  async function showHooks() {
+    const body = h('div', {}, skeleton(4));
+    openDialogWith({ back: 'กลับ', onBack: showAccount }, 'เชื่อมต่อแอปอื่น', body);
+    try {
+      const [{ hooks, events }, { keys }] = await Promise.all([call('listHooks'), call('listApiKeys')]);
+      const name = h('input', { id: 'hook-name', maxLength: 40, placeholder: 'เช่น ระบบสต็อกกลาง' });
+      const url = h('input', { id: 'hook-url', inputMode: 'url', autocomplete: 'off', placeholder: 'https://แอปของคุณ.example.com/รับข้อมูล' });
+      const boxes = permBoxes(events.map((e) => ({ key: e.key, label: `${e.label} (เหมือน POST ${e.path})`, area: 'ข้อมูลที่ส่งออก' })), events.map((e) => e.key));
+      const ignore = h('select', { id: 'hook-ignore' }, h('option', { value: '' }, 'ไม่เลือก'), keys.map((k) => h('option', { value: k.id }, k.name)));
+      const label = (key) => (events.find((e) => e.key === key) || {}).label || key;
+      body.replaceChildren(
+        h('p', { className: 'hint' }, 'เมื่อสินค้า สต็อก หรือการขายเปลี่ยน ระบบส่งไปยังแอปปลายทางโดยอัตโนมัติ ในรูปแบบเดียวกับที่ API ขาเข้ารับ ส่งไม่สำเร็จจะลองใหม่เอง ส่วนการส่งเข้ามาใช้กุญแจ API ตามเดิม'),
+        hooks.length ? h('ul', { className: 'list' }, hooks.map((k) => h('li', {}, h('button', { className: 'row', onclick: () => showHookEdit(k, events, keys) },
+          h('span', {}, h('b', {}, k.name), h('small', {}, new URL(k.url).hostname), h('small', {}, k.events.map(label).join(', '))),
+          h('span', { className: k.enabled ? 'hint' : 'error' }, k.enabled ? 'เปิด' : 'ปิดอยู่')))))
+          : emptyState('ยังไม่มีการเชื่อมต่อ'),
+        h('details', {}, h('summary', {}, 'เพิ่มการเชื่อมต่อใหม่'),
+          form([field('ชื่อ', name), field('ที่อยู่ปลายทาง (https)', url), h('h3', {}, 'ส่งอะไรไปบ้าง'), boxes.el,
+            field('ไม่ส่งกลับให้กุญแจ API ดอกนี้ (กันส่งวนกลับไปหาแอปที่ส่งเข้ามา)', ignore)], 'สร้างการเชื่อมต่อ', async () => {
+            const made = await call('createHook', { name: name.value, url: url.value, events: boxes.get(), ignoreKeyId: ignore.value });
+            if (made.repeated) { toast('สร้างไปแล้ว ถ้าไม่ได้คัดลอกความลับไว้ ให้เปลี่ยนความลับใหม่'); showHooks(); } else showHookSecret(made.name, made.secret);
+          })));
+    } catch (err) { body.replaceChildren(retryBox(err.message, showHooks)); }
+  }
+
+  function showHookSecret(name, secret) {
+    openDialogWith({ back: 'เสร็จแล้ว', onBack: showHooks }, `ความลับของ "${name}"`,
+      h('p', { className: 'error' }, 'คัดลอกความลับนี้ตอนนี้ จะไม่แสดงอีก (ถ้าทำหาย เปลี่ยนความลับใหม่ได้)'),
+      h('p', { className: 'pinline' }, secret), copyButton(secret),
+      h('p', { className: 'hint' }, 'ปลายทางตรวจว่าข้อมูลมาจากระบบนี้จริง โดยคำนวณ HMAC-SHA256 ของข้อความ "<เวลา>.<เนื้อหา>" ด้วยความลับนี้ แล้วเทียบกับหัว X-WRBL-Signature (ขึ้นต้น sha256=) เวลาอยู่ในหัว X-WRBL-Timestamp'));
+  }
+
+  function showHookEdit(k, events, keys) {
+    const error = h('p', { className: 'error', role: 'alert' });
+    const name = h('input', { id: 'hook-edit-name', maxLength: 40, value: k.name });
+    const url = h('input', { id: 'hook-edit-url', inputMode: 'url', autocomplete: 'off', value: k.url });
+    const boxes = permBoxes(events.map((e) => ({ key: e.key, label: `${e.label} (เหมือน POST ${e.path})`, area: 'ข้อมูลที่ส่งออก' })), k.events);
+    const ignore = h('select', { id: 'hook-edit-ignore' }, h('option', { value: '' }, 'ไม่เลือก'), keys.map((x) => h('option', { value: x.id }, x.name)));
+    ignore.value = k.ignoreKeyId || '';
+    const result = h('p', { 'aria-live': 'polite' });
+    const history = h('div', {}, skeleton(2));
+    const act = (button, work) => busy(button, error, work);
+    const loadHistory = async () => {
+      try {
+        const { rows } = await call('listDeliveries', { hookId: k.id, limit: 15 });
+        history.replaceChildren(rows.length ? h('ul', { className: 'list' }, rows.map((r) => h('li', { className: 'row' },
+          h('span', {}, h('b', {}, r.type), h('small', {}, `${thaiDate(r.date)} ${r.time} · ส่ง ${r.attempts} ครั้ง · ${r.result || '-'}`)),
+          r.status === 'ส่งแล้ว' ? h('span', { className: 'hint' }, 'ส่งแล้ว')
+            : h('button', { className: 'link', onclick: (e) => act(e.currentTarget, async () => { const out = await call('retryDelivery', { id: r.id }); toast(out.ok ? 'ส่งสำเร็จ' : 'ยังส่งไม่สำเร็จ'); await loadHistory(); }) }, r.status === 'ล้มเหลว' ? 'ล้มเหลว ส่งซ้ำ' : 'รอส่ง ส่งเลย')))) : h('p', { className: 'hint' }, 'ยังไม่เคยส่ง'));
+      } catch (err) { history.replaceChildren(retryBox(err.message, loadHistory)); }
+    };
+    openDialogWith({ back: 'กลับ', onBack: showHooks }, k.name,
+      form([field('ชื่อ', name), field('ที่อยู่ปลายทาง (https)', url), h('h3', {}, 'ส่งอะไรไปบ้าง'), boxes.el, field('ไม่ส่งกลับให้กุญแจ API ดอกนี้', ignore)], 'บันทึก', async () => {
+        await call('updateHook', { id: k.id, name: name.value, url: url.value, events: boxes.get(), ignoreKeyId: ignore.value });
+        toast('บันทึกแล้ว');
+        showHooks();
+      }),
+      h('button', { onclick: (e) => act(e.currentTarget, async () => {
+        const r = await call('testHook', { id: k.id });
+        result.className = r.ok ? 'total' : 'error';
+        result.textContent = r.ok ? `ส่งทดสอบสำเร็จ (${r.status}) ใช้เวลา ${r.ms} มิลลิวินาที` : `ส่งทดสอบไม่สำเร็จ: ${r.message}`;
+      }) }, 'ส่งข้อความทดสอบ'), result,
+      h('button', { onclick: (e) => act(e.currentTarget, async () => { await call('updateHook', { id: k.id, enabled: !k.enabled }); toast(k.enabled ? 'ปิดแล้ว' : 'เปิดแล้ว'); showHooks(); }) }, k.enabled ? 'ปิดการเชื่อมต่อนี้ชั่วคราว' : 'เปิดการเชื่อมต่อนี้อีกครั้ง'),
+      confirmButton('เปลี่ยนความลับ', async () => { const r = await call('updateHook', { id: k.id, rotateSecret: true }); showHookSecret(r.name, r.secret); }, error),
+      confirmButton('ลบการเชื่อมต่อนี้', async () => { await call('deleteHook', { id: k.id }); toast('ลบแล้ว'); showHooks(); }, error), error,
+      h('h3', {}, 'ประวัติการส่งล่าสุด'), history);
+    loadHistory();
   }
 
   /* ---------- เปิด-ปิดฟีเจอร์ (เฉพาะผู้ดูแลระบบ) ---------- */
