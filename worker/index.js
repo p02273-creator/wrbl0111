@@ -4,6 +4,8 @@
  * ค่าลับที่ต้องตั้งใน Cloudflare: APPS_SCRIPT_URL และ API_SECRET
  */
 
+import { SCHEMA, schemaHash } from './schema.js';
+
 const TZ = 'Asia/Bangkok';
 const SESSION_SECONDS = 6 * 60 * 60;
 const MAX_FAILS = 5;       // ต่อชื่อผู้ใช้ต่อเครื่อง (IP)
@@ -156,12 +158,18 @@ async function writeLog(env, entry) {
 }
 
 async function activityLog(data, { env }) {
-  const { total, rows } = await store(env, { op: 'logTail', limit: Math.min(Number(data.limit) || 100, 300) });
+  const limit = Math.min(Number(data.limit) || 100, 300);
+  let total, rows;
+  if (adapterVersion >= 4) {
+    const found = await store(env, { op: 'query', sheet: 'activity', order: 'desc', limit });
+    total = found.total;
+    rows = found.rows.map((r) => r.cells);
+  } else ({ total, rows } = await store(env, { op: 'logTail', limit }));
   const keys = ['id', 'date', 'time', 'user', 'role', 'ip', 'action', 'outcome', 'detail', 'requestId', 'txnUid'];
   return { total, rows: rows.map((r) => Object.fromEntries(keys.map((k, i) => [k, r[i]]))) };
 }
 
-function verifyLog(data, { env }) { return store(env, { op: 'verifyLog' }); }
+function verifyLog(data, { env }) { return store(env, adapterVersion >= 4 ? { op: 'verify', sheet: 'activity' } : { op: 'verifyLog' }); }
 
 function fail(message, code) {
   throw Object.assign(new Error(message), { userMessage: message, code });
@@ -260,7 +268,16 @@ async function store(env, body) {
 }
 
 async function readDb(env, extra = {}) {
-  const raw = await store(env, { op: 'read', ...extra });
+  let raw = await store(env, { op: 'read', ...extra });
+  // Apps Script ยังไม่ได้แผนผังแผ่นงานล่าสุด (เพิ่มแผ่นหรือคอลัมน์ใหม่ใน worker/schema.js) ส่งให้สร้างให้ แล้วอ่านใหม่
+  // ผลการนับรหัสผิดและการตรวจคำขอซ้ำใช้ของการอ่านครั้งแรก เพื่อไม่ให้นับซ้ำ
+  const wanted = await schemaHash();
+  if (Number(raw.adapter || 0) >= 4 && raw.schemaHash !== wanted) {
+    const done = await store(env, { op: 'migrate', hash: wanted, sheets: SCHEMA });
+    if (done.warnings && done.warnings.length) console.error('schema warnings: ' + done.warnings.join(' | '));
+    const again = await store(env, { op: 'read' });
+    raw = { ...again, locked: raw.locked, done: raw.done, revoked: raw.revoked };
+  }
   const txns = raw.txns.filter((r) => r[0]).map((r) => ({
     no: String(r[0]), date: String(r[1]), time: String(r[2]), label: String(r[3]), memberId: String(r[4]),
     name: String(r[5]), amount: satang(r[6]), note: String(r[7]), by: String(r[8]), cash: satang(r[9]),

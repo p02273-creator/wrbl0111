@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { createHmac, randomUUID } from 'node:crypto';
 import vm from 'node:vm';
 import worker from '../worker/index.js';
+import { SCHEMA, schemaHash } from '../worker/schema.js';
 
 const source = readFileSync(new URL('../apps-script/Code.gs', import.meta.url), 'utf8');
 const env = { APPS_SCRIPT_URL: 'https://script.example/exec' };
@@ -552,4 +553,145 @@ test('the log sheet is created on its own if setup was not run again', async () 
   assert.equal(google.rows(LOG).length, 1);
   assert.equal(google.rows(LOG)[0][6], 'addTxn');
   assert.equal((await ok('verifyLog', {}, (await ok('login', { name: 'ครู', pin: '482913' })).token)).ok, true);
+});
+
+
+// เรียก Apps Script ตรง ๆ เหมือนที่ Worker เรียก
+const script = (body) => JSON.parse(google.context.doPost({ postData: { contents: JSON.stringify({ ...body, secret: env.API_SECRET }) } }));
+const NOTES = { name: 'บันทึกย่อย', head: ['รหัส', 'เรื่อง', 'จำนวน'], numeric: [3] };
+
+test('the Worker defines the sheets and the script follows without a code change', async () => {
+  const { admin } = await start();
+  assert.equal(google.props.get('schemaHash'), await schemaHash());
+  const before = await schemaHash();
+  SCHEMA.notes = { ...NOTES };
+  SCHEMA.members.head.push('อีเมลผู้ปกครอง');
+  try {
+    assert.notEqual(await schemaHash(), before);
+    await ok('load', {}, admin);
+    assert.equal(google.props.get('schemaHash'), await schemaHash());
+    assert.deepEqual(google.sheets.get('บันทึกย่อย').cells[0], NOTES.head);
+    assert.equal(google.sheets.get('สมาชิก').cells[0][5], 'อีเมลผู้ปกครอง');
+    assert.ok(google.props.get('schema:notes'));
+    assert.equal(script({ op: 'info' }).data.adapter, 4);
+    // ใช้แผ่นใหม่ได้ทันที
+    assert.equal(script({ op: 'commit', ops: [{ op: 'append', sheet: 'notes', rows: [['n1', 'ซื้อปากกา', 20]] }] }).ok, true);
+    assert.equal(script({ op: 'query', sheet: 'notes' }).data.total, 1);
+    // อ่านเสร็จแล้วไม่ส่งแผนผังซ้ำ
+    let sent = 0;
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url, o) => { if (JSON.parse(o.body).op === 'migrate') sent++; return realFetch(url, o); };
+    await ok('load', {}, admin);
+    globalThis.fetch = realFetch;
+    assert.equal(sent, 0);
+  } finally {
+    delete SCHEMA.notes;
+    SCHEMA.members.head.pop();
+  }
+});
+
+test('the script only accepts safe schema changes', async () => {
+  await start();
+  const key = (k, def) => script({ op: 'migrate', sheets: { [k]: def } });
+  assert.deepEqual(key('notes', NOTES).data.changed, ['notes']);
+  assert.deepEqual(key('notes', NOTES).data.changed, []);
+  const grown = key('notes', { ...NOTES, head: [...NOTES.head, 'ผู้บันทึก'] });
+  assert.deepEqual(grown.data.changed, ['notes']);
+  assert.equal(google.sheets.get('บันทึกย่อย').cells[0][3], 'ผู้บันทึก');
+  // เปลี่ยนหรือสลับคอลัมน์เดิม ถูกข้าม
+  assert.match(key('notes', { ...NOTES, head: ['รหัส', 'จำนวน', 'เรื่อง'] }).data.warnings[0], /ข้ามไป/);
+  assert.match(key('txns', { ...SCHEMA.txns, appendOnly: false }).data.warnings[0], /ข้ามไป/);
+  assert.match(key('other', { ...NOTES }).data.warnings[0], /ซ้ำ/);
+  assert.equal(script({ op: 'migrate', sheets: { 'bad key': NOTES } }).ok, false);
+  assert.equal(script({ op: 'migrate', sheets: { x: { ...NOTES, name: 'a/b' } } }).ok, false);
+  assert.equal(script({ op: 'migrate', sheets: { y: { ...NOTES, name: 'ใหม่', head: ['a', 'a'] } } }).ok, false);
+});
+
+test('queries filter, sort and limit by header name or column number', async () => {
+  const { txn } = await start();
+  await txn('deposit', '10'); await txn('deposit', '60'); await txn('withdraw', '5'); await txn('deposit', '100');
+  const q = (body) => script({ op: 'query', sheet: 'txns', ...body });
+  assert.equal(q({ where: [['ประเภท', '=', 'ฝากเงิน']] }).data.total, 3);
+  assert.equal(q({ where: [['ประเภท', '!=', 'ฝากเงิน']] }).data.total, 1);
+  assert.equal(q({ where: [['จำนวนเงิน', '>=', 60]] }).data.total, 2);
+  assert.equal(q({ where: [['จำนวนเงิน', '<', 20], [4, '=', 'ฝากเงิน']] }).data.total, 1);
+  assert.equal(q({ where: [['ประเภท', 'in', ['ถอนเงิน', 'ฝากเงิน']]] }).data.total, 4);
+  assert.equal(q({ where: [['เลขที่', 'prefix', '2569-000']] }).data.total, 4);
+  const top = q({ order: 'desc', limit: 2 }).data;
+  assert.deepEqual(top.rows.map((r) => r.row), [5, 4]);
+  assert.equal(top.total, 4);
+  assert.equal(top.head[6], 'จำนวนเงิน');
+  assert.equal(q({ where: [['ไม่มีคอลัมน์นี้', '=', 1]] }).ok, false);
+  assert.equal(q({ where: [['ประเภท', 'like', 'x']] }).ok, false);
+  assert.equal(script({ op: 'query', sheet: 'nothere' }).ok, false);
+  // อ่านพร้อมกันกับการอ่านปกติ
+  const read = script({ op: 'read', extra: { big: { sheet: 'txns', where: [['จำนวนเงิน', '>', 50]] } }, props: { users: 'user:' } });
+  assert.equal(read.data.extra.big.total, 2);
+  assert.equal(read.data.props.users.length, 2);
+  assert.ok(!JSON.stringify(read.data.props).includes(env.API_SECRET));
+  assert.equal(script({ op: 'read', props: { all: 'a' } }).data.props.all.length, 0);
+});
+
+test('updates hit exactly one row, and money entries can never be changed', async () => {
+  const { txn } = await start();
+  await txn('deposit', '10');
+  script({ op: 'migrate', sheets: { notes: NOTES } });
+  const notes = () => google.rows('บันทึกย่อย');
+  assert.equal(script({ op: 'commit', ops: [{ op: 'append', sheet: 'notes', rows: [['n1', 'ก', 1], ['n2', 'ข', 2], ['n3', 'ข', 3]] }] }).ok, true);
+  const up = (where, values) => script({ op: 'commit', ops: [{ op: 'update', sheet: 'notes', where, values }] });
+  assert.equal(up([['รหัส', '=', 'n2']], { จำนวน: 20, เรื่อง: 'แก้แล้ว' }).ok, true);
+  assert.deepEqual(notes()[1], ['n2', 'แก้แล้ว', 20]);
+  assert.equal(up([['เรื่อง', '=', 'ข']], { จำนวน: 30 }).ok, true);
+  assert.equal(notes()[2][2], 30);
+  assert.equal(up([['รหัส', '=', 'n9']], { จำนวน: 1 }).ok, false);
+  assert.equal(up([['รหัส', '>=', 'n1']], { จำนวน: 1 }).ok, false);
+  assert.equal(up([['รหัส', '=', 'n1']], { ไม่มี: 1 }).ok, false);
+  // ทั้งชุดสำเร็จหรือไม่ก็ไม่เขียนอะไรเลย
+  const bad = script({ op: 'commit', ops: [{ op: 'append', sheet: 'notes', rows: [['n4', 'ค', 4]] }, { op: 'update', sheet: 'notes', where: [['รหัส', '=', 'n9']], values: { จำนวน: 1 } }] });
+  assert.equal(bad.ok, false);
+  assert.equal(notes().length, 3);
+  // รายการเงิน บันทึก และแผ่นที่มีลายเซ็น แก้ไม่ได้ไม่ว่าทางใด
+  for (const op of [
+    { op: 'update', sheet: 'txns', where: [['เลขที่', '=', '2569-0001']], values: { จำนวนเงิน: 1 } },
+    { op: 'set', sheet: 'txns', row: 2, col: 7, values: [1] },
+    { op: 'update', sheet: 'activity', where: [], values: { ผลลัพธ์: 'x' } },
+    { op: 'set', sheet: 'audit', row: 2, col: 1, values: ['x'] }
+  ]) assert.equal(script({ op: 'commit', ops: [op] }).ok, false, JSON.stringify(op).slice(0, 40));
+  assert.equal(google.rows('รายการเงิน')[0][6], 10);
+});
+
+test('secrets and system settings cannot be changed through the generic commands', async () => {
+  await start();
+  for (const op of [
+    { op: 'setProp', key: 'apiSecret', value: 'x' }, { op: 'setProp', key: 'sheetId', value: 'x' }, { op: 'setProp', key: 'schemaHash', value: 'x' },
+    { op: 'setProp', key: 'setupCode', value: 'x' }, { op: 'setProp', key: 'schema:txns', value: '{}' },
+    { op: 'delProp', key: 'apiSecret' }, { op: 'delProp', key: 'schema:txns' }
+  ]) assert.equal(script({ op: 'commit', ops: [op] }).ok, false, op.key);
+  assert.equal(script({ op: 'commit', ops: [{ op: 'append', sheet: 'notexist', rows: [[1]] }] }).ok, false);
+  assert.equal(script({ op: 'commit', ops: [{ op: 'append', sheet: 'members', rows: [[1, 2, 3, 4, 5, 6, 7, 8]] }] }).ok, false);
+  assert.equal(script({ op: 'commit', ops: [{ op: 'eval', code: 'x' }] }).ok, false);
+  assert.ok(google.props.get('apiSecret') === env.API_SECRET);
+  assert.equal(script({ op: 'commit', ops: [{ op: 'delProp', key: 'setupCode' }] }).ok, true);
+});
+
+test('a Worker talking to an older script does not send the schema', async () => {
+  const { admin } = await start();
+  const seen = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, o) => {
+    const body = JSON.parse(o.body);
+    seen.push(body.op);
+    const res = await realFetch(url, o);
+    if (body.op !== 'read') return res;
+    const reply = JSON.parse(await res.text());
+    reply.data.adapter = 3;
+    reply.data.schemaHash = 'old';
+    return new Response(JSON.stringify(reply));
+  };
+  await ok('load', {}, admin);
+  const log = await ok('activityLog', {}, admin);
+  globalThis.fetch = realFetch;
+  assert.ok(!seen.includes('migrate'));
+  assert.ok(seen.includes('logTail'));
+  assert.ok(log.rows.length > 0);
 });
