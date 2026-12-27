@@ -11,6 +11,14 @@
  * - lazy: ถ้าแผ่นหายไป ให้สร้างใหม่เอง (ใช้กับบันทึกเท่านั้น แผ่นการเงินที่หายต้องแจ้งเตือน)
  * - numeric: เลขคอลัมน์ (เริ่มที่ 1) ที่เป็นตัวเลข timeCols: คอลัมน์ที่เป็นเวลา
  */
+// แผ่นบันทึกรุ่นเดิม (12 คอลัมน์ ลายเซ็นอยู่คอลัมน์สุดท้าย) ใช้กับ Apps Script รุ่นก่อน 6
+const ACTIVITY_V1 = {
+  name: 'บันทึกทุกคำขอ',
+  head: ['รหัสบันทึก (UUID)', 'วันที่', 'เวลา', 'ผู้ใช้', 'ประเภทบัญชี', 'ที่อยู่ IP', 'การกระทำ', 'ผลลัพธ์', 'รายละเอียด',
+    'รหัสคำขอ', 'รหัสรายการ (UUID)', 'ลายเซ็นต่อเนื่อง'],
+  numeric: [], timeCols: [2], chain: true, lazy: true
+};
+
 export const SCHEMA = {
   members: { name: 'สมาชิก', head: ['รหัส', 'ชื่อ', 'ชั้น', 'สถานะ', 'วันที่สมัคร'], numeric: [], timeCols: [] },
   txns: {
@@ -44,16 +52,16 @@ export const SCHEMA = {
     head: ['รหัสคำขอ (UUID)', 'เหตุการณ์', 'วันที่', 'เวลา', 'รหัสสมาชิก', 'ชื่อสมาชิก', 'จำนวนเงิน', 'ผู้ดำเนินการ', 'หมายเหตุ', 'รหัสรายการ (UUID)'],
     numeric: [7], timeCols: [3], appendOnly: true
   },
-  activity: {
-    name: 'บันทึกทุกคำขอ',
-    head: ['รหัสบันทึก (UUID)', 'วันที่', 'เวลา', 'ผู้ใช้', 'ประเภทบัญชี', 'ที่อยู่ IP', 'การกระทำ', 'ผลลัพธ์', 'รายละเอียด',
-      'รหัสคำขอ', 'รหัสรายการ (UUID)', 'ลายเซ็นต่อเนื่อง'],
-    numeric: [], timeCols: [2], chain: true, lazy: true
-  }
+  // บันทึกทุกคำขอ: คอลัมน์ "รายละเอียด" เก็บข้อมูลคำขอดิบ (ตัดค่าลับออกแล้ว) ส่วน "รายละเอียดอ่านง่าย" เป็นข้อความสำหรับคน
+  // ลายเซ็นอยู่คอลัมน์ที่ 12 (sigCol 11) และคลุมทุกคอลัมน์ รวมคอลัมน์ที่เพิ่มต่อท้าย
+  activity: { ...ACTIVITY_V1, head: [...ACTIVITY_V1.head, 'รายละเอียดอ่านง่าย'], sigCol: 11 }
 };
 
+/** แผนผังที่ส่งให้ Apps Script ตามรุ่นของมัน รุ่นเก่าไม่รู้จัก sigCol จึงไม่ส่งคอลัมน์ที่เพิ่มต่อท้ายลายเซ็นไปให้ */
+export const schemaFor = (adapter) => (Number(adapter) >= 6 ? SCHEMA : { ...SCHEMA, activity: ACTIVITY_V1 });
+
 /** ลายนิ้วมือของแผนผัง ใช้เทียบว่า Apps Script ได้แผนผังล่าสุดหรือยัง */
-export async function schemaHash() {
-  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(SCHEMA)));
+export async function schemaHash(adapter = 6) {
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(schemaFor(adapter))));
   return [...new Uint8Array(bytes)].slice(0, 12).map((b) => b.toString(16).padStart(2, '0')).join('');
 }

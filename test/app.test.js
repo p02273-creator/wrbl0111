@@ -574,7 +574,7 @@ test('the Worker defines the sheets and the script follows without a code change
     assert.deepEqual(google.sheets.get('บันทึกย่อย').cells[0], NOTES.head);
     assert.equal(google.sheets.get('สมาชิก').cells[0][5], 'อีเมลผู้ปกครอง');
     assert.ok(google.props.get('schema:notes'));
-    assert.equal(script({ op: 'info' }).data.adapter, 5);
+    assert.equal(script({ op: 'info' }).data.adapter, 6);
     // ใช้แผ่นใหม่ได้ทันที
     assert.equal(script({ op: 'commit', ops: [{ op: 'append', sheet: 'notes', rows: [['n1', 'ซื้อปากกา', 20]] }] }).ok, true);
     assert.equal(script({ op: 'query', sheet: 'notes' }).data.total, 1);
@@ -707,11 +707,11 @@ test('readable change messages live in the one log, with its IDs, and the old sh
   await ok('closeDay', { counted: '0', box: 'shop' }, staff);
   const rows = google.rows(LOG);
   const row = (action) => rows.filter((r) => r[6] === action).at(-1);
-  assert.match(row('voidTxn')[8], new RegExp(`ยกเลิกรายการ: ${dep.no} / ใส่ผิด`));
+  assert.match(row('voidTxn')[12], new RegExp(`ยกเลิกรายการ: ${dep.no} / ใส่ผิด`));
   assert.equal(row('voidTxn')[10], v.uid);
-  assert.match(row('saveGroup')[8], /ตั้งกลุ่มสิทธิ์: ผู้ขาย/);
-  assert.match(row('closeDay')[8], /ปิดยอดเงินร้านค้า: ผลต่าง/);
-  assert.match(row('login')[8], /เข้าสู่ระบบ/);
+  assert.match(row('saveGroup')[12], /ตั้งกลุ่มสิทธิ์: ผู้ขาย/);
+  assert.match(row('closeDay')[12], /ปิดยอดเงินร้านค้า: ผลต่าง/);
+  assert.match(row('login')[12], /เข้าสู่ระบบ/);
   assert.ok(rows.every((r) => UUID.test(r[0])));
   assert.equal((await ok('verifyLog', {}, admin)).ok, true);
 });
@@ -838,7 +838,7 @@ test('products: create, change price, validate everything first, and a repeat sa
   const inv = (await v1('GET', '/v1/inventory', undefined, key)).data;
   assert.equal(inv.count, 3);
   assert.deepEqual(inv.products.find((p) => p.sku === 'PEN'), { sku: 'PEN', name: 'ปากกา', price: 16, unit: 'ชิ้น', active: true, stock: 10 });
-  assert.match(google.rows(LOG).filter((r) => r[6] === 'POST /v1/products' && r[7] === 'สำเร็จ')[1][8], /PEN ฿?15\.00 บาท → 16\.00 บาท|PEN 15\.00 บาท → 16\.00 บาท/);
+  assert.match(google.rows(LOG).filter((r) => r[6] === 'POST /v1/products' && r[7] === 'สำเร็จ')[1][12], /PEN ฿?15\.00 บาท → 16\.00 บาท|PEN 15\.00 บาท → 16\.00 บาท/);
 });
 
 test('stock: receive, count, adjust are all movements, and stock can never go below zero', async () => {
@@ -1234,10 +1234,10 @@ test('refund requests and decisions are in the request log with the people invol
   const req = (await ask('25')).data;
   await ok('decideRefund', { id: req.id, decision: 'approve' }, approver.token);
   const rows = google.rows(LOG);
-  assert.match(rows.find((r) => r[6] === 'requestRefund')[8], /ขอคืนหุ้น: M001 25\.00 บาท/);
+  assert.match(rows.find((r) => r[6] === 'requestRefund')[12], /ขอคืนหุ้น: M001 25\.00 บาท/);
   const decide = rows.find((r) => r[6] === 'decideRefund');
   assert.equal(decide[3], 'approver');
-  assert.match(decide[8], /อนุมัติคืนหุ้น: M001 25\.00 บาท \/ ขอโดย เจ้าหน้าที่/);
+  assert.match(decide[12], /อนุมัติคืนหุ้น: M001 25\.00 บาท \/ ขอโดย เจ้าหน้าที่/);
   assert.match(decide[10], UUID);
 });
 
@@ -1308,4 +1308,112 @@ test('a new schema column or sheet for the shop appears without touching the scr
   assert.deepEqual(google.sheets.get('สินค้า').cells[0].slice(0, 3), ['รหัสสินค้า', 'ชื่อสินค้า', 'ราคา']);
   assert.ok(google.props.get('schema:products') && google.props.get('schema:stock') && google.props.get('schema:refunds'));
   assert.equal((await ok('verifyLog', {}, admin)).ok, true);
+});
+
+
+/* ---------- บันทึก: รายละเอียดดิบ และรายละเอียดอ่านง่าย แยกคอลัมน์ ---------- */
+
+test('the log keeps raw request data and a human-readable message in separate columns', async () => {
+  const { admin, staff, txn } = await start();
+  const head = google.sheets.get(LOG).cells[0];
+  assert.deepEqual([head[8], head[11], head[12]], ['รายละเอียด', 'ลายเซ็นต่อเนื่อง', 'รายละเอียดอ่านง่าย']);
+  const dep = (await txn('deposit', '50')).data;
+  await ok('voidTxn', { no: dep.no, reason: 'ใส่ผิด' }, admin);
+  await api('voidTxn', { no: dep.no, reason: 'ซ้ำ' }, staff);
+  await api('login', { name: 'ครู', pin: '000001' });
+  const rows = google.rows(LOG);
+  const last = (action, outcome) => rows.filter((r) => r[6] === action && r[7] === outcome).at(-1);
+  // สำเร็จ: ดิบ = ค่าที่ส่งมา อ่านง่าย = สิ่งที่เกิดขึ้น
+  const voided = last('voidTxn', 'สำเร็จ');
+  assert.equal(voided[8], JSON.stringify({ no: dep.no, reason: 'ใส่ผิด' }));
+  assert.equal(voided[12], `ยกเลิกรายการ: ${dep.no} / ใส่ผิด`);
+  assert.ok(!voided[8].includes('ยกเลิกรายการ:'));
+  // ถูกปฏิเสธ: ดิบยังเป็นค่าที่ส่งมา เหตุผลอยู่ในช่องอ่านง่าย
+  const denied = last('voidTxn', 'ไม่มีสิทธิ์');
+  assert.equal(denied[8], JSON.stringify({ no: dep.no, reason: 'ซ้ำ' }));
+  assert.match(denied[12], /ไม่มีสิทธิ์/);
+  const badLogin = last('login', 'ถูกปฏิเสธ');
+  assert.equal(badLogin[8], JSON.stringify({ name: 'ครู' }));
+  assert.match(badLogin[12], /ชื่อหรือรหัสไม่ถูกต้อง/);
+  // ไม่มี PIN ในช่องไหนเลย และลายเซ็นคลุมทั้งสองช่อง
+  assert.ok(!JSON.stringify(rows).includes('000001'));
+  assert.equal((await ok('verifyLog', {}, admin)).ok, true);
+  const cells = google.sheets.get(LOG).cells;
+  const at = cells.findIndex((r) => r[6] === 'voidTxn' && r[7] === 'สำเร็จ');
+  cells[at][12] = 'ข้อความที่ถูกแก้';
+  assert.deepEqual({ ok: (await ok('verifyLog', {}, admin)).ok, badRow: (await ok('verifyLog', {}, admin)).badRow }, { ok: false, badRow: at + 1 });
+  cells[at][12] = `ยกเลิกรายการ: ${dep.no} / ใส่ผิด`;
+  cells[at][8] = '{}';
+  assert.equal((await ok('verifyLog', {}, admin)).ok, false);
+  // log viewer returns both
+  const row = (await ok('activityLog', { limit: 1 }, admin)).rows[0];
+  assert.ok('human' in row && 'detail' in row);
+});
+
+test('a log that already has rows in the old 12-column layout gets the new column and still verifies', async () => {
+  const { admin, staff, txn } = await start();
+  // จำลองรุ่นก่อนหน้า: แผ่นบันทึก 12 คอลัมน์ ลายเซ็นอยู่คอลัมน์สุดท้าย
+  const sheet = google.sheets.get(LOG);
+  const realFetch = globalThis.fetch;
+  google.sheets.delete(LOG);
+  google.props.delete('schema:activity');
+  google.props.delete('schemaHash');
+  const v1Def = { name: LOG, head: ['รหัสบันทึก (UUID)', 'วันที่', 'เวลา', 'ผู้ใช้', 'ประเภทบัญชี', 'ที่อยู่ IP', 'การกระทำ', 'ผลลัพธ์', 'รายละเอียด', 'รหัสคำขอ', 'รหัสรายการ (UUID)', 'ลายเซ็นต่อเนื่อง'], numeric: [], timeCols: [2], chain: true, lazy: true };
+  assert.equal(script({ op: 'migrate', sheets: { activity: v1Def } }).ok, true);
+  globalThis.fetch = async (url, o) => {
+    const res = await realFetch(url, o);
+    if (!['read', 'info'].includes(JSON.parse(o.body).op)) return res;
+    const reply = JSON.parse(await res.text());
+    reply.data.adapter = 5;
+    return new Response(JSON.stringify(reply));
+  };
+  await txn('deposit', '10', staff);
+  await ok('load', {}, admin);
+  globalThis.fetch = realFetch;
+  assert.equal(google.sheets.get(LOG).cells[0].length, 12);
+  const oldRows = google.rows(LOG).length;
+  assert.ok(oldRows >= 2 && google.rows(LOG).every((r) => r.length === 12));
+  assert.equal(script({ op: 'verify', sheet: 'activity' }).data.ok, true);
+  // รุ่นใหม่ ส่งแผนผังใหม่ให้เอง คอลัมน์ที่ 13 เพิ่มต่อท้าย แถวเก่าไม่ถูกแตะ
+  await txn('deposit', '20', staff);
+  const cells = google.sheets.get(LOG).cells;
+  assert.equal(cells[0][12], 'รายละเอียดอ่านง่าย');
+  assert.equal(cells[1].length, 12);
+  assert.equal(cells.at(-1).length, 13);
+  assert.equal(cells.at(-1)[6], 'addTxn');
+  assert.ok(cells.at(-1)[11]);
+  const countBefore = google.rows(LOG).length;
+  const checked = await ok('verifyLog', {}, admin);
+  assert.equal(checked.ok, true);
+  assert.equal(checked.total, countBefore);
+  assert.ok(sheet);
+});
+
+test('a Worker talking to an older script keeps the old 12-column layout and never sends the new column', async () => {
+  const { admin, staff, txn } = await start();
+  google.sheets.delete(LOG);
+  google.props.delete('schema:activity');
+  google.props.delete('schemaHash');
+  const realFetch = globalThis.fetch;
+  const sent = [];
+  globalThis.fetch = async (url, o) => {
+    const body = JSON.parse(o.body);
+    if (body.op === 'migrate') sent.push(body.sheets.activity.head.length);
+    if (body.op === 'commit') for (const op of body.ops) if (op.sheet === 'activity') sent.push(op.rows[0].length);
+    const res = await realFetch(url, o);
+    if (!['read', 'info'].includes(body.op)) return res;
+    const reply = JSON.parse(await res.text());
+    reply.data.adapter = 5;
+    return new Response(JSON.stringify(reply));
+  };
+  await txn('deposit', '10', staff);
+  await api('voidTxn', { no: 'x', reason: 'x' }, staff);
+  globalThis.fetch = realFetch;
+  assert.ok(sent.length >= 3 && sent.every((n) => n === 12), JSON.stringify(sent));
+  assert.equal(google.sheets.get(LOG).cells[0].length, 12);
+  const denied = google.rows(LOG).find((r) => r[7] === 'ไม่มีสิทธิ์');
+  assert.match(denied[8], /\{"no":"x"[^}]*\} ?|ไม่มีสิทธิ์/);
+  assert.ok(denied[8].includes('"no":"x"') && denied[8].includes('ไม่มีสิทธิ์'));
+  assert.equal(script({ op: 'verify', sheet: 'activity' }).data.ok, true);
+  assert.ok(admin);
 });

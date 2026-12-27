@@ -4,7 +4,7 @@
  * ค่าลับที่ต้องตั้งใน Cloudflare: APPS_SCRIPT_URL และ API_SECRET
  */
 
-import { SCHEMA, schemaHash } from './schema.js';
+import { schemaFor, schemaHash } from './schema.js';
 
 const TZ = 'Asia/Bangkok';
 const SESSION_SECONDS = 6 * 60 * 60;
@@ -126,7 +126,7 @@ export default {
     // ทุกคำขอมีบันทึกหนึ่งแถว: ใครทำอะไร จากที่ไหน ผลเป็นอย่างไร (ไม่เก็บ PIN โทเคน หรือรหัสลับ)
     const entry = {
       id: crypto.randomUUID(), ip: text(request.headers.get('CF-Connecting-IP') || 'unknown', 45), action: '', user: '', role: '',
-      outcome: '', detail: '', note: '', requestId: '', txnUid: '', logged: false
+      outcome: '', detail: '', note: '', reason: '', requestId: '', txnUid: '', logged: false
     };
     let body;
     try {
@@ -135,7 +135,7 @@ export default {
     } catch (err) {
       const message = err.userMessage || 'ระบบขัดข้อง';
       entry.outcome = !err.userMessage ? 'ข้อผิดพลาด' : err.code === 'LOGIN' ? 'ต้องเข้าสู่ระบบ' : message === NO_PERM ? 'ไม่มีสิทธิ์' : 'ถูกปฏิเสธ';
-      entry.detail = text([entry.detail, message].filter(Boolean).join(' → '), 500);
+      entry.reason = text(message, 300);
       if (err.userMessage) body = { ok: false, error: err.userMessage, code: err.code || '' };
       else {
         console.error(err.stack || err);
@@ -174,9 +174,17 @@ function summarize(data) {
   return text(JSON.stringify(out), 400);
 }
 
+/**
+ * แถวบันทึกหนึ่งแถว: "รายละเอียด" = ข้อมูลคำขอดิบ (ตัด PIN โทเคน รหัสลับแล้ว)
+ * "รายละเอียดอ่านง่าย" = ข้อความสำหรับคน เช่น "ยกเลิกรายการ: 2569-0002 / ใส่ผิด" หรือเหตุผลที่ถูกปฏิเสธ
+ * Apps Script รุ่นก่อน 6 ไม่มีคอลัมน์หลัง จึงรวมไว้ในช่องรายละเอียดเหมือนเดิม
+ */
 function logRow(e) {
   const at = now();
-  return [e.id, at.date, at.time, text(e.user, 30), e.role, e.ip, e.action, e.outcome, text([e.note, e.detail].filter(Boolean).join(' | '), 500), e.requestId, e.txnUid, ''];
+  const head = [e.id, at.date, at.time, text(e.user, 30), e.role, e.ip, e.action, e.outcome];
+  const human = text([e.note, e.reason].filter(Boolean).join(' | '), 500);
+  if (adapterVersion >= 6) return [...head, text(e.detail, 500), e.requestId, e.txnUid, '', human];
+  return [...head, text([e.note, e.detail, e.reason].filter(Boolean).join(' | '), 500), e.requestId, e.txnUid, ''];
 }
 
 async function writeLog(env, entry) {
@@ -196,7 +204,7 @@ async function activityLog(data, { env }) {
     total = found.total;
     rows = found.rows.map((r) => r.cells);
   } else ({ total, rows } = await store(env, { op: 'logTail', limit }));
-  const keys = ['id', 'date', 'time', 'user', 'role', 'ip', 'action', 'outcome', 'detail', 'requestId', 'txnUid'];
+  const keys = ['id', 'date', 'time', 'user', 'role', 'ip', 'action', 'outcome', 'detail', 'requestId', 'txnUid', 'sig', 'human'];
   return { total, rows: rows.map((r) => Object.fromEntries(keys.map((k, i) => [k, r[i]]))) };
 }
 
@@ -305,19 +313,20 @@ let schemaSent = '';
 
 async function readDb(env, extra = {}) {
   // ถ้าจะอ่านแผ่นใหม่ (เช่น สินค้า) ต้องให้ Apps Script ได้แผนผังก่อน ไม่งั้นการอ่านครั้งแรกล้ม ตรวจครั้งเดียวต่อ isolate
-  if (extra.extra && schemaSent !== await schemaHash()) {
+  if (extra.extra && !schemaSent) {
     try {
       const info = await store(env, { op: 'info' });
-      if (Number(info.adapter || 0) >= 4 && info.schemaHash !== await schemaHash()) await store(env, { op: 'migrate', hash: await schemaHash(), sheets: SCHEMA });
-      schemaSent = await schemaHash();
+      const want = await schemaHash(info.adapter);
+      if (Number(info.adapter || 0) >= 4 && info.schemaHash !== want) await store(env, { op: 'migrate', hash: want, sheets: schemaFor(info.adapter) });
+      schemaSent = want;
     } catch { /* สคริปต์รุ่นเก่า ไม่มีคำสั่งนี้ ข้ามไป */ }
   }
   let raw = await store(env, { op: 'read', props: { keys: 'key:' }, ...extra });
   // Apps Script ยังไม่ได้แผนผังแผ่นงานล่าสุด (เพิ่มแผ่นหรือคอลัมน์ใหม่ใน worker/schema.js) ส่งให้สร้างให้ แล้วอ่านใหม่
   // ผลการนับรหัสผิดและการตรวจคำขอซ้ำใช้ของการอ่านครั้งแรก เพื่อไม่ให้นับซ้ำ
-  const wanted = await schemaHash();
+  const wanted = await schemaHash(raw.adapter);
   if (Number(raw.adapter || 0) >= 4 && raw.schemaHash !== wanted) {
-    const done = await store(env, { op: 'migrate', hash: wanted, sheets: SCHEMA });
+    const done = await store(env, { op: 'migrate', hash: wanted, sheets: schemaFor(raw.adapter) });
     if (done.warnings && done.warnings.length) console.error('schema warnings: ' + done.warnings.join(' | '));
     const { attempts, requestKey, revokedKey, ...rest } = extra;
     const again = await store(env, { op: 'read', props: { keys: 'key:' }, ...rest });
@@ -1066,7 +1075,7 @@ async function apiFetch(request, env, ctx) {
   const url = new URL(request.url);
   const entry = {
     id: crypto.randomUUID(), ip: text(request.headers.get('CF-Connecting-IP') || 'unknown', 45), action: text(`${request.method} ${url.pathname}`, 40),
-    user: '', role: 'api', outcome: '', detail: '', note: '', requestId: '', txnUid: '', logged: false
+    user: '', role: 'api', outcome: '', detail: '', note: '', reason: '', requestId: '', txnUid: '', logged: false
   };
   let status = 200, body;
   try {
@@ -1076,7 +1085,7 @@ async function apiFetch(request, env, ctx) {
     status = apiStatus(err);
     const message = err.userMessage || 'ระบบขัดข้อง';
     entry.outcome = status === 401 ? 'ต้องเข้าสู่ระบบ' : status === 403 ? 'ไม่มีสิทธิ์' : status >= 500 ? 'ข้อผิดพลาด' : 'ถูกปฏิเสธ';
-    entry.detail = text([entry.detail, message].filter(Boolean).join(' → '), 500);
+    entry.reason = text(message, 300);
     if (!err.userMessage) console.error(err.stack || err);
     body = { ok: false, error: err.userMessage ? message : 'ระบบขัดข้อง กรุณาลองใหม่', code: err.code || '' };
   }

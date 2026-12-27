@@ -736,7 +736,7 @@
         h('p', { className: 'hint' }, `แสดง ${log.rows.length} รายการล่าสุด จากทั้งหมด ${log.total}`),
         h('ul', { className: 'list' }, log.rows.map((r) => h('li', { className: 'row' },
           h('span', {}, h('b', {}, r.action), ' ' + (r.user || 'ไม่ระบุ'),
-            h('small', {}, [`${thaiDate(r.date)} ${r.time}`, r.ip].join(' · ')), r.detail && h('small', {}, r.detail)),
+            h('small', {}, [`${thaiDate(r.date)} ${r.time}`, r.ip].join(' · ')), (r.human || r.detail) && h('small', {}, r.human || r.detail)),
           h('span', { className: r.outcome === 'สำเร็จ' ? 'hint' : 'error' }, r.outcome)))));
     } catch (err) { body.replaceChildren(retryBox(err.message, showLog)); }
   }
