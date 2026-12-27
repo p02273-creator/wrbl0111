@@ -1,5 +1,9 @@
 {
   "private": true,
   "type": "module",
-  "scripts": { "test": "node --test" }
+  "scripts": {
+    "test": "node --test",
+    "docs": "node scripts/gen-docs.mjs",
+    "docs:check": "node scripts/check-diagrams.mjs"
+  }
 }

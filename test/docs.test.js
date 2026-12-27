@@ -1,0 +1,61 @@
+// เอกสารสถาปัตยกรรมและผังงานต้องตามโค้ดทัน: ถ้าเพิ่มหรือเปลี่ยนส่วนที่ระบุ ต้องอัปเดตเอกสารด้วย (ดู CLAUDE.md)
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, existsSync } from 'node:fs';
+import { buildReference, features, apiRoutes, hookEvents, actions, catalog, apiScopes, scriptOps, adapterVersion } from '../scripts/gen-docs.mjs';
+import { SCHEMA } from '../worker/schema.js';
+
+const read = (path) => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
+const architecture = read('docs/architecture.md');
+const flows = read('docs/flows.md');
+const both = architecture + '\n' + flows;
+
+test('docs/reference.md is exactly what the code says (run `npm run docs` to refresh it)', () => {
+  assert.equal(read('docs/reference.md'), buildReference(), 'docs/reference.md is out of date: run `npm run docs` and commit the result');
+});
+
+test('the generator really found everything in the code', () => {
+  assert.ok(actions().length >= 40 && catalog().length >= 25 && features().length >= 5 && apiRoutes().length >= 5 && hookEvents().length >= 4 && apiScopes().length >= 4);
+  assert.ok(scriptOps().includes('migrate') && scriptOps().includes('commit'));
+  assert.ok(Number(adapterVersion()) >= 6);
+  // ทุกคำสั่งที่มีกติกาพิเศษ ต้องมีคำอธิบายภาษาคนในตัวสร้างเอกสาร
+  const raw = read('docs/reference.md');
+  assert.ok(!raw.includes('custom rule (see code)'), 'an action with a custom rule has no description in scripts/gen-docs.mjs (CUSTOM_RULES)');
+});
+
+test('every Google Sheet tab appears in the architecture or flow diagrams', () => {
+  for (const [key, def] of Object.entries(SCHEMA)) assert.ok(both.includes(def.name), `tab "${def.name}" (${key}) is not mentioned in docs/architecture.md or docs/flows.md`);
+});
+
+test('every external API route and every outgoing event is described in the flows', () => {
+  for (const r of apiRoutes()) assert.ok(flows.includes(r.path), `route ${r.path} is not in docs/flows.md`);
+  for (const e of hookEvents()) assert.ok(flows.includes(e.key) && flows.includes(e.path), `outgoing event ${e.key} (${e.path}) is not in docs/flows.md`);
+});
+
+test('every feature switch is explained in the flows or architecture', () => {
+  const words = { savings: 'savings', shares: 'shares', shop: 'shop', api: 'API', webhooks: 'outgoing', memberLogin: 'member login' };
+  for (const f of features()) assert.ok(both.includes(words[f.key] || f.key), `feature "${f.key}" is not covered in the docs (add it to the diagrams, and to the words list in test/docs.test.js if needed)`);
+});
+
+test('the main parts of the system are named in the architecture picture', () => {
+  for (const part of ['Cloudflare', 'Worker', 'Apps Script', 'Google Sheet', 'Script Properties', 'Cron', 'Outbox', 'API key']) {
+    assert.ok(architecture.toLowerCase().includes(part.toLowerCase()), `"${part}" is missing from docs/architecture.md`);
+  }
+});
+
+test('diagrams are well formed: fences are balanced and every block starts with a known diagram type', () => {
+  for (const [name, text] of [['architecture.md', architecture], ['flows.md', flows]]) {
+    assert.equal((text.match(/^```/gm) || []).length % 2, 0, `${name}: unbalanced code fences`);
+    const blocks = [...text.matchAll(/```mermaid\n([\s\S]*?)```/g)].map((m) => m[1].trim().split('\n')[0]);
+    assert.ok(blocks.length >= 3, `${name}: expected diagrams`);
+    for (const first of blocks) assert.match(first, /^(flowchart (TB|TD|LR|RL)|sequenceDiagram|stateDiagram-v2|erDiagram)$/, `${name}: unknown diagram type "${first}"`);
+  }
+});
+
+test('the rules for keeping the docs current exist and the README points to the docs', () => {
+  assert.ok(existsSync(new URL('../CLAUDE.md', import.meta.url)));
+  assert.match(read('CLAUDE.md'), /npm run docs/);
+  assert.match(read('CLAUDE.md'), /docs\/architecture\.md/);
+  assert.match(read('README.md'), /docs\/architecture\.md/);
+  assert.match(read('.github/pull_request_template.md'), /docs/i);
+});
