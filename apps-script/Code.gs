@@ -7,6 +7,8 @@
  */
 
 var TZ = 'Asia/Bangkok';
+// เลข 3 = รู้จักรหัสรายการ (UUID) และบันทึกทุกคำขอ Worker ใช้เลขนี้ตัดสินว่าจะส่งคอลัมน์และบันทึกเพิ่มหรือไม่
+var ADAPTER = 3;
 var MAX_FAILS = 5;
 var LOCKOUT_SECONDS = 15 * 60;
 
@@ -15,7 +17,7 @@ var SHEETS = {
   txns: {
     name: 'รายการเงิน',
     head: ['เลขที่', 'วันที่', 'เวลา', 'ประเภท', 'รหัสสมาชิก', 'ชื่อ', 'จำนวนเงิน', 'หมายเหตุ', 'ผู้บันทึก',
-      'ผลต่อเงินสด', 'ผลต่อเงินฝาก', 'ผลต่อหุ้น', 'ยกเลิกเลขที่', 'รหัสคำขอ'],
+      'ผลต่อเงินสด', 'ผลต่อเงินฝาก', 'ผลต่อหุ้น', 'ยกเลิกเลขที่', 'รหัสคำขอ', 'รหัสรายการ (UUID)'],
     numeric: [7, 10, 11, 12]
   },
   closings: {
@@ -23,7 +25,15 @@ var SHEETS = {
     head: ['วันที่', 'เวลา', 'ยอดตามระบบ', 'นับได้จริง', 'ผลต่าง', 'หมายเหตุ', 'ผู้ปิดยอด', 'สถานะ'],
     numeric: [3, 4, 5]
   },
-  audit: { name: 'ประวัติการใช้งาน', head: ['วันที่', 'เวลา', 'ผู้ใช้', 'การกระทำ', 'รายละเอียด'], numeric: [] }
+  audit: { name: 'ประวัติการใช้งาน', head: ['วันที่', 'เวลา', 'ผู้ใช้', 'การกระทำ', 'รายละเอียด'], numeric: [] },
+  // บันทึกทุกคำขอ รวมการดู การถูกปฏิเสธ และการเข้าสู่ระบบที่ผิด คอลัมน์สุดท้ายเป็นลายเซ็นต่อเนื่อง
+  // ถ้ามีคนแก้หรือลบแถวในชีต ลายเซ็นของแถวนั้นและแถวถัดไปจะไม่ตรง
+  activity: {
+    name: 'บันทึกทุกคำขอ',
+    head: ['รหัสบันทึก (UUID)', 'วันที่', 'เวลา', 'ผู้ใช้', 'ประเภทบัญชี', 'ที่อยู่ IP', 'การกระทำ', 'ผลลัพธ์', 'รายละเอียด',
+      'รหัสคำขอ', 'รหัสรายการ (UUID)', 'ลายเซ็นต่อเนื่อง'],
+    numeric: []
+  }
 };
 
 /* ---------- ติดตั้ง ---------- */
@@ -34,14 +44,16 @@ function setup() {
   book.setSpreadsheetTimeZone(TZ);
   Object.keys(SHEETS).forEach(function (key) {
     var def = SHEETS[key];
-    if (book.getSheetByName(def.name)) return;
-    var sheet = book.insertSheet(def.name);
-    sheet.getRange(1, 1, sheet.getMaxRows(), def.head.length).setNumberFormat('@');
-    def.numeric.forEach(function (col) {
-      sheet.getRange(2, col, sheet.getMaxRows() - 1, 1).setNumberFormat('#,##0.00');
-    });
-    sheet.getRange(1, 1, 1, def.head.length).setValues([def.head]).setFontWeight('bold');
-    sheet.setFrozenRows(1);
+    var existing = book.getSheetByName(def.name);
+    if (existing) {
+      // ชีตเดิมที่เพิ่มคอลัมน์ใหม่ ให้เติมหัวคอลัมน์ที่ยังว่าง
+      var headRange = existing.getRange(1, 1, 1, def.head.length);
+      var current = headRange.getValues()[0], changed = false;
+      def.head.forEach(function (title, i) { if (!current[i]) { current[i] = title; changed = true; } });
+      if (changed) headRange.setValues([current]).setFontWeight('bold');
+      return;
+    }
+    createSheet_(book, def);
   });
   if (!book.getSheetByName('ยอดคงเหลือ')) {
     var sum = book.insertSheet('ยอดคงเหลือ');
@@ -83,6 +95,8 @@ function doPost(e) {
     if (!secret || req.secret !== secret) return json_({ ok: false, error: 'secret' });
     if (req.op === 'read') return json_({ ok: true, data: read_(req) });
     if (req.op === 'commit') return json_({ ok: true, data: commit_(req) });
+    if (req.op === 'logTail') return json_({ ok: true, data: logTail_(Number(req.limit) || 100) });
+    if (req.op === 'verifyLog') return json_({ ok: true, data: verifyLog_() });
     return json_({ ok: false, error: 'op' });
   } catch (err) {
     console.error(err && err.stack || err);
@@ -113,9 +127,23 @@ function groups_() {
 
 function version_() { return Number(props_().getProperty('version') || 0); }
 
+function createSheet_(book, def) {
+  var sheet = book.insertSheet(def.name);
+  sheet.getRange(1, 1, sheet.getMaxRows(), def.head.length).setNumberFormat('@');
+  def.numeric.forEach(function (col) {
+    sheet.getRange(2, col, sheet.getMaxRows() - 1, 1).setNumberFormat('#,##0.00');
+  });
+  sheet.getRange(1, 1, 1, def.head.length).setValues([def.head]).setFontWeight('bold');
+  sheet.setFrozenRows(1);
+  return sheet;
+}
+
 function sheet_(key) {
   var id = props_().getProperty('sheetId');
-  var sheet = id && SpreadsheetApp.openById(id).getSheetByName(SHEETS[key].name);
+  var book = id && SpreadsheetApp.openById(id);
+  var sheet = book && book.getSheetByName(SHEETS[key].name);
+  // แผ่นบันทึกทุกคำขอสร้างเองได้ ถ้ายังไม่เคยเรียกใช้ setup หลังอัปเดต
+  if (!sheet && book && key === 'activity') sheet = createSheet_(book, SHEETS[key]);
   if (!sheet) throw new Error('ไม่พบแผ่นงาน ' + SHEETS[key].name);
   return sheet;
 }
@@ -145,6 +173,7 @@ function read_(req) {
   });
   var done = req.requestKey ? cache.get(req.requestKey) : null;
   return {
+    adapter: ADAPTER,
     version: version_(),
     locked: locked,
     done: done ? JSON.parse(done) : null,
@@ -183,10 +212,67 @@ function apply_(o) {
   throw new Error('คำสั่งเขียนไม่ถูกต้อง');
 }
 
+// ลายเซ็นต่อเนื่อง: HMAC ของแถวนี้รวมกับลายเซ็นแถวก่อนหน้า ใช้รหัสลับของระบบเป็นกุญแจ
+// คนที่เข้าไปแก้ชีตโดยไม่มีรหัสลับ จึงคำนวณลายเซ็นใหม่ให้ตรงไม่ได้
+function chainSig_(prev, cells) {
+  var text = prev + '|' + cells.map(String).join('|');
+  return Utilities.base64Encode(Utilities.computeHmacSha256Signature(text, props_().getProperty('apiSecret')));
+}
+
+function activityRows_() {
+  var sheet = sheet_('activity');
+  var last = sheet.getLastRow();
+  if (last < 2) return [];
+  return sheet.getRange(2, 1, last - 1, SHEETS.activity.head.length).getValues().map(function (row) { return row.map(String); });
+}
+
+function logTail_(limit) {
+  var rows = activityRows_();
+  return { total: rows.length, rows: rows.slice(-Math.min(limit, 500)).reverse() };
+}
+
+function verifyLog_() {
+  var rows = activityRows_(), prev = 'GENESIS';
+  for (var i = 0; i < rows.length; i++) {
+    var cells = rows[i].slice(0, rows[i].length - 1);
+    var sig = chainSig_(prev, cells);
+    if (rows[i][rows[i].length - 1] !== sig) return { total: rows.length, ok: false, badRow: i + 2 };
+    prev = sig;
+  }
+  return { total: rows.length, ok: true, badRow: 0 };
+}
+
+// เติมรหัสรายการ (UUID) ให้รายการเก่าที่ยังไม่มี เรียกใช้เองครั้งเดียวหลังอัปเดต ไม่แก้ข้อมูลอื่นในแถว
+function backfillTxnIds() {
+  var sheet = sheet_('txns');
+  var last = sheet.getLastRow();
+  if (last < 2) return 0;
+  var col = SHEETS.txns.head.length;
+  var range = sheet.getRange(2, col, last - 1, 1);
+  var made = 0;
+  var values = range.getValues().map(function (row) {
+    if (row[0]) return row;
+    made++;
+    return [Utilities.getUuid()];
+  });
+  if (made) range.setValues(values);
+  console.log('เติมรหัสรายการ ' + made + ' แถว');
+  return made;
+}
+
 function append_(key, rows) {
   var sheet = sheet_(key);
   var start = sheet.getLastRow() + 1;
   var def = SHEETS[key];
+  if (key === 'activity') {
+    var prev = start > 2 ? String(sheet.getRange(start - 1, def.head.length).getValues()[0][0]) : 'GENESIS';
+    rows = rows.map(function (r) {
+      var cells = r.slice(0, def.head.length - 1);
+      var sig = chainSig_(prev, cells);
+      prev = sig;
+      return cells.concat([sig]);
+    });
+  }
   var missing = start + rows.length - 1 - sheet.getMaxRows();
   if (missing > 0) sheet.insertRowsAfter(sheet.getMaxRows(), missing + 200);
   var range = sheet.getRange(start, 1, rows.length, def.head.length);

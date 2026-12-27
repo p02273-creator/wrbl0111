@@ -415,3 +415,141 @@ test('the catalog lists every permission once, in groups', async () => {
   for (const k of ['txn.viewToday', 'cash.view', 'closings.view', 'members.history', 'members.add', 'members.edit', 'report.view', 'self.balance', 'self.history', 'self.pin', 'users.manage']) assert.ok(keys.includes(k), k);
   assert.ok(catalog.every((p) => p.label && p.area));
 });
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const LOG = 'บันทึกทุกคำขอ';
+
+test('every transaction gets its own server-made UUID', async () => {
+  const { admin, txn } = await start();
+  const id = randomUUID();
+  const a = (await txn('deposit', '10', undefined, id)).data;
+  const again = (await txn('deposit', '10', undefined, id)).data;
+  const b = (await txn('deposit', '20')).data;
+  const v = await ok('voidTxn', { no: b.no, reason: 'ผิด' }, admin);
+  for (const t of [a, b, v]) assert.match(t.uid, UUID);
+  assert.equal(a.uid, again.uid);
+  assert.equal(new Set([a.uid, b.uid, v.uid]).size, 3);
+  // รหัสที่เบราว์เซอร์ส่งมาไม่มีผล
+  const forged = (await api('addTxn', { type: 'deposit', amount: '1', memberId: 'M001', uid: 'fake-id' }, (await ok('login', { name: 'เจ้าหน้าที่', pin: '739104' })).token)).data;
+  assert.match(forged.uid, UUID);
+  assert.equal(google.rows('รายการเงิน').map((r) => r[14]).filter((u) => UUID.test(u)).length, 4);
+  assert.equal(google.rows('รายการเงิน').length, 4);
+  assert.ok((await ok('load', {}, admin)).todayTxns.every((t) => UUID.test(t.uid)));
+});
+
+test('every request is logged, including reads, refusals and failed logins', async () => {
+  const { admin, staff, txn } = await start();
+  const sent = google.rows(LOG).length;
+  await api('login', { name: 'ไม่มีคนนี้', pin: '123456' });
+  await api('login', { name: 'ครู', pin: '000001' });
+  const dep = (await txn('deposit', '50')).data;
+  await ok('load', {}, staff);
+  await api('voidTxn', { no: dep.no, reason: 'x' }, staff);
+  await ok('saveGroup', { name: 'ใหม่', perms: ['txn.deposit'] }, admin);
+  await api('load', {}, 'bad.token');
+  await api('nonsense', {}, admin);
+  const rows = google.rows(LOG).slice(sent);
+  const by = (action, outcome) => rows.filter((r) => r[6] === action && (!outcome || r[7] === outcome));
+  assert.equal(by('login', 'ถูกปฏิเสธ').length, 2);
+  assert.equal(by('login', 'ถูกปฏิเสธ')[0][3], 'ไม่มีคนนี้');
+  assert.equal(by('addTxn', 'สำเร็จ').length, 1);
+  assert.equal(by('addTxn')[0][10], dep.uid);
+  assert.equal(by('addTxn')[0][3], 'เจ้าหน้าที่');
+  assert.equal(by('load', 'สำเร็จ').length, 1);
+  assert.equal(by('voidTxn', 'ไม่มีสิทธิ์').length, 1);
+  assert.equal(by('saveGroup', 'สำเร็จ').length, 1);
+  assert.match(by('saveGroup')[0][8], /txn\.deposit/);
+  assert.equal(by('load', 'ต้องเข้าสู่ระบบ').length, 1);
+  assert.equal(by('nonsense', 'ถูกปฏิเสธ').length, 1);
+  assert.ok(rows.every((r) => UUID.test(r[0]) && r[1] && r[2] && r[5] === '203.0.113.1' && r[11]));
+  assert.equal(new Set(rows.map((r) => r[0])).size, rows.length);
+});
+
+test('the log never contains PINs, tokens or the secret', async () => {
+  const { admin } = await start();
+  await ok('saveUser', { name: 'คนใหม่', pin: '918273' }, admin);
+  await ok('createMemberAccounts', {}, admin);
+  await api('login', { name: 'ครู', pin: '482913' });
+  await api('changePin', { current: '482913', pin: '705913' }, admin);
+  const text = JSON.stringify(google.rows(LOG)) + JSON.stringify(google.rows('ประวัติการใช้งาน'));
+  for (const secret of ['482913', '739104', '918273', '705913', env.API_SECRET, admin]) assert.ok(!text.includes(secret), secret.slice(0, 6));
+});
+
+test('a repeated request is logged as a repeat and a write is logged with its data', async () => {
+  const { staff, txn } = await start();
+  const id = randomUUID();
+  await txn('deposit', '10', staff, id);
+  await txn('deposit', '10', staff, id);
+  const rows = google.rows(LOG).filter((r) => r[6] === 'addTxn');
+  assert.deepEqual(rows.map((r) => r[7]), ['สำเร็จ', 'ซ้ำ (ใช้ผลเดิม)']);
+  assert.equal(google.rows('รายการเงิน').length, 1);
+});
+
+test('editing or deleting log rows is detected', async () => {
+  const { admin } = await start();
+  await ok('load', {}, admin);
+  await ok('load', {}, admin);
+  const check = () => ok('verifyLog', {}, admin);
+  const first = await check();
+  assert.equal(first.ok, true);
+  assert.ok(first.total >= 6);
+  const cells = google.sheets.get(LOG).cells;
+  const original = cells[3][7];
+  cells[3][7] = 'แก้ไขแล้ว';
+  assert.deepEqual({ ok: (await check()).ok, badRow: (await check()).badRow }, { ok: false, badRow: 4 });
+  cells[3][7] = original;
+  assert.equal((await check()).ok, true);
+  cells.splice(2, 1);
+  assert.equal((await check()).ok, false);
+});
+
+test('only people with log permission can read the log', async () => {
+  const { admin, staff } = await start();
+  assert.equal((await api('activityLog', {}, staff)).ok, false);
+  assert.equal((await api('verifyLog', {}, staff)).ok, false);
+  const auditor = await userWith(admin, 'auditor', ['log.view']);
+  const log = await ok('activityLog', { limit: 5 }, auditor.token);
+  assert.ok(log.rows.length === 5 && log.total > 5);
+  assert.match(log.rows[0].id, UUID);
+  assert.ok(log.rows[0].date >= log.rows[1].date);
+  assert.equal((await ok('verifyLog', {}, auditor.token)).ok, true);
+  assert.equal((await api('report', { month: '2026-12' }, auditor.token)).ok, false);
+});
+
+test('old transactions without an ID can be given one', async () => {
+  const { txn } = await start();
+  await txn('deposit', '10');
+  google.sheets.get('รายการเงิน').cells[1][14] = '';
+  assert.equal(google.context.backfillTxnIds(), 1);
+  assert.match(google.rows('รายการเงิน')[0][14], UUID);
+  assert.equal(google.context.backfillTxnIds(), 0);
+});
+
+test('an old Apps Script keeps working: no UUID column and no log rows are sent to it', async () => {
+  const { staff, txn } = await start();
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    const res = await realFetch(url, options);
+    const body = JSON.parse(options.body);
+    if (body.op !== 'read') return res;
+    const reply = JSON.parse(await res.text());
+    delete reply.data.adapter;
+    return new Response(JSON.stringify(reply));
+  };
+  const loggedBefore = google.rows(LOG).length;
+  const made = (await txn('deposit', '10', staff)).data;
+  assert.equal(made.uid, '');
+  assert.equal(google.rows('รายการเงิน').at(-1).length, 14);
+  assert.equal(google.rows(LOG).length, loggedBefore);
+  await ok('load', {}, staff);
+  assert.equal(google.rows(LOG).length, loggedBefore);
+});
+
+test('the log sheet is created on its own if setup was not run again', async () => {
+  const { staff, txn } = await start();
+  google.sheets.delete(LOG);
+  assert.equal((await txn('deposit', '10', staff)).ok, true);
+  assert.equal(google.rows(LOG).length, 1);
+  assert.equal(google.rows(LOG)[0][6], 'addTxn');
+  assert.equal((await ok('verifyLog', {}, (await ok('login', { name: 'ครู', pin: '482913' })).token)).ok, true);
+});
