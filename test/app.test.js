@@ -573,7 +573,7 @@ test('the Worker defines the sheets and the script follows without a code change
     assert.deepEqual(google.sheets.get('บันทึกย่อย').cells[0], NOTES.head);
     assert.equal(google.sheets.get('สมาชิก').cells[0][5], 'อีเมลผู้ปกครอง');
     assert.ok(google.props.get('schema:notes'));
-    assert.equal(script({ op: 'info' }).data.adapter, 4);
+    assert.equal(script({ op: 'info' }).data.adapter, 5);
     // ใช้แผ่นใหม่ได้ทันที
     assert.equal(script({ op: 'commit', ops: [{ op: 'append', sheet: 'notes', rows: [['n1', 'ซื้อปากกา', 20]] }] }).ok, true);
     assert.equal(script({ op: 'query', sheet: 'notes' }).data.total, 1);
@@ -742,4 +742,241 @@ test('setup does not recreate the archived sheet, and an existing one is left al
   google.sheets.delete('ประวัติการใช้งาน');
   google.context.setup();
   assert.equal(google.sheets.get('ประวัติการใช้งาน'), undefined);
+});
+
+/* ---------- API สำหรับระบบภายนอก (/v1) ---------- */
+
+async function v1(method, path, body, key, ip = '198.51.100.7') {
+  const headers = { 'CF-Connecting-IP': ip };
+  if (key) headers.Authorization = 'Bearer ' + key;
+  const res = await worker.fetch(new Request('https://site.example' + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) }), env);
+  return { status: res.status, ...(await res.json()) };
+}
+const rid = () => randomUUID();
+async function shop() {
+  const base = await start();
+  const key = (await ok('createApiKey', { name: 'ร้านค้า', scopes: ['inventory.read', 'products.write', 'stock.write', 'sales.write'] }, base.admin)).key;
+  await v1('POST', '/v1/products', { requestId: rid(), products: [{ sku: 'PEN', name: 'ปากกา', price: '15' }, { sku: 'BK1', name: 'สมุด', price: 25.5, unit: 'เล่ม' }] }, key);
+  await v1('POST', '/v1/stock', { requestId: rid(), items: [{ sku: 'PEN', kind: 'receive', qty: 10 }, { sku: 'BK1', kind: 'receive', qty: 4 }] }, key);
+  const stockOf = async (sku) => (await v1('GET', '/v1/inventory?sku=' + sku, undefined, key)).data.products[0].stock;
+  return { ...base, key, stockOf };
+}
+const SALES = 'รายการเงิน';
+
+test('only an admin can manage API keys, and the key is shown once and stored as a hash', async () => {
+  const { admin, staff } = await start();
+  assert.equal((await api('createApiKey', { name: 'x', scopes: ['inventory.read'] }, staff)).ok, false);
+  const helper = await userWith(admin, 'mgr', ['users.manage']);
+  assert.equal((await api('createApiKey', { name: 'x', scopes: ['inventory.read'] }, helper.token)).ok, false);
+  assert.equal((await api('listApiKeys', {}, helper.token)).ok, false);
+  const id = rid();
+  const made = await ok('createApiKey', { name: 'เครื่องสแกน', scopes: ['inventory.read', 'bogus'] }, admin, id);
+  assert.match(made.key, /^wrbl_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/);
+  assert.deepEqual(made.keys[0].scopes, ['inventory.read']);
+  const secret = made.key.split('_')[2];
+  const stored = [...google.props].filter(([k]) => k.startsWith('key:')).map(([, v]) => v).join('');
+  assert.ok(!stored.includes(secret) && stored.includes('"hash"'));
+  const again = await ok('createApiKey', { name: 'เครื่องสแกน', scopes: ['inventory.read', 'bogus'] }, admin, id);
+  assert.deepEqual(again, { id: made.id, name: 'เครื่องสแกน', repeated: true });
+  const list = await ok('listApiKeys', {}, admin);
+  assert.ok(!JSON.stringify(list).includes(secret) && !JSON.stringify(list).includes('"hash"'));
+  assert.equal(list.keys.length, 1);
+  assert.ok(list.scopes.every((s) => s.key && s.label && s.area));
+  assert.equal((await api('createApiKey', { name: 'เครื่องสแกน', scopes: ['inventory.read'] }, admin)).ok, false);
+  assert.equal((await api('createApiKey', { name: 'อื่น', scopes: ['bogus'] }, admin)).ok, false);
+  assert.ok(!JSON.stringify(google.rows(LOG)).includes(secret));
+});
+
+test('keys are checked on every call: missing, wrong, disabled, deleted, wrong scope', async () => {
+  const { admin } = await start();
+  const made = await ok('createApiKey', { name: 'อ่านอย่างเดียว', scopes: ['inventory.read'] }, admin);
+  const key = made.key;
+  assert.equal((await v1('GET', '/v1/inventory')).status, 401);
+  assert.equal((await v1('GET', '/v1/inventory', undefined, 'wrbl_zzzzzzzz_' + 'a'.repeat(43))).status, 401);
+  assert.equal((await v1('GET', '/v1/inventory', undefined, key.slice(0, -1) + (key.endsWith('A') ? 'B' : 'A'))).status, 401);
+  assert.equal((await v1('GET', '/v1/inventory', undefined, key)).status, 200);
+  assert.equal((await v1('POST', '/v1/products', { requestId: rid(), products: [{ sku: 'A', name: 'a', price: 1 }] }, key)).status, 403);
+  assert.equal((await v1('GET', '/v1/nothing', undefined, key)).status, 404);
+  await ok('updateApiKey', { id: made.id, disabled: true }, admin);
+  assert.equal((await v1('GET', '/v1/inventory', undefined, key)).status, 401);
+  await ok('updateApiKey', { id: made.id, disabled: false, scopes: ['inventory.read', 'products.write'] }, admin);
+  assert.equal((await v1('POST', '/v1/products', { requestId: rid(), products: [{ sku: 'A', name: 'a', price: 1 }] }, key)).status, 200);
+  await ok('deleteApiKey', { id: made.id }, admin);
+  assert.equal((await v1('GET', '/v1/inventory', undefined, key)).status, 401);
+  const rows = google.rows(LOG).filter((r) => r[4] === 'api');
+  assert.ok(rows.some((r) => r[3] === 'key:อ่านอย่างเดียว' && r[7] === 'สำเร็จ'));
+  assert.ok(rows.some((r) => r[7] === 'ต้องเข้าสู่ระบบ') && rows.some((r) => r[7] === 'ไม่มีสิทธิ์'));
+  assert.ok(!JSON.stringify(google.rows(LOG)).includes(key.split('_')[2]));
+});
+
+test('products: create, change price, validate everything first, and a repeat saves once', async () => {
+  const { key } = await shop();
+  const sheet = () => google.rows('สินค้า');
+  assert.equal(sheet().length, 2);
+  assert.deepEqual(sheet()[1].slice(0, 5), ['BK1', 'สมุด', 25.5, 'เล่ม', 'ใช้งาน']);
+  const id = rid();
+  const first = await v1('POST', '/v1/products', { requestId: id, products: [{ sku: 'PEN', price: '16' }, { sku: 'NEW', name: 'ยางลบ', price: 5 }, { sku: 'BK1' }] }, key);
+  assert.deepEqual(first.data, { created: 1, updated: 1, unchanged: 1 });
+  assert.equal(sheet().length, 3);
+  assert.equal(sheet()[0][2], 16);
+  assert.equal(sheet()[0][1], 'ปากกา');
+  assert.deepEqual(await v1('POST', '/v1/products', { requestId: id, products: [{ sku: 'ZZZ', name: 'z', price: 1 }] }, key).then((r) => r.data), first.data);
+  assert.equal(sheet().length, 3);
+  const bad = async (body) => { const before = JSON.stringify(sheet()); const r = await v1('POST', '/v1/products', { requestId: rid(), ...body }, key); assert.equal(r.status, 400, JSON.stringify(body)); assert.equal(JSON.stringify(sheet()), before); return r.error; };
+  assert.match(await bad({ products: [{ sku: 'OK1', name: 'ดี', price: 5 }, { sku: 'bad sku!', name: 'x', price: 5 }] }), /รายการที่ 2/);
+  await bad({ products: [{ sku: 'X', name: 'x', price: 'abc' }] });
+  await bad({ products: [{ sku: 'X', name: 'x', price: 0 }] });
+  await bad({ products: [{ sku: 'X', price: 5 }] });
+  await bad({ products: [{ sku: 'D', name: 'a', price: 1 }, { sku: 'D', name: 'b', price: 2 }] });
+  await bad({ products: [] });
+  await bad({ products: Array.from({ length: 201 }, (_, i) => ({ sku: 'S' + i, name: 'n', price: 1 })) });
+  assert.equal((await v1('POST', '/v1/products', { products: [{ sku: 'X', name: 'x', price: 1 }] }, key)).status, 400);
+  const off = await v1('POST', '/v1/products', { requestId: rid(), products: [{ sku: 'NEW', active: false }] }, key);
+  assert.equal(off.data.updated, 1);
+  assert.equal(sheet()[2][4], 'ปิด');
+  const inv = (await v1('GET', '/v1/inventory', undefined, key)).data;
+  assert.equal(inv.count, 3);
+  assert.deepEqual(inv.products.find((p) => p.sku === 'PEN'), { sku: 'PEN', name: 'ปากกา', price: 16, unit: 'ชิ้น', active: true, stock: 10 });
+  assert.match(google.rows(LOG).filter((r) => r[6] === 'POST /v1/products' && r[7] === 'สำเร็จ')[1][8], /PEN ฿?15\.00 บาท → 16\.00 บาท|PEN 15\.00 บาท → 16\.00 บาท/);
+});
+
+test('stock: receive, count, adjust are all movements, and stock can never go below zero', async () => {
+  const { key, stockOf } = await shop();
+  const send = (items) => v1('POST', '/v1/stock', { requestId: rid(), items }, key);
+  assert.equal(await stockOf('PEN'), 10);
+  const counted = await send([{ sku: 'PEN', kind: 'count', qty: 8 }]);
+  assert.deepEqual(counted.data.items[0], { sku: 'PEN', kind: 'count', previous: 10, change: -2, stock: 8 });
+  assert.equal((await send([{ sku: 'PEN', kind: 'count', qty: 8 }])).data.items[0].change, 0);
+  assert.equal((await send([{ sku: 'PEN', kind: 'adjust', qty: -1, note: 'ชำรุด' }, { sku: 'BK1', kind: 'receive', qty: 6 }])).status, 200);
+  assert.equal(await stockOf('PEN'), 7);
+  assert.equal(await stockOf('BK1'), 10);
+  const rows = google.rows('ความเคลื่อนไหวสต็อก').length;
+  for (const bad of [
+    [{ sku: 'PEN', kind: 'adjust', qty: -1 }],
+    [{ sku: 'PEN', kind: 'adjust', qty: 0, note: 'x' }],
+    [{ sku: 'PEN', kind: 'receive', qty: 0 }],
+    [{ sku: 'PEN', kind: 'receive', qty: 1.5 }],
+    [{ sku: 'PEN', kind: 'steal', qty: 1 }],
+    [{ sku: 'NOPE', kind: 'receive', qty: 1 }],
+    [{ sku: 'BK1', kind: 'receive', qty: 3 }, { sku: 'PEN', kind: 'adjust', qty: -8, note: 'มากเกิน' }]
+  ]) assert.ok([400, 409].includes((await send(bad)).status), JSON.stringify(bad));
+  assert.equal(google.rows('ความเคลื่อนไหวสต็อก').length, rows);
+  assert.equal(await stockOf('BK1'), 10);
+  // รายการเคลื่อนไหวแก้ไม่ได้
+  assert.equal(script({ op: 'commit', ops: [{ op: 'set', sheet: 'stock', row: 2, col: 6, values: [999] }] }).ok, false);
+});
+
+test('sales: amount is worked out on the server, cash and stock move together', async () => {
+  const { key, stockOf, admin } = await shop();
+  const sale = (sales, id = rid()) => v1('POST', '/v1/sales', { requestId: id, sales }, key);
+  const r = await sale([{ externalId: 'T-1', lines: [{ sku: 'PEN', qty: 2, price: 1, amount: 1 }, { sku: 'BK1', qty: 1 }], memberId: 'M001' }, { lines: [{ sku: 'PEN', qty: 1 }] }]);
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.data.sales.map((s) => s.amount), [55.5, 15]);
+  assert.deepEqual(r.data.sales.map((s) => s.no), ['2569-0001', '2569-0002']);
+  assert.ok(r.data.sales.every((s) => UUID.test(s.uid)));
+  assert.equal(await stockOf('PEN'), 7);
+  assert.equal(await stockOf('BK1'), 3);
+  const view = await ok('load', {}, admin);
+  assert.equal(view.cash, 7050);
+  const txns = google.rows(SALES);
+  assert.deepEqual([txns[0][3], txns[0][4], txns[0][5], txns[0][8], txns[0][9]], ['ขายสินค้า', 'M001', 'สมมติ หนึ่ง', 'key:ร้านค้า', 55.5]);
+  assert.equal(txns[0][10], 0);
+  const moves = google.rows('ความเคลื่อนไหวสต็อก').filter((m) => m[4] === 'ขาย');
+  assert.deepEqual(moves.map((m) => [m[3], m[5], m[6]]), [['PEN', -2, 15], ['BK1', -1, 25.5], ['PEN', -1, 15]]);
+  assert.equal(moves[0][7], r.data.sales[0].uid);
+  const log = google.rows(LOG).filter((l) => l[6] === 'POST /v1/sales').at(-1);
+  assert.equal(log[10], r.data.sales.map((s) => s.uid).join(','));
+  assert.equal((await ok('verifyLog', {}, admin)).ok, true);
+  // ส่งซ้ำด้วย requestId หรือ externalId เดิม ไม่ขายซ้ำ
+  const rep = await sale([{ externalId: 'T-1', lines: [{ sku: 'PEN', qty: 2 }] }]);
+  assert.deepEqual(rep.data.sales[0], { externalId: 'T-1', no: '2569-0001', uid: r.data.sales[0].uid, amount: 55.5, repeated: true });
+  assert.equal(google.rows(SALES).length, 2);
+  assert.equal(await stockOf('PEN'), 7);
+  // ขายไม่ได้เมื่อไม่พอ รายการอื่นที่มาด้วยกันก็ไม่ถูกบันทึก
+  const rows = google.rows(SALES).length;
+  const over = await sale([{ lines: [{ sku: 'PEN', qty: 1 }] }, { lines: [{ sku: 'BK1', qty: 4 }] }]);
+  assert.equal(over.status, 409);
+  assert.match(over.error, /BK1/);
+  assert.equal(google.rows(SALES).length, rows);
+  assert.equal(await stockOf('PEN'), 7);
+  assert.equal((await sale([{ lines: [{ sku: 'PEN', qty: 4 }] }, { lines: [{ sku: 'PEN', qty: 4 }] }])).status, 409);
+  for (const bad of [
+    [{ lines: [{ sku: 'NOPE', qty: 1 }] }], [{ lines: [{ sku: 'PEN', qty: 0 }] }], [{ lines: [{ sku: 'PEN', qty: 1.5 }] }],
+    [{ lines: [] }], [{ lines: [{ sku: 'PEN', qty: 1 }], memberId: 'M999' }], [{ externalId: 'a b', lines: [{ sku: 'PEN', qty: 1 }] }],
+    Array.from({ length: 51 }, () => ({ lines: [{ sku: 'PEN', qty: 1 }] }))
+  ]) assert.equal((await sale(bad)).status, 400, JSON.stringify(bad).slice(0, 50));
+  assert.equal(google.rows(SALES).length, rows);
+  await v1('POST', '/v1/products', { requestId: rid(), products: [{ sku: 'PEN', active: false }] }, key);
+  assert.match((await sale([{ lines: [{ sku: 'PEN', qty: 1 }] }])).error, /ปิดการขาย/);
+});
+
+test('sales are refused on a closed day, but a retry of an old sale still returns it', async () => {
+  const { key, admin } = await shop();
+  const sale = (extra) => v1('POST', '/v1/sales', { requestId: rid(), sales: [{ externalId: 'E1', lines: [{ sku: 'PEN', qty: 1 }], ...extra }] }, key);
+  const first = await sale();
+  await ok('closeDay', { counted: '15' }, admin);
+  assert.equal((await v1('POST', '/v1/sales', { requestId: rid(), sales: [{ externalId: 'E2', lines: [{ sku: 'PEN', qty: 1 }] }] }, key)).status, 409);
+  assert.equal((await sale()).data.sales[0].uid, first.data.sales[0].uid);
+  await ok('reopenDay', {}, admin);
+  assert.equal((await v1('POST', '/v1/sales', { requestId: rid(), sales: [{ externalId: 'E2', lines: [{ sku: 'PEN', qty: 1 }] }] }, key)).status, 200);
+});
+
+test('voiding a sale on the web puts the goods back, and the web cannot make a sale itself', async () => {
+  const { key, stockOf, admin, staff } = await shop();
+  const made = (await v1('POST', '/v1/sales', { requestId: rid(), sales: [{ lines: [{ sku: 'PEN', qty: 3 }, { sku: 'BK1', qty: 2 }] }] }, key)).data.sales[0];
+  assert.equal(await stockOf('PEN'), 7);
+  assert.equal((await api('voidTxn', { no: made.no, reason: 'x' }, staff)).ok, false);
+  const v = await ok('voidTxn', { no: made.no, reason: 'ลูกค้าคืน' }, admin);
+  assert.equal(v.cash, -9600);
+  assert.equal(await stockOf('PEN'), 10);
+  assert.equal(await stockOf('BK1'), 4);
+  assert.deepEqual(google.rows('ความเคลื่อนไหวสต็อก').filter((m) => m[4] === 'ยกเลิกขาย').map((m) => [m[3], m[5], m[7]]), [['PEN', 3, 'void:' + made.uid], ['BK1', 2, 'void:' + made.uid]]);
+  assert.equal((await api('voidTxn', { no: made.no, reason: 'ซ้ำ' }, admin)).ok, false);
+  assert.equal(await stockOf('PEN'), 10);
+  assert.equal((await ok('load', {}, admin)).cash, 0);
+  assert.equal((await api('addTxn', { type: 'sale', amount: '100' }, admin)).ok, false);
+  const month = (await ok('report', { month: new Date().toISOString().slice(0, 7) }, admin));
+  assert.ok(month.totals.some((t) => t.key === 'sale' && t.label === 'ขายสินค้า'));
+});
+
+test('two sales that race for the last item cannot both succeed', async () => {
+  const { key, stockOf } = await shop();
+  await v1('POST', '/v1/stock', { requestId: rid(), items: [{ sku: 'PEN', kind: 'count', qty: 1 }] }, key);
+  const sale = (id) => v1('POST', '/v1/sales', { requestId: rid(), sales: [{ externalId: id, lines: [{ sku: 'PEN', qty: 1 }] }] }, key);
+  beforeCommit = () => sale('other');
+  const mine = await sale('mine');
+  assert.equal(mine.status, 409);
+  assert.equal(await stockOf('PEN'), 0);
+  assert.equal(google.rows(SALES).length, 1);
+  assert.equal(google.rows(SALES)[0][7], 'อ้างอิง other');
+});
+
+test('the API still works with an older script, and refuses cleanly with a very old one', async () => {
+  const { key } = await shop();
+  const withAdapter = async (n, work) => {
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url, o) => {
+      const res = await realFetch(url, o);
+      if (JSON.parse(o.body).op !== 'read') return res;
+      const reply = JSON.parse(await res.text());
+      reply.data.adapter = n;
+      return new Response(JSON.stringify(reply));
+    };
+    try { return await work(); } finally { globalThis.fetch = realFetch; }
+  };
+  const v4 = await withAdapter(4, () => v1('GET', '/v1/inventory', undefined, key));
+  assert.equal(v4.status, 200);
+  assert.equal(v4.data.products.find((p) => p.sku === 'PEN').stock, 10);
+  const v3 = await withAdapter(3, () => v1('GET', '/v1/inventory', undefined, key));
+  assert.equal(v3.status, 503);
+  assert.match(v3.error, /อัปเดต Apps Script/);
+});
+
+test('totals by group are calculated by the script, not stored', async () => {
+  const { key } = await shop();
+  const r = script({ op: 'query', sheet: 'stock', groupBy: 'รหัสสินค้า', sum: 'จำนวน' });
+  assert.deepEqual(r.data.groups, { PEN: 10, BK1: 4 });
+  assert.deepEqual(script({ op: 'query', sheet: 'stock', where: [['รหัสสินค้า', '=', 'PEN']], groupBy: 'ประเภท', sum: 6 }).data.groups, { 'รับเข้า': 10 });
+  assert.equal(script({ op: 'query', sheet: 'stock', groupBy: 'ไม่มี', sum: 'จำนวน' }).ok, false);
+  assert.ok(key);
 });

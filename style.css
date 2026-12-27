@@ -114,7 +114,7 @@ legend { font-weight: 700; padding-inline: 6px; }
 .check input { width: 24px; min-height: 24px; flex: none; accent-color: var(--teal); }
 h3 { margin: 0; font-size: 18px; }
 dialog p, dialog small { overflow-wrap: anywhere; }
-.pinline { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 18px; font-weight: 700; letter-spacing: .5px; }
+.pinline { word-break: break-all; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 18px; font-weight: 700; letter-spacing: .5px; }
 
 @media print {
   body:has(dialog[open]) header, body:has(dialog[open]) main, body:has(dialog[open]) nav { display: none !important; }

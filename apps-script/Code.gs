@@ -8,8 +8,9 @@
 
 var TZ = 'Asia/Bangkok';
 // เลข 3 = รู้จักรหัสรายการ (UUID) และบันทึกทุกคำขอ  เลข 4 = Worker กำหนดแผ่นงานและคอลัมน์เองได้ (migrate, query, update)
+// เลข 5 = query รวมยอดตามกลุ่มได้ (groupBy + sum) ใช้คำนวณสต็อกจากรายการเคลื่อนไหวทั้งหมด
 // Worker ใช้เลขนี้ตัดสินว่าจะส่งอะไรเพิ่มได้บ้าง จึงอัปเดต Worker ก่อนหรือหลังสคริปต์ก็ไม่ทำให้ระบบล้ม
-var ADAPTER = 4;
+var ADAPTER = 5;
 var MAX_FAILS = 5;
 var LOCKOUT_SECONDS = 15 * 60;
 
@@ -289,6 +290,15 @@ function matching_(key, where) {
 
 function query_(req) {
   var found = matching_(String(req.sheet), req.where);
+  // รวมยอดตามกลุ่ม เช่น สต็อกของแต่ละสินค้า = ผลรวมของจำนวนที่เคลื่อนไหว ไม่เก็บตัวเลขที่แก้ได้ไว้ที่ไหน
+  if (req.groupBy !== undefined) {
+    var d = def_(String(req.sheet)), g = colIndex_(d, req.groupBy), s = colIndex_(d, req.sum), groups = {};
+    found.forEach(function (r) {
+      var k = String(r.cells[g]);
+      groups[k] = (groups[k] || 0) + (Number(r.cells[s]) || 0);
+    });
+    return { total: found.length, groups: groups };
+  }
   if (req.order === 'desc') found.reverse();
   var limit = Math.min(Number(req.limit) || 200, 1000);
   return { head: def_(String(req.sheet)).head, total: found.length, rows: found.slice(0, limit) };

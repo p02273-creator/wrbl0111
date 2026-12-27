@@ -595,6 +595,7 @@
     const role = state.user.role === 'admin' ? 'ผู้ดูแลระบบ' : isStaff() ? 'ผู้ใช้งาน' : 'สมาชิก';
     openDialog(state.user.name, h('p', {}, role),
       can('log.view') && h('button', { onclick: showLog }, 'บันทึกการใช้งาน'),
+      state.user.role === 'admin' && h('button', { onclick: () => showApiKeys() }, 'กุญแจ API'),
       (can('self.pin') || state.user.mustChange) && h('button', { onclick: () => showChangePin(false) }, 'เปลี่ยน PIN'),
       h('button', { onclick: async () => {
         call('logout').catch(() => {});
@@ -602,6 +603,52 @@
         $('dialog').close();
         showLogin();
       } }, 'ออกจากระบบ'));
+  }
+
+  /* ---------- กุญแจ API สำหรับโปรแกรมหรืออุปกรณ์ภายนอก (เฉพาะผู้ดูแลระบบ) ---------- */
+
+  async function showApiKeys() {
+    const body = h('div', {}, skeleton(4));
+    openDialogWith({ back: 'กลับ', onBack: showAccount }, 'กุญแจ API', body);
+    try {
+      const { keys, scopes } = await call('listApiKeys');
+      const label = (key) => (scopes.find((s) => s.key === key) || {}).label || key;
+      const name = h('input', { id: 'key-name', maxLength: 40, placeholder: 'เช่น เครื่องสแกนหน้าร้าน' });
+      const boxes = permBoxes(scopes, []);
+      body.replaceChildren(
+        h('p', { className: 'hint' }, 'กุญแจใช้ให้โปรแกรมหรืออุปกรณ์ส่งข้อมูลเข้าระบบ เลือกได้ว่ากุญแจแต่ละดอกทำอะไรได้ ถ้ากุญแจรั่วให้ปิดหรือลบได้ทันที'),
+        keys.length ? h('ul', { className: 'list' }, keys.map((k) => h('li', {}, h('button', { className: 'row', onclick: () => showKeyEdit(k, scopes) },
+          h('span', {}, h('b', {}, k.name), h('small', {}, k.scopes.map(label).join(', ')), h('small', {}, `สร้างโดย ${k.createdBy} เมื่อ ${k.created}`)),
+          h('span', { className: k.disabled ? 'error' : 'hint' }, k.disabled ? 'ปิดอยู่' : 'ใช้งาน')))))
+          : emptyState('ยังไม่มีกุญแจ'),
+        h('details', {}, h('summary', {}, 'สร้างกุญแจใหม่'),
+          form([field('ชื่อกุญแจ', name), h('h3', {}, 'กุญแจนี้ทำอะไรได้'), boxes.el], 'สร้างกุญแจ', async () => {
+            const made = await call('createApiKey', { name: name.value, scopes: boxes.get() });
+            if (made.repeated) { toast('สร้างกุญแจไปแล้ว ถ้าไม่ได้คัดลอกไว้ ให้ลบแล้วสร้างใหม่'); showApiKeys(); } else showNewKey(made);
+          })));
+    } catch (err) { body.replaceChildren(retryBox(err.message, showApiKeys)); }
+  }
+
+  function showNewKey(made) {
+    openDialogWith({ back: 'เสร็จแล้ว', onBack: showApiKeys }, `สร้างกุญแจ "${made.name}" แล้ว`,
+      h('p', { className: 'error' }, 'คัดลอกกุญแจนี้ตอนนี้ จะไม่แสดงอีก ใส่ในหัว Authorization: Bearer <กุญแจ> ห้ามส่งให้คนที่ไม่เกี่ยวข้อง'),
+      h('p', { className: 'pinline', id: 'new-key' }, made.key),
+      copyButton(made.key));
+  }
+
+  function showKeyEdit(k, scopes) {
+    const error = h('p', { className: 'error', role: 'alert' });
+    const name = h('input', { id: 'key-edit-name', maxLength: 40, value: k.name });
+    const boxes = permBoxes(scopes, k.scopes);
+    openDialogWith({ back: 'กลับ', onBack: showApiKeys }, k.name,
+      form([field('ชื่อกุญแจ', name), h('h3', {}, 'กุญแจนี้ทำอะไรได้'), boxes.el], 'บันทึก', async () => {
+        await call('updateApiKey', { id: k.id, name: name.value, scopes: boxes.get() });
+        toast('บันทึกแล้ว');
+        showApiKeys();
+      }),
+      h('button', { onclick: (e) => busy(e.currentTarget, error, async () => { await call('updateApiKey', { id: k.id, disabled: !k.disabled }); toast(k.disabled ? 'เปิดใช้งานแล้ว' : 'ปิดกุญแจแล้ว'); showApiKeys(); }) },
+        k.disabled ? 'เปิดใช้งานกุญแจนี้อีกครั้ง' : 'ปิดกุญแจนี้ชั่วคราว'),
+      confirmButton('ลบกุญแจนี้', async () => { await call('deleteApiKey', { id: k.id }); toast('ลบแล้ว'); showApiKeys(); }, error), error);
   }
 
   // บันทึกทุกคำขอ ใครทำอะไรเมื่อไร ผลเป็นอย่างไร พร้อมผลตรวจว่ามีการแก้หรือลบแถวในชีตหรือไม่
