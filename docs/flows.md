@@ -14,60 +14,84 @@ How the main things work, step by step. See [`architecture.md`](architecture.md)
 
 The browser sends `POST /api` with `{ action, data, token, requestId }`. The Worker answers with `{ ok, data }` or `{ ok:false, error }`.
 
+<!-- diagram:every-web-request -->
+![every web request](img/flows-every-web-request.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
 ```mermaid
+%% name: every-web-request
 flowchart TD
   A["POST /api"] --> B{"Known action?"}
-  B -- "no" --> X1["Refuse"]
-  B -- "yes" --> C{"Open action?<br/>(login, first admin)"}
-  C -- "yes" --> L["Run it without a session<br/>(see Signing in)"]
-  C -- "no" --> D["Check the signed session token"]
-  D -- "bad or expired" --> X2["Refuse: sign in again"]
-  D -- "ok" --> E["Read from Apps Script<br/>users, groups, members, entries,<br/>plus extra sheets the action needs"]
-  E --> F{"User still exists,<br/>PIN not changed since,<br/>not signed out?"}
-  F -- "no" --> X2
-  F -- "yes" --> G["Work out the user's permissions"]
-  G --> H{"Action allowed<br/>for these permissions?"}
-  H -- "no" --> X3["Refuse: no permission"]
+  B -- "no" --> X["Refuse<br/>(the reason is logged)"]
+  B -- "yes" --> C{"Open action?<br/>login, first admin"}
+  C -- "yes" --> L["Run without a session<br/>(see Signing in)"]
+  C -- "no" --> D["Check the signed<br/>session token"]
+  D -- "bad or expired" --> X
+  D -- "ok" --> E["Read from Apps Script<br/>users, groups, members, entries,<br/>and extra tabs the action needs"]
+  E --> F{"User still exists, PIN not<br/>changed, not signed out?"}
+  F -- "no" --> X
+  F -- "yes" --> G["Work out the permissions"]
+  G --> H{"Allowed for these<br/>permissions?"}
+  H -- "no" --> X
   H -- "yes" --> I{"Feature switch on?"}
-  I -- "off" --> X4["Refuse: feature is off"]
-  I -- "on" --> J{"Same requestId already saved?"}
-  J -- "yes" --> R["Return the earlier result<br/>(nothing is saved twice)"]
-  J -- "no" --> K["Run the action:<br/>check amounts, balances, rules,<br/>collect the changes"]
-  K --> M["Add the request-log row<br/>and any outgoing messages<br/>to the same batch"]
-  M --> N["Commit with the version number"]
-  N --> O{"Someone else saved first?"}
+  I -- "off" --> X
+  I -- "on" --> J{"Same requestId<br/>already saved?"}
+  J -- "yes" --> R["Return the earlier result<br/>(nothing saved twice)"]
+  J -- "no" --> K["Run the action: check amounts,<br/>balances and rules"]
+  K --> M["Add the request-log row and<br/>outgoing messages to the batch"]
+  M --> N["Commit with the<br/>version number"]
+  N --> O{"Someone saved first?"}
   O -- "yes, up to 5 tries" --> E
-  O -- "no" --> P["Done: answer the user"]
-  P --> Q["After the answer:<br/>log reads and refusals,<br/>send outgoing messages"]
+  O -- "no" --> P["Answer the user"]
+  P --> Q["Then: log reads and refusals,<br/>send outgoing messages"]
 ```
 
-Every refusal is also recorded in the request log (with the reason).
+</details>
+<!-- /diagram -->
+
+The single "Refuse" box stands for different messages: sign in again, no permission, or the feature is off. Every refusal is recorded in the request log with its reason.
 
 ## 2. Signing in
 
+<!-- diagram:signing-in -->
+![signing in](img/flows-signing-in.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
 ```mermaid
+%% name: signing-in
 flowchart TD
-  A["Username and PIN"] --> B["Count this attempt<br/>per name+machine and per name overall"]
+  A["Username and PIN"] --> B["Count the attempt<br/>per name+machine and per name"]
   B --> C{"Lockout limit reached?"}
-  C -- "yes" --> X1["Refuse: wait 15 minutes"]
-  C -- "no" --> D["Check the PIN<br/>(a fake hash is computed for unknown names,<br/>so the time taken is the same)"]
+  C -- "yes" --> X["Refuse<br/>(too many tries, wrong name or PIN,<br/>or member login is off)"]
+  C -- "no" --> D["Check the PIN<br/>(a fake hash for unknown names,<br/>so the time taken is the same)"]
   D --> E{"Correct?"}
-  E -- "no" --> X2["Refuse: name or PIN wrong"]
-  E -- "yes" --> F{"Member-only account<br/>and member login switched off?"}
-  F -- "yes" --> X3["Refuse: member login is off"]
+  E -- "no" --> X
+  E -- "yes" --> F{"Member-only account and<br/>member login switched off?"}
+  F -- "yes" --> X
   F -- "no" --> G["Clear the attempt counters"]
   G --> H{"Old PIN storage format?"}
-  H -- "yes" --> I["Upgrade the stored hash<br/>(same salt, no one is signed out)"]
-  H -- "no" --> J["Issue a signed 6-hour session token"]
+  H -- "yes" --> I["Upgrade the stored hash<br/>(same salt, nobody signed out)"]
+  H -- "no" --> J["Issue a signed<br/>6-hour session token"]
   I --> J
   J --> K{"Must set own PIN first?<br/>(new member account)"}
   K -- "yes" --> L["Browser asks for a new PIN,<br/>then signs in again"]
-  K -- "no" --> M["Load the screen for this user"]
+  K -- "no" --> M["Load the screen<br/>for this user"]
 ```
+
+</details>
+<!-- /diagram -->
 
 ## 3. Who may do what
 
+<!-- diagram:who-may-do-what -->
+![who may do what](img/flows-who-may-do-what.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
 ```mermaid
+%% name: who-may-do-what
 flowchart TD
   U["User"] --> R{"Role admin?"}
   R -- "yes" --> ALL["Every permission"]
@@ -81,36 +105,54 @@ flowchart TD
   ST -- "no" --> OWNV["Member view:<br/>own balance, own entries, change PIN<br/>(each one is a permission too)"]
 ```
 
+</details>
+<!-- /diagram -->
+
 Permissions are re-read from the Sheet on every request, so an admin's change applies immediately. A user who can manage users but is not an admin cannot create
 admins or hand out `users.manage`. Feature switches (savings, shares, shop, API, outgoing messages, member login) sit on top of permissions.
 
 ## 4. Recording a money entry
 
+<!-- diagram:recording-a-money-entry -->
+![recording a money entry](img/flows-recording-a-money-entry.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
 ```mermaid
+%% name: recording-a-money-entry
 flowchart TD
-  A["addTxn: type, amount, member, note"] --> B{"Permission txn.type?"}
-  B -- "no" --> X1["Refuse"]
-  B -- "yes" --> C{"Type needs approval?<br/>(share refund)"}
-  C -- "yes" --> X2["Refuse: use Request refund"]
+  A["addTxn: type, amount,<br/>member, note"] --> B{"Permission<br/>txn.type?"}
+  B -- "no" --> X["Refuse<br/>(the reason is logged)"]
+  B -- "yes" --> C{"Needs approval?<br/>(share refund)"}
+  C -- "yes" --> X
   C -- "no" --> D{"Feature for this type on?<br/>(savings, shares)"}
-  D -- "no" --> X3["Refuse: feature is off"]
-  D -- "yes" --> E["Which cash box?<br/>shares box for buying and refunding shares,<br/>shop box for everything else"]
-  E --> F{"That box already closed today?"}
-  F -- "yes" --> X4["Refuse: reopen the day first"]
+  D -- "no" --> X
+  D -- "yes" --> E["Which cash box?<br/>shares box: buy and refund shares<br/>shop box: everything else"]
+  E --> F{"That box already<br/>closed today?"}
+  F -- "yes" --> X
   F -- "no" --> G["Parse the amount in satang<br/>(more than 0, within the limit)"]
   G --> H{"Money going out?"}
-  H -- "yes" --> I{"Enough cash in this box?<br/>Enough savings or shares for this member?"}
-  I -- "no" --> X5["Refuse: not enough"]
-  I -- "yes" --> J["Give it a receipt number and a UUID"]
+  H -- "yes" --> I{"Enough cash in this box?<br/>Enough savings or shares?"}
+  I -- "no" --> X
+  I -- "yes" --> J["Give it a receipt number<br/>and a UUID"]
   H -- "no" --> J
   J --> K["Save the entry<br/>(rows are never changed afterwards)"]
 ```
+
+</details>
+<!-- /diagram -->
 
 A mistake is fixed by **voiding**: a new reversing entry in the same box (never an edit). Voiding a shop sale also puts the goods back into stock.
 
 ## 5. Closing the day, one box at a time
 
+<!-- diagram:closing-the-day -->
+![closing the day](img/flows-closing-the-day.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
 ```mermaid
+%% name: closing-the-day
 flowchart TD
   A["Finance counts the cash in one box"] --> B["closeDay: box, counted amount, note"]
   B --> C{"Box already closed today?"}
@@ -125,11 +167,20 @@ flowchart TD
   H --> I["Reopen: an admin can reopen the box<br/>(the closing row is marked reopened)"]
 ```
 
+</details>
+<!-- /diagram -->
+
 The other box is not affected. Old closing rows without a box close both boxes.
 
 ## 6. Share refund approval
 
+<!-- diagram:refund-states -->
+![refund states](img/flows-refund-states.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
 ```mermaid
+%% name: refund-states
 stateDiagram-v2
   [*] --> Waiting : requestRefund (checks shares held, counting other waiting requests)
   Waiting --> Approved : decideRefund approve by a DIFFERENT person
@@ -140,7 +191,16 @@ stateDiagram-v2
   Cancelled --> [*]
 ```
 
+</details>
+<!-- /diagram -->
+
+<!-- diagram:refund-approval -->
+![refund approval](img/flows-refund-approval.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
 ```mermaid
+%% name: refund-approval
 flowchart TD
   A["Approver presses Approve"] --> B{"Same person as the requester?"}
   B -- "yes" --> X1["Refuse: someone else must approve<br/>(admins included)"]
@@ -151,11 +211,20 @@ flowchart TD
   D -- "yes" --> E["One save: the refund entry (share box)<br/>+ the Approved event with the entry UUID"]
 ```
 
+</details>
+<!-- /diagram -->
+
 Every event is a new row in `คำขอคืนหุ้น`; nothing is edited. The status is the latest event.
 
 ## 7. A shop sale (web or API)
 
+<!-- diagram:shop-sale -->
+![shop sale](img/flows-shop-sale.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
 ```mermaid
+%% name: shop-sale
 flowchart TD
   A["Sale: lines of sku and quantity,<br/>optional member"] --> B["Permission shop.sell (web)<br/>or key scope sales.write (API)"]
   B --> C{"Shop feature on?"}
@@ -170,6 +239,9 @@ flowchart TD
   G -- "no" --> H["One save:<br/>a money entry (shop box, receipt number, UUID)<br/>+ a stock movement per line<br/>+ the request-log row<br/>+ outgoing messages (sales)"]
 ```
 
+</details>
+<!-- /diagram -->
+
 Stock is never typed in. It is the sum of `ความเคลื่อนไหวสต็อก` (receive and void are plus, sale is minus).
 Buying stock can be paid in the same save (an expense from the shop box).
 
@@ -177,7 +249,13 @@ Buying stock can be paid in the same save (an expense from the shop box).
 
 Routes: `GET /v1/inventory`, `POST /v1/products`, `POST /v1/stock`, `POST /v1/sales`, `POST /v1/sales/void`.
 
+<!-- diagram:external-api -->
+![external api](img/flows-external-api.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
 ```mermaid
+%% name: external-api
 flowchart TD
   A["Request with Authorization: Bearer wrbl_id_secret"] --> B{"Key looks valid?"}
   B -- "no" --> X1["401"]
@@ -193,32 +271,44 @@ flowchart TD
   G --> H["Answer 200 with the result<br/>(409 for stock or closed-day conflicts)"]
 ```
 
+</details>
+<!-- /diagram -->
+
 Keys are made by the admin, shown once, stored as a hash, and each key lists what it may do.
 
 ## 9. Two-way sync with another app
 
 The same message shapes go both ways. Changes that came in through an API key are not sent back to the app that used that key.
 
+<!-- diagram:two-way-sync -->
+![two way sync](img/flows-two-way-sync.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
 ```mermaid
+%% name: two-way-sync
 sequenceDiagram
   participant O as Other app
-  participant W as This system (Worker)
-  participant S as Google Sheet
-  participant P as Another connected app
+  participant W as This system
+  participant S as Sheet
+  participant P as Third app
 
-  Note over O,W: Inbound: the other app calls the API
-  O->>W: POST /v1/stock with its API key
-  W->>S: one save: stock movements + log row + outbox rows
-  W-->>O: 200 result
-  W->>P: signed POST, same body (outbox: stock)
-  Note over W,O: not sent to the app that sent it,<br/>if its key is chosen as "do not echo to"
+  Note over O,W: Inbound
+  O->>W: POST /v1/stock + API key
+  W->>S: one save: stock, log, outbox
+  W-->>O: 200
+  W->>P: signed POST, same body
+  Note over W,O: Not echoed back to the sender<br/>if its key is "do not echo to"
 
-  Note over W,P: Outbound: a change is made on the web
-  W->>S: one save: change + outbox row per connection
+  Note over W,P: Outbound
+  W->>S: one save: change + outbox
   W-->>W: answer the user first
-  W->>O: signed POST (products, stock, sales or sales.void)
+  W->>O: signed POST (products, stock,<br/>sales or sales.void)
   O-->>W: 2xx = delivered
 ```
+
+</details>
+<!-- /diagram -->
 
 | Direction | Body (same shape) | Header naming the matching endpoint |
 |---|---|---|
@@ -232,7 +322,13 @@ Outgoing messages carry `X-WRBL-Event`, `X-WRBL-Path`, `X-WRBL-Delivery` (the `r
 
 ## 10. Outgoing delivery and retry
 
+<!-- diagram:delivery-states -->
+![delivery states](img/flows-delivery-states.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
 ```mermaid
+%% name: delivery-states
 stateDiagram-v2
   [*] --> Waiting : queued in the same save as the change
   Waiting --> Sent : 2xx answer
@@ -243,7 +339,16 @@ stateDiagram-v2
   Sent --> [*]
 ```
 
+</details>
+<!-- /diagram -->
+
+<!-- diagram:delivery-and-retry -->
+![delivery and retry](img/flows-delivery-and-retry.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
 ```mermaid
+%% name: delivery-and-retry
 flowchart TD
   A["Message to send"] --> B{"Connection on?<br/>Webhooks feature on?"}
   B -- "no" --> X1["Not queued"]
@@ -254,13 +359,22 @@ flowchart TD
   G["Cron every 5 minutes"] --> H["Pick waiting rows whose time has come"] --> C
 ```
 
+</details>
+<!-- /diagram -->
+
 The receiver may see the same message more than once; it should use `requestId` to ignore repeats.
 
 ## 11. Sheet and schema updates
 
 New sheets and new columns are a Worker-only change (`worker/schema.js`); the script only has to be the generic adapter.
 
+<!-- diagram:schema-updates -->
+![schema updates](img/flows-schema-updates.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
 ```mermaid
+%% name: schema-updates
 flowchart TD
   A["Any request: Worker reads from Apps Script"] --> B{"Script adapter version 4 or newer?"}
   B -- "no" --> X1["Skip new features,<br/>old behaviour keeps working"]
@@ -275,20 +389,32 @@ flowchart TD
   H --> I
 ```
 
+</details>
+<!-- /diagram -->
+
 ## 12. Request log and tamper check
 
+<!-- diagram:request-log -->
+![request log](img/flows-request-log.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
 ```mermaid
+%% name: request-log
 flowchart TD
-  A["Every request, allowed or refused"] --> B["Log row:<br/>own UUID, time, user, role, IP, action,<br/>outcome, raw request data, readable message,<br/>request id, transaction UUID"]
+  A["Every request,<br/>allowed or refused"] --> B["Log row: own UUID, time, user,<br/>role, IP, action, outcome,<br/>raw request data, readable message,<br/>request id, transaction UUID"]
   B --> C{"A write?"}
-  C -- "yes" --> D["Saved in the same batch as the data<br/>(no data change without a log row)"]
-  C -- "no (read or refusal)" --> E["Saved just after the answer"]
-  D --> F["Script adds a signature:<br/>HMAC of this row and the previous signature"]
+  C -- "yes" --> D["Saved in the same batch<br/>as the data"]
+  C -- "no (read or refusal)" --> E["Saved just after<br/>the answer"]
+  D --> F["Script adds a signature:<br/>HMAC of this row and<br/>the previous signature"]
   E --> F
-  G["Check the log (admin)"] --> H["Recompute every signature in order"]
+  G["Check the log (admin)"] --> H["Recompute every signature<br/>in order"]
   H --> I{"All match?"}
   I -- "yes" --> J["No edits or deleted rows"]
-  I -- "no" --> K["Report the first row that does not match"]
+  I -- "no" --> K["Report the first row<br/>that does not match"]
 ```
+
+</details>
+<!-- /diagram -->
 
 PINs, tokens and secrets are never written to the log.

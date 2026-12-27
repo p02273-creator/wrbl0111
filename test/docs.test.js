@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { buildReference, features, apiRoutes, hookEvents, actions, catalog, apiScopes, scriptOps, adapterVersion } from '../scripts/gen-docs.mjs';
 import { SCHEMA } from '../worker/schema.js';
+import { blocksOf, nameOf, hashOf } from '../scripts/render-diagrams.mjs';
 
 const read = (path) => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
 const architecture = read('docs/architecture.md');
@@ -46,7 +47,7 @@ test('the main parts of the system are named in the architecture picture', () =>
 test('diagrams are well formed: fences are balanced and every block starts with a known diagram type', () => {
   for (const [name, text] of [['architecture.md', architecture], ['flows.md', flows]]) {
     assert.equal((text.match(/^```/gm) || []).length % 2, 0, `${name}: unbalanced code fences`);
-    const blocks = [...text.matchAll(/```mermaid\n([\s\S]*?)```/g)].map((m) => m[1].trim().split('\n')[0]);
+    const blocks = [...text.matchAll(/```mermaid\n([\s\S]*?)```/g)].map((m) => m[1].trim().split('\n').find((l) => !l.startsWith('%%')));
     assert.ok(blocks.length >= 3, `${name}: expected diagrams`);
     for (const first of blocks) assert.match(first, /^(flowchart (TB|TD|LR|RL)|sequenceDiagram|stateDiagram-v2|erDiagram)$/, `${name}: unknown diagram type "${first}"`);
   }
@@ -58,4 +59,26 @@ test('the rules for keeping the docs current exist and the README points to the 
   assert.match(read('CLAUDE.md'), /docs\/architecture\.md/);
   assert.match(read('README.md'), /docs\/architecture\.md/);
   assert.match(read('.github/pull_request_template.md'), /docs/i);
+});
+
+test('every diagram has a name and a picture that matches its current source (phone apps cannot draw Mermaid)', () => {
+  const manifest = JSON.parse(read('docs/img/manifest.json'));
+  const seen = new Set();
+  for (const file of ['architecture', 'flows']) {
+    const text = read(`docs/${file}.md`);
+    for (const source of blocksOf(text)) {
+      const name = nameOf(source);
+      assert.ok(name, `docs/${file}.md: a diagram has no "%% name: ..." first line`);
+      const key = `${file}/${name}`;
+      seen.add(key);
+      assert.equal(manifest[key], hashOf(source), `diagram "${key}" changed but its picture was not redrawn: run \`npm run docs:images\` and commit docs/img`);
+      const png = new URL(`../docs/img/${file}-${name}.png`, import.meta.url);
+      assert.ok(existsSync(png), `missing picture docs/img/${file}-${name}.png`);
+      const bytes = readFileSync(png);
+      assert.equal(bytes.subarray(1, 4).toString(), 'PNG', `${file}-${name}.png is not a PNG`);
+      assert.ok(bytes.length > 3000, `${file}-${name}.png looks empty`);
+      assert.ok(text.includes(`![${name.replace(/-/g, ' ')}](img/${file}-${name}.png)`), `docs/${file}.md does not show the picture for "${name}" (run \`npm run docs:images\`)`);
+    }
+  }
+  assert.deepEqual(Object.keys(manifest).sort(), [...seen].sort(), 'docs/img/manifest.json lists a diagram that no longer exists, or misses one');
 });
