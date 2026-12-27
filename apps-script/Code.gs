@@ -8,8 +8,10 @@
 
 var TZ = 'Asia/Bangkok';
 // เลข 3 = รู้จักรหัสรายการ (UUID) และบันทึกทุกคำขอ  เลข 4 = Worker กำหนดแผ่นงานและคอลัมน์เองได้ (migrate, query, update)
+// เลข 5 = query รวมยอดตามกลุ่มได้ (groupBy + sum) ใช้คำนวณสต็อกจากรายการเคลื่อนไหวทั้งหมด
+// เลข 6 = ลายเซ็นต่อเนื่องไม่จำเป็นต้องอยู่คอลัมน์สุดท้าย (sigCol) จึงเพิ่มคอลัมน์ต่อท้ายแผ่นบันทึกได้
 // Worker ใช้เลขนี้ตัดสินว่าจะส่งอะไรเพิ่มได้บ้าง จึงอัปเดต Worker ก่อนหรือหลังสคริปต์ก็ไม่ทำให้ระบบล้ม
-var ADAPTER = 4;
+var ADAPTER = 6;
 var MAX_FAILS = 5;
 var LOCKOUT_SECONDS = 15 * 60;
 
@@ -289,6 +291,15 @@ function matching_(key, where) {
 
 function query_(req) {
   var found = matching_(String(req.sheet), req.where);
+  // รวมยอดตามกลุ่ม เช่น สต็อกของแต่ละสินค้า = ผลรวมของจำนวนที่เคลื่อนไหว ไม่เก็บตัวเลขที่แก้ได้ไว้ที่ไหน
+  if (req.groupBy !== undefined) {
+    var d = def_(String(req.sheet)), g = colIndex_(d, req.groupBy), s = colIndex_(d, req.sum), groups = {};
+    found.forEach(function (r) {
+      var k = String(r.cells[g]);
+      groups[k] = (groups[k] || 0) + (Number(r.cells[s]) || 0);
+    });
+    return { total: found.length, groups: groups };
+  }
   if (req.order === 'desc') found.reverse();
   var limit = Math.min(Number(req.limit) || 200, 1000);
   return { head: def_(String(req.sheet)).head, total: found.length, rows: found.slice(0, limit) };
@@ -314,11 +325,16 @@ function cleanDef_(key, d) {
   if (!head.length || head.length > 60) throw new Error('จำนวนคอลัมน์ไม่ถูกต้อง: ' + key);
   var seen = {};
   head.forEach(function (h) { if (!h || seen[h]) throw new Error('หัวคอลัมน์ว่างหรือซ้ำ: ' + key); seen[h] = true; });
-  return {
+  var out = {
     name: String(d.name), head: head,
     numeric: (d.numeric || []).map(Number), timeCols: (d.timeCols || []).map(Number),
     appendOnly: Boolean(d.appendOnly || d.chain), chain: Boolean(d.chain), lazy: Boolean(d.lazy), archived: Boolean(d.archived)
   };
+  if (d.sigCol !== undefined) {
+    out.sigCol = Number(d.sigCol);
+    if (!out.chain || !(out.sigCol >= 0 && out.sigCol < head.length)) throw new Error('sigCol ไม่ถูกต้อง: ' + key);
+  }
+  return out;
 }
 
 // เพิ่มแผ่นหรือคอลัมน์ท้ายตารางได้ แต่ไม่เปลี่ยนชื่อ ไม่สลับลำดับ ไม่ลบคอลัมน์เดิม และไม่ปลดข้อห้าม (เพิ่มได้อย่างเดียว/ลายเซ็น)
@@ -331,7 +347,7 @@ function migrate_(req) {
     if (names[next.name] && names[next.name] !== key) { warnings.push(key + ': ชื่อแผ่นซ้ำกับ ' + names[next.name]); return; }
     if (old) {
       var same = old.name === next.name && old.head.every(function (h, i) { return next.head[i] === h; }) &&
-        (!old.appendOnly || next.appendOnly) && (!old.chain || next.chain);
+        (!old.appendOnly || next.appendOnly) && (!old.chain || next.chain) && (!old.chain || sigAt_(old) === sigAt_(next));
       if (!same) { warnings.push(key + ': เปลี่ยนคอลัมน์เดิมหรือลดข้อห้ามไม่ได้ ข้ามไป'); return; }
     }
     var text = JSON.stringify(next);
@@ -414,8 +430,14 @@ function apply_(o) {
 
 // ลายเซ็นต่อเนื่อง: HMAC ของแถวนี้รวมกับลายเซ็นแถวก่อนหน้า ใช้รหัสลับของระบบเป็นกุญแจ
 // คนที่เข้าไปแก้ชีตโดยไม่มีรหัสลับ จึงคำนวณลายเซ็นใหม่ให้ตรงไม่ได้
+// คอลัมน์ลายเซ็น (เริ่มที่ 0) ถ้าไม่ระบุ sigCol คือคอลัมน์สุดท้าย (แผ่นรุ่นเดิม)
+function sigAt_(def) { return def.sigCol !== undefined ? def.sigCol : def.head.length - 1; }
+
+// ช่องว่างท้ายแถวไม่นับ แถวเก่าที่ยังไม่มีคอลัมน์ใหม่จึงได้ลายเซ็นเท่าเดิม และตรวจผ่านต่อไป
 function chainSig_(prev, cells) {
-  var text = prev + '|' + cells.map(String).join('|');
+  var parts = cells.map(String);
+  while (parts.length && parts[parts.length - 1] === '') parts.pop();
+  var text = prev + '|' + parts.join('|');
   return Utilities.base64Encode(Utilities.computeHmacSha256Signature(text, props_().getProperty('apiSecret')));
 }
 
@@ -436,11 +458,11 @@ function verify_(key) {
   if (!def.chain) throw new Error('แผ่นนี้ไม่มีลายเซ็นต่อเนื่อง');
   var sheet = sheet_(key), last = sheet.getLastRow();
   var rows = last < 2 ? [] : sheet.getRange(2, 1, last - 1, def.head.length).getValues().map(function (row) { return row.map(String); });
-  var prev = 'GENESIS';
+  var prev = 'GENESIS', at = sigAt_(def);
   for (var i = 0; i < rows.length; i++) {
-    var cells = rows[i].slice(0, rows[i].length - 1);
+    var cells = rows[i].filter(function (_, c) { return c !== at; });
     var sig = chainSig_(prev, cells);
-    if (rows[i][rows[i].length - 1] !== sig) return { total: rows.length, ok: false, badRow: i + 2 };
+    if (rows[i][at] !== sig) return { total: rows.length, ok: false, badRow: i + 2 };
     prev = sig;
   }
   return { total: rows.length, ok: true, badRow: 0 };
@@ -469,12 +491,15 @@ function append_(key, rows) {
   var start = sheet.getLastRow() + 1;
   var def = def_(key);
   if (def.chain) {
-    var prev = start > 2 ? String(sheet.getRange(start - 1, def.head.length).getValues()[0][0]) : 'GENESIS';
+    var at = sigAt_(def);
+    var prev = start > 2 ? String(sheet.getRange(start - 1, at + 1).getValues()[0][0]) : 'GENESIS';
     rows = rows.map(function (r) {
-      var cells = r.slice(0, def.head.length - 1);
-      var sig = chainSig_(prev, cells);
+      var row = r.slice(0, def.head.length);
+      while (row.length < def.head.length) row.push('');
+      var sig = chainSig_(prev, row.filter(function (_, c) { return c !== at; }));
       prev = sig;
-      return cells.concat([sig]);
+      row[at] = sig;
+      return row;
     });
   }
   var missing = start + rows.length - 1 - sheet.getMaxRows();
