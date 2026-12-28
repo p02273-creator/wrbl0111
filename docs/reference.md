@@ -49,6 +49,8 @@
 | `retryDelivery` | permission `users.manage` | - | - | - |
 | `listFeatures` | permission `users.manage` | - | - | - |
 | `scriptStatus` | permission `users.manage` | - | - | - |
+| `googleConnect` | permission `users.manage` | autoUpdate | - | - |
+| `googleDisconnect` | permission `users.manage` | - | yes | - |
 | `syncScript` | permission `users.manage` | autoUpdate | - | - |
 | `setFeature` | permission `users.manage` | - | yes | refunds |
 | `activityLog` | permission `log.view` | - | - | - |

@@ -226,22 +226,21 @@ Apps Script รุ่น 5 ขึ้นไปรวมยอดให้เอ�
 - **อัปเดต Apps Script เป็นรุ่น 7** เพื่อเก็บบาร์โค้ด (วางสคริปต์ใหม่ตามเดิม) ถ้ายังเป็นรุ่นเก่า ระบบจะแจ้งตอนบันทึกบาร์โค้ด ส่วนการขายด้วยการสแกนรหัสสินค้า (sku) ใช้ได้เลย
 - **API:** สินค้าส่ง `barcode` ได้ (ส่งค่าว่างเพื่อลบ) และบรรทัดขายใส่ `{"barcode": "...", "qty": 1}` แทน `sku` ได้ (ถ้าใส่ทั้งสองอย่าง ใช้ `sku`) ข้อความที่ส่งออกไปแอปอื่นมีช่อง `barcode` ของสินค้าด้วย
 
-## อัปเดต Apps Script อัตโนมัติ (ไม่ต้องวางโค้ดเอง)
+## อัปเดต Apps Script อัตโนมัติ (ไม่ต้องวางโค้ดเอง ทำทั้งหมดในเบราว์เซอร์)
 
-ปกติทุกครั้งที่ `apps-script/Code.gs` เปลี่ยน ต้องวางโค้ดใหม่ใน Apps Script ด้วยมือ ถ้าตั้งค่าตามนี้ ระบบจะอัปเดตให้เองทุกประมาณ 30 นาที (หรือกด **บัญชี > อัปเดต Apps Script > อัปเดตตอนนี้**)
+ปกติทุกครั้งที่ `apps-script/Code.gs` เปลี่ยน ต้องวางโค้ดใหม่ใน Apps Script ด้วยมือ ถ้าตั้งค่าตามนี้ Worker บน Cloudflare จะอัปเดตให้เองทุกประมาณ 30 นาที (หรือกด **บัญชี > อัปเดต Apps Script > อัปเดตตอนนี้**)
 ถ้าสคริปต์ใหม่ตอบไม่ถูกต้อง ระบบย้อนกลับเวอร์ชันเดิมให้เอง ที่อยู่ `/exec` ไม่เปลี่ยน และทุกครั้งมีบันทึกในหน้าบันทึกการใช้งาน (ผู้ใช้ `system`) ถ้ายังไม่ตั้งค่า ระบบไม่ทำอะไรเลย ใช้วางด้วยมือต่อได้
 
-**คำเตือน:** refresh token ที่ได้มาแก้โค้ด Apps Script ของโรงเรียนได้ ให้เก็บเป็น secret ใน Cloudflare เท่านั้น ห้ามใส่ใน repo ห้ามส่งในแชท และเพิกถอนได้เสมอที่ myaccount.google.com/permissions
+**คำเตือน:** สิทธิ์ที่ให้ Google แก้โค้ด Apps Script ของโรงเรียนได้ ระบบเก็บเป็น token แบบเข้ารหัสด้วย `API_SECRET` (ที่อยู่เฉพาะใน Cloudflare) ไม่แสดงให้ใครเห็นและไม่ลงบันทึก เพิกถอนได้เสมอที่ myaccount.google.com/permissions หรือกด "ยกเลิกการเชื่อมบัญชี Google" ในหน้าอัปเดต
 
-ตั้งค่าครั้งเดียว:
+ตั้งค่าครั้งเดียว (ใช้แค่เบราว์เซอร์):
 1. ที่ script.google.com/home/usersettings เปิด **Google Apps Script API**
 2. ที่ console.cloud.google.com สร้างโปรเจกต์ แล้วเปิด Apps Script API ที่ APIs & Services > Library
 3. APIs & Services > OAuth consent screen ตั้งเป็น External ใส่บัญชีเจ้าของสคริปต์ในรายชื่อ Test users แล้วกด Publish app (กัน token หมดอายุใน 7 วัน)
-4. APIs & Services > Credentials > Create credentials > OAuth client ID ชนิด **Desktop app** จด Client ID และ Client secret
-5. บนคอมพิวเตอร์ที่มี Node.js รัน `GOOGLE_CLIENT_ID=... GOOGLE_CLIENT_SECRET=... node scripts/google-auth.mjs` เปิดลิงก์ที่แสดง เข้าด้วยบัญชีเจ้าของสคริปต์ แล้วคัดลอก refresh token
-6. หา Script ID (Apps Script > Project Settings) และ Deployment ID (Deploy > Manage deployments ต้องเป็น deployment แบบ **เวอร์ชัน** ไม่ใช่ Head)
-7. ใน Cloudflare (Worker > Settings > Variables and Secrets) เพิ่ม secret 5 ตัว: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN`, `APPS_SCRIPT_ID`, `APPS_SCRIPT_DEPLOYMENT_ID`
-8. เปิด **บัญชี > อัปเดต Apps Script** ในเว็บ จะเห็นสถานะ กดอัปเดตตอนนี้ครั้งแรก
+4. APIs & Services > Credentials > Create credentials > OAuth client ID ชนิด **Web application** ใส่ Authorized redirect URI เป็น `https://<ที่อยู่เว็บของคุณ>/oauth/google/callback` (หน้าอัปเดตในเว็บแสดงที่อยู่นี้ให้คัดลอก) แล้วจด Client ID และ Client secret
+5. ใน Cloudflare (Worker > Settings > Variables and Secrets) เพิ่ม secret 2 ตัว: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`
+6. ในเว็บ เมนูบัญชี > อัปเดต Apps Script ใส่ **Script ID** (Apps Script > Project Settings > IDs) แล้วกด **เชื่อมบัญชี Google** เข้าด้วยบัญชีเจ้าของสคริปต์ กดอนุญาต ระบบพากลับมาเอง
+7. Deployment ของเว็บแอปต้องเป็นแบบ **เวอร์ชัน** (Deploy > Manage deployments ไม่ใช่ Head) ระบบอ่านรหัส deployment จาก `APPS_SCRIPT_URL` เอง ไม่ต้องกรอก
+8. กด **อัปเดตตอนนี้** ครั้งแรก
 
 หลังแก้ `apps-script/Code.gs` ต้องรัน `npm run script:build` แล้ว commit `worker/script-source.js` ด้วย (test จะไม่ผ่านถ้าลืม) ปิดฟีเจอร์นี้ได้ที่ บัญชี > เปิด-ปิดฟีเจอร์
-

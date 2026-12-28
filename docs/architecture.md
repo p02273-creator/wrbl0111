@@ -62,7 +62,7 @@ flowchart TB
 | Request log (every call) | Sheet tab `บันทึกทุกคำขอ` | Hash-chained so edits or deleted rows are detected |
 | Old audit log | Sheet tab `ประวัติการใช้งาน` (archived, no longer written) | Kept for history only |
 | Balances view | Sheet tab `ยอดคงเหลือ` (formulas) | Convenience for people reading the Sheet |
-| Users, groups, API keys, connections, feature switches, schema | Apps Script **Script Properties** (`user:`, `group:`, `key:`, `hook:`, `feature:`, `schema:`) | Not in the repo and not in a Sheet tab that gets shared |
+| Users, groups, API keys, connections, feature switches, schema | Apps Script **Script Properties** (`user:`, `group:`, `key:`, `hook:`, `feature:`, `schema:`, `google:` = encrypted Google token) | Not in the repo and not in a Sheet tab that gets shared |
 | Login lockout counters, repeated-request memory, sign-outs | Apps Script **cache** (expires by itself) | Short-lived by nature |
 | Browser session | Signed token in `sessionStorage` (6 hours) | Nothing stored on the server except sign-outs |
 | Camera pictures (barcode scanning) | Nowhere: decoded on the phone, only the barcode number is used | The camera never leaves the browser |
@@ -170,7 +170,7 @@ flowchart TB
 <!-- /diagram -->
 
 - The Worker builds from `main`. Nothing goes to `main` without the owner's approval.
-- The Apps Script updates itself when the `autoUpdate` feature is on and the five Google settings exist in Cloudflare (flow 14 in [`flows.md`](flows.md)); otherwise it is pasted by hand. The Worker reads the script's **adapter version** (`info`) and only uses features the script supports, so updating the
+- The Apps Script updates itself when the `autoUpdate` feature is on and Google is connected (two Cloudflare secrets plus the Connect button in the website) (flow 14 in [`flows.md`](flows.md)); otherwise it is pasted by hand. The Worker reads the script's **adapter version** (`info`) and only uses features the script supports, so updating the
   Worker first or the script first never breaks saving.
 - Sheet tabs and new columns are created by the Worker itself from `worker/schema.js` (the script only enforces safety rules).
 

@@ -2096,12 +2096,19 @@ test('barcodes need the newer Apps Script, so they are refused rather than store
 const GOOGLE_ENV = { GOOGLE_CLIENT_ID: 'cid.apps.example', GOOGLE_CLIENT_SECRET: 'client-secret-xyz', GOOGLE_REFRESH_TOKEN: 'refresh-token-xyz', APPS_SCRIPT_ID: 'SCRIPTID1', APPS_SCRIPT_DEPLOYMENT_ID: 'DEPID1', SCRIPT_CHECK_MINUTES: '0', SCRIPT_VERIFY_WAIT_MS: '0' };
 
 /** Google จำลอง: มี deployment หนึ่งอัน ไฟล์สองไฟล์ และจดทุกคำขอไว้ */
+const m_forms = [];
 function mockGoogle({ description = 'old', versionNumber = 3, head = false, files, failAt, tokenError } = {}) {
   const state = { description, versionNumber: head ? undefined : versionNumber, files: files || [{ name: 'Code', type: 'SERVER_JS', source: 'OLD CODE' }, { name: 'appsscript', type: 'JSON', source: '{"timeZone":"Asia/Bangkok"}' }], versions: 3, puts: [] };
   const handler = (call) => {
     const u = call.url;
     const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
-    if (u.startsWith('https://oauth2.googleapis.com/token')) return tokenError ? json({ error: tokenError }, 400) : json({ access_token: 'at-123' });
+    if (u.startsWith('https://oauth2.googleapis.com/token')) {
+      const form = new URLSearchParams(call.body);
+      m_forms.push(Object.fromEntries(form));
+      if (tokenError) return json({ error: tokenError }, 400);
+      if (form.get('grant_type') === 'authorization_code') return form.get('code') === 'good-code' ? json({ access_token: 'x', refresh_token: 'refresh-from-code' }) : json({ error: 'invalid_grant' }, 400);
+      return form.get('refresh_token') === 'refresh-from-code' || form.get('refresh_token') === 'refresh-token-xyz' ? json({ access_token: 'at-123' }) : json({ error: 'invalid_grant' }, 400);
+    }
     if (call.headers.Authorization !== 'Bearer at-123') return json({ error: { message: 'bad token' } }, 401);
     if (failAt && u.includes(failAt)) return json({ error: { message: 'Apps Script API has not been used in project 1 before' } }, 403);
     return null;
@@ -2120,11 +2127,11 @@ function googleRoutes(m) {
       if (method === 'PUT') { state.puts.push(call.json); state.description = call.json.deploymentConfig.description; state.versionNumber = call.json.deploymentConfig.versionNumber; return reply({}); }
       return reply({ deploymentConfig: { scriptId: 'SCRIPTID1', description: state.description, manifestFileName: 'appsscript', versionNumber: state.versionNumber }, updateTime: '2026-12-28T00:00:00Z' });
     }
-    if (u.endsWith('/projects/SCRIPTID1/content')) {
+    if (/\/projects\/[\w-]+\/content$/.test(u)) {
       if (method === 'PUT') { state.files = call.json.files; state.wrote = true; return reply({}); }
       return reply({ files: state.files });
     }
-    if (u.endsWith('/projects/SCRIPTID1/versions')) { state.versions += 1; state.newVersionDescription = call.json.description; return reply({ versionNumber: state.versions }); }
+    if (/\/projects\/[\w-]+\/versions$/.test(u)) { state.versions += 1; state.newVersionDescription = call.json.description; return reply({ versionNumber: state.versions }); }
     return reply({ error: { message: 'unexpected ' + u } }, 404);
   };
 }
@@ -2275,4 +2282,75 @@ test('the cron job updates the script by itself, only when the feature is on and
     await tick();
     assert.equal(world.calls.length, before);
   } finally { world.restore(); }
+});
+
+
+test('an admin connects Google from the website: no secrets on a computer, the token is stored encrypted, and updates then work', async () => {
+  const { admin, staff } = await start();
+  const m = mockGoogle();
+  const world = googleWorld(m);
+  for (const k of ['GOOGLE_REFRESH_TOKEN', 'APPS_SCRIPT_ID', 'APPS_SCRIPT_DEPLOYMENT_ID']) delete env[k];
+  env.APPS_SCRIPT_URL = 'https://script.example/macros/s/DEPID1/exec';
+  const SCRIPT_ID = 'S'.repeat(30);
+  const origin = 'https://site.example';
+  try {
+    assert.equal((await api('googleConnect', { scriptId: SCRIPT_ID, origin }, staff)).ok, false);
+    assert.equal((await api('googleConnect', { scriptId: 'short', origin }, admin)).ok, false);
+    assert.equal((await api('googleConnect', { scriptId: SCRIPT_ID, origin: 'http://site.example' }, admin)).ok, false);
+    const before = await ok('scriptStatus', {}, admin);
+    assert.equal(before.connected, false);
+    assert.equal(before.needsClient, false);
+    assert.equal((await ok('syncScript', {}, admin)).status, 'not-configured');
+
+    const { url, redirect } = await ok('googleConnect', { scriptId: SCRIPT_ID, origin }, admin);
+    assert.equal(redirect, origin + '/oauth/google/callback');
+    const u = new URL(url);
+    assert.equal(u.origin + u.pathname, 'https://accounts.google.com/o/oauth2/v2/auth');
+    assert.equal(u.searchParams.get('access_type'), 'offline');
+    assert.equal(u.searchParams.get('client_id'), GOOGLE_ENV.GOOGLE_CLIENT_ID);
+    assert.match(u.searchParams.get('scope'), /script\.projects.*script\.deployments/);
+    const state = u.searchParams.get('state');
+
+    const callback = (qs) => worker.fetch(new Request(origin + '/oauth/google/callback?' + qs), env);
+    // state ปลอม หรือ Google ปฏิเสธ: ไม่เก็บอะไร
+    assert.match(await (await callback('code=good-code&state=forged')).text(), /ไม่สำเร็จ/);
+    assert.match(await (await callback('error=access_denied&state=' + encodeURIComponent(state))).text(), /ไม่สำเร็จ/);
+    assert.match(await (await callback('code=bad-code&state=' + encodeURIComponent(state))).text(), /ไม่สำเร็จ/);
+    assert.equal(google.props.has('google:auth'), false);
+
+    const page = await callback('code=good-code&state=' + encodeURIComponent(state));
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /เชื่อมบัญชี Google แล้ว/);
+    assert.equal(m_forms.at(-1).redirect_uri === undefined, false);
+    const stored = google.props.get('google:auth');
+    assert.ok(!stored.includes('refresh-from-code'), 'the refresh token must not be stored in plain text');
+    assert.equal(JSON.parse(stored).scriptId, SCRIPT_ID);
+    const log = google.rows('บันทึกทุกคำขอ').map((r) => r.join('|')).join('\n');
+    assert.ok(!log.includes('refresh-from-code'));
+    assert.match(log, /เชื่อมบัญชี Google/);
+
+    const after = await ok('scriptStatus', {}, admin);
+    assert.equal(after.connected, true);
+    assert.equal(after.connectedBy, 'ครู');
+    const done = await ok('syncScript', {}, admin);
+    assert.equal(done.status, 'updated');
+    assert.ok(world.calls.some((c) => c.url.includes('/projects/' + 'S'.repeat(30) + '/content'))); // ใช้ Script ID ที่เชื่อมไว้
+  } catch (err) { throw err; } finally { world.restore(); env.APPS_SCRIPT_URL = 'https://script.example/exec'; }
+});
+
+test('a connect link expires, a wrong secret cannot read the stored token, and disconnecting removes it', async () => {
+  const { admin } = await start();
+  const link = await import('../worker/google-link.js');
+  const old = await link.signState('k', { scriptId: 'x' }, Date.now() - 11 * 60000);
+  assert.equal(await link.readState('k', old), null);
+  const fresh = await link.signState('k', { scriptId: 'x' });
+  assert.equal((await link.readState('k', fresh)).scriptId, 'x');
+  assert.equal(await link.readState('other', fresh), null);
+  const sealed = await link.seal('k', 'tok');
+  assert.equal(await link.open('k', sealed), 'tok');
+  assert.equal(await link.open('other', sealed), '');
+  assert.equal(link.deploymentIdOf('https://script.google.com/macros/s/AKfy-123_x/exec'), 'AKfy-123_x');
+  google.props.set('google:auth', JSON.stringify({ scriptId: 'S'.repeat(30), sealed, by: 'ครู', at: '2026-12-28' }));
+  assert.equal((await ok('googleDisconnect', {}, admin)).disconnected, true);
+  assert.equal(google.props.has('google:auth'), false);
 });
