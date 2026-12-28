@@ -930,6 +930,7 @@
       isAdmin() && on('api') && ['กุญแจ API', 'ให้โปรแกรมหรืออุปกรณ์ส่งข้อมูลเข้าระบบ', () => showApiKeys()],
       isAdmin() && on('webhooks') && ['เชื่อมต่อแอปอื่น', 'ส่งการเปลี่ยนแปลงสินค้า สต็อก และการขายไปแอปอื่น', () => showHooks()],
       isAdmin() && on('autoUpdate') && ['อัปเดต Apps Script', 'ตรวจและอัปเดตสคริปต์ให้อัตโนมัติ', () => showScriptUpdate()],
+      isAdmin() && ['ฐานข้อมูลหลัก (SQLite)', 'ใช้ SQLite เป็นฐานข้อมูลหลัก มี Google Sheets เป็นสำเนาที่ซิงค์ตาม', () => showSqlite()],
       isAdmin() && ['เปิด-ปิดฟีเจอร์', 'เปิดหรือปิดส่วนต่าง ๆ ของระบบ', () => showFeatures()]
     ].filter(Boolean);
     return [h('h2', {}, 'ผู้ดูแลระบบ'),
@@ -1042,6 +1043,45 @@
           }) }, f.enabled ? 'เปิดอยู่' : 'ปิดอยู่')))),
         error);
     } catch (err) { body.replaceChildren(retryBox(err.message, showFeatures)); }
+  }
+
+  /* ---------- ฐานข้อมูลหลัก SQLite และสำเนา Google Sheets (เฉพาะผู้ดูแลระบบ) ---------- */
+
+  async function showSqlite() {
+    const body = h('div', {}, skeleton(4));
+    openDialogWith({ back: 'ปิด' }, 'ฐานข้อมูลหลัก (SQLite)', body);
+    try {
+      const st = await call('sqliteStatus');
+      const error = h('p', { className: 'error', role: 'alert' });
+      const result = h('div', { role: 'status' });
+      const when = (ms) => (ms ? new Date(ms).toLocaleString('th-TH', { dateStyle: 'medium', timeStyle: 'short' }) : '-');
+      const run = (action, label) => (e) => busy(e.currentTarget, error, async () => { await call(action); toast(label); showSqlite(); });
+      if (!st.available) {
+        body.replaceChildren(h('p', {}, 'ยังไม่ได้ผูกฐานข้อมูล (Durable Object) กับระบบนี้ ระบบจึงใช้ Google Sheets เป็นฐานข้อมูลหลักตามเดิม'),
+          h('p', { className: 'hint' }, 'ตามขั้นตอนใน README หัวข้อ "ฐานข้อมูลหลัก SQLite" แล้วเปิดหน้านี้ใหม่'));
+        return;
+      }
+      if (!st.primary) {
+        body.replaceChildren(h('p', {}, h('b', {}, 'ตอนนี้ใช้ Google Sheets เป็นฐานข้อมูลหลัก')),
+          h('p', {}, 'เมื่อย้ายมาใช้ SQLite ระบบจะคัดลอกข้อมูลทั้งหมดจาก Google Sheets เข้ามา แล้วอ่านเขียนที่ SQLite (เร็วกว่าและใช้ได้แม้ Google ขัดข้อง) ทุกการเปลี่ยนแปลงจะถูกส่งไปเขียนใน Google Sheets ตามลำดับให้เป็นสำเนาที่ตรงกันเสมอ'),
+          h('ul', {}, ['ซิงค์ทางเดียว: SQLite ไป Google Sheets การแก้ชีตด้วยมือจะไม่ถูกอ่านกลับเข้ามา และอาจถูกทับ', 'ระหว่างย้าย (ไม่กี่วินาที) บันทึกรายการไม่ได้ ควรทำตอนไม่มีคนใช้งาน', 'กลับมาใช้ Google Sheets เป็นหลักได้ เมื่อสำเนาในชีตครบแล้ว'].map((t) => h('li', {}, t))),
+          confirmButton('ย้ายมาใช้ SQLite เป็นฐานข้อมูลหลัก', async () => { await call('sqliteImport'); toast('ย้ายแล้ว'); showSqlite(); }, error), error);
+        return;
+      }
+      const stuck = st.stuck && h('div', {}, h('p', { className: 'error' }, `ส่งไปชีตไม่สำเร็จ ${st.stuck.tries} ครั้ง: ${st.stuck.error}`),
+        confirmButton('ข้ามรายการที่ติดค้าง (ข้อมูลในชีตจะขาดรายการนั้น)', async () => { await call('sqliteSkip'); toast('ข้ามแล้ว'); showSqlite(); }, error));
+      body.replaceChildren(h('p', {}, h('b', {}, 'ใช้ SQLite เป็นฐานข้อมูลหลัก · Google Sheets เป็นสำเนา')),
+        h('ul', { className: 'list' }, [['รายการรอส่งไปชีต', String(st.pending)], ['ซิงค์ล่าสุด', when(st.lastSyncAt)], ['ย้ายมาเมื่อ', when(st.importedAt)]].map(([a, b]) => h('li', { className: 'row' }, h('span', {}, a), h('span', {}, b)))),
+        stuck,
+        h('button', { className: 'primary', onclick: run('sqliteSync', 'ซิงค์แล้ว') }, 'ซิงค์ตอนนี้'),
+        h('button', { onclick: (e) => busy(e.currentTarget, error, async () => {
+          const r = await call('sqliteVerify');
+          result.replaceChildren(h('p', { className: r.same ? 'good' : 'error' }, r.same ? 'จำนวนแถวใน SQLite และ Google Sheets ตรงกันทุกแผ่น' : `ยังไม่ตรงกัน${r.pending ? ` (มี ${r.pending} รายการรอส่ง ลองซิงค์ก่อน)` : ''}`),
+            h('ul', { className: 'list' }, r.rows.map((x) => h('li', { className: 'row' }, h('span', {}, x.name), h('span', { className: x.sqlite === x.sheet_rows ? '' : 'error' }, `${x.sqlite} / ${x.sheet_rows === null ? '-' : x.sheet_rows}`)))));
+        }) }, 'ตรวจความตรงกันกับ Google Sheets'), result,
+        confirmButton('กลับไปใช้ Google Sheets เป็นฐานข้อมูลหลัก', async () => { await call('sqliteRevert'); toast('กลับไปใช้ Google Sheets แล้ว'); showSqlite(); }, error),
+        error);
+    } catch (err) { body.replaceChildren(retryBox(err.message, showSqlite)); }
   }
 
   /* ---------- อัปเดต Apps Script อัตโนมัติ (เฉพาะผู้ดูแลระบบ) ---------- */

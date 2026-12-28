@@ -1,5 +1,5 @@
 {
-  "architecture/big-picture": "3a7cdd4a78fd85be",
+  "architecture/big-picture": "2e44abc419b505dd",
   "architecture/layers-of-protection": "8908fd54bc2ba47d",
   "architecture/data-model-money": "dfded3a252172fbb",
   "architecture/data-model-shop": "d0c8022e4b49ff21",
@@ -24,5 +24,6 @@
   "flows/pos-screen": "87280114001f4477",
   "flows/requisition-flow": "500c645a57fb298d",
   "flows/closing-by-denomination": "1cc7ce2622a929d9",
-  "flows/year-end": "665690ec59717481"
+  "flows/year-end": "665690ec59717481",
+  "flows/sqlite-primary": "edd6c07f175d2c22"
 }
