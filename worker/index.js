@@ -869,9 +869,9 @@ function countedDetail(data, counted, db) {
   const given = data.denoms && typeof data.denoms === 'object' ? data.denoms : fail('ข้อมูลการนับไม่ถูกต้อง');
   let total = 0;
   const parts = [];
-  for (const [key, value] of Object.entries(given)) {
-    if (!DENOMS.includes(key)) fail('ไม่รู้จักชนิดเงิน ' + key);
-    const n = Number(value);
+  for (const key of Object.keys(given)) if (!DENOMS.includes(key)) fail('ไม่รู้จักชนิดเงิน ' + key);
+  for (const key of DENOMS.filter((k) => Object.hasOwn(given, k))) { // เรียงจากชนิดใหญ่ไปเล็กเสมอ
+    const n = Number(given[key]);
     if (!Number.isInteger(n) || n < 0 || n > 100000) fail(`จำนวน ${key} ไม่ถูกต้อง`);
     if (!n) continue;
     total += Math.round(Number(key) * 100) * n;
@@ -995,7 +995,7 @@ function memberStatement(data, { db }) {
 /** แยกบรรทัดแบบ "ชื่อ, ชั้น" (คั่นด้วยจุลภาคหรือแท็บ รองรับเครื่องหมายคำพูดแบบ CSV) ข้ามบรรทัดหัวตาราง */
 function parseMemberLines(csv) {
   const lines = String(csv || '').replace(/^﻿/, '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  if (lines.length && /^(ชื่อ|name)\b/i.test(lines[0])) lines.shift();
+  if (lines.length && /^(ชื่อ|name)\s*[,\t]/i.test(lines[0])) lines.shift();
   return lines.map((line) => {
     const cells = [];
     let cur = '', quoted = false;

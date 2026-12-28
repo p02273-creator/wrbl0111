@@ -1576,7 +1576,7 @@ const setFeature = (key, enabled, token) => api('setFeature', { key, enabled }, 
 test('only an admin can switch features, everything starts on, and the choice is stored and logged', async () => {
   const { admin, staff } = await start();
   const list = (await ok('listFeatures', {}, admin)).features;
-  assert.deepEqual(list.map((f) => [f.key, f.enabled]), [['savings', true], ['shares', true], ['shop', true], ['api', true], ['webhooks', true], ['requisition', true], ['autoUpdate', true], ['memberLogin', true]]);
+  assert.deepEqual(list.map((f) => [f.key, f.enabled]), [['savings', true], ['shares', true], ['shop', true], ['api', true], ['webhooks', true], ['requisition', true], ['export', true], ['statement', true], ['denominations', true], ['yearEnd', true], ['autoUpdate', true], ['memberLogin', true]]);
   assert.ok(list.every((f) => f.label && f.description));
   assert.equal((await api('listFeatures', {}, staff)).ok, false);
   assert.equal((await setFeature('shop', false, staff)).ok, false);
@@ -2541,5 +2541,99 @@ test('a requisition cannot be paid after the day is closed or when the cash has 
   await ok('decideRequisition', { id: req.id, decision: 'reject', note: 'เงินไม่พอ' }, boss.token);
   assert.equal((await ok('setFeature', { key: 'requisition', enabled: false }, admin)).features.find((f) => f.key === 'requisition').enabled, false);
   assert.equal((await api('requestRequisition', { amount: '10', purpose: 'x' }, asker.token)).ok, false);
+});
+
+/* ---------- ส่งออกข้อมูล ใบสรุปบัญชี นับตามชนิด เครื่องมือปลายปี ---------- */
+
+test('export gives CSV files only to people with the export permission, protects against formulas, and respects its switch', async () => {
+  const { admin, staff, txn } = await start();
+  await ok('addMembers', { members: [{ name: '=HYPERLINK("http://x")', room: 'ป.6, ห้อง "1"' }] }, admin);
+  await txn('deposit', '100');
+  assert.equal((await api('exportData', { table: 'members' }, staff)).ok, false);
+  const reader = await userWith(admin, 'exporter', ['export.data']);
+  const members = await ok('exportData', { table: 'members' }, reader.token);
+  assert.match(members.filename, /^wrbl-members-\d{4}-\d{2}-\d{2}\.csv$/);
+  assert.ok(members.csv.startsWith('﻿'));
+  const lines = members.csv.trim().split('\r\n');
+  assert.equal(lines[0].replace('﻿', ''), 'รหัส,ชื่อ,ชั้น,สถานะ,เงินฝาก,หุ้น,ยอดซื้อสินค้า');
+  assert.equal(lines[1], 'M001,สมมติ หนึ่ง,ป.5/1,ใช้งาน,100,0,0');
+  assert.ok(!lines[2].split(',')[1].startsWith('=') && lines[2].includes('HYPERLINK(""http://x"")'), lines[2]); // ชื่อที่ขึ้นต้นด้วยเครื่องหมายสูตรถูกตัดออกตั้งแต่ตอนรับข้อมูล และตอนส่งออกกันซ้ำอีกชั้น
+  assert.ok(lines[2].includes('"ป.6, ห้อง ""1"""'));
+  const txns = await ok('exportData', { table: 'txns' }, admin);
+  assert.equal(txns.rows, 1);
+  assert.match(txns.csv, /ฝากเงิน/);
+  await ok('closeDay', { box: 'shop', counted: '100' }, admin);
+  assert.equal((await ok('exportData', { table: 'closings' }, admin)).rows, 1);
+  assert.equal((await api('exportData', { table: 'users' }, admin)).ok, false);
+  await ok('setFeature', { key: 'export', enabled: false }, admin);
+  assert.equal((await api('exportData', { table: 'members' }, admin)).ok, false);
+});
+
+test('a member statement shows running balances for a date range, and needs the history permission and its switch', async () => {
+  const { admin, staff, txn } = await start();
+  await txn('deposit', '100');
+  await txn('buyShare', '50');
+  await txn('withdraw', '30');
+  const full = await ok('memberStatement', { id: 'M001' }, staff);
+  assert.deepEqual(full.rows.map((r) => [r.label, r.balanceSavings, r.balanceShares]), [['ฝากเงิน', 10000, 0], ['ซื้อหุ้น', 10000, 5000], ['ถอนเงิน', 7000, 5000]]);
+  assert.deepEqual(full.closing, { savings: 7000, shares: 5000 });
+  assert.equal(full.member.name, 'สมมติ หนึ่ง');
+  const tomorrow = new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10);
+  const later = await ok('memberStatement', { id: 'M001', from: tomorrow }, staff);
+  assert.equal(later.rows.length, 0);
+  assert.deepEqual(later.opening, { savings: 7000, shares: 5000 });
+  assert.equal((await api('memberStatement', { id: 'M001', from: 'not-a-date' }, staff)).ok, false);
+  assert.equal((await api('memberStatement', { id: 'M999' }, staff)).ok, false);
+  const none = await userWith(admin, 'nohistory', ['txn.deposit']);
+  assert.equal((await api('memberStatement', { id: 'M001' }, none.token)).ok, false);
+  await ok('setFeature', { key: 'statement', enabled: false }, admin);
+  assert.equal((await api('memberStatement', { id: 'M001' }, staff)).ok, false);
+});
+
+test('counting by denomination must add up to the counted amount, is stored with the closing, and respects its switch', async () => {
+  const { admin } = await start();
+  await ok('addTxn', { type: 'opening', amount: '1000.50' }, admin);
+  const bad = await api('closeDay', { box: 'shop', counted: '1000.50', denoms: { '500': 1, '100': 4 } }, admin);
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /ไม่ตรง/);
+  assert.equal((await api('closeDay', { box: 'shop', counted: '1000.50', denoms: { '3': 1 } }, admin)).ok, false);
+  assert.equal((await api('closeDay', { box: 'shop', counted: '1000.50', denoms: { '500': -1 } }, admin)).ok, false);
+  const done = await ok('closeDay', { box: 'shop', counted: '1000.50', denoms: { '500': 1, '100': 4, '50': 2, '0.5': 1, '20': 0 } }, admin);
+  assert.equal(done.detail, '500×1, 100×4, 50×2, 0.5×1');
+  assert.equal(google.rows('ปิดยอดรายวัน')[0][9], '500×1, 100×4, 50×2, 0.5×1');
+  assert.equal((await ok('load', {}, admin)).closings[0].detail, '500×1, 100×4, 50×2, 0.5×1');
+  await ok('reopenDay', { box: 'shop' }, admin);
+  await ok('setFeature', { key: 'denominations', enabled: false }, admin);
+  assert.equal((await api('closeDay', { box: 'shop', counted: '1000.50', denoms: { '500': 1 } }, admin)).ok, false);
+  assert.equal((await ok('closeDay', { box: 'shop', counted: '1000.50' }, admin)).detail, '');
+});
+
+test('year-end tools: import a list, promote whole classes at once, close graduates who have no balance, with permissions and a switch', async () => {
+  const { admin, staff, txn } = await start();
+  const csv = 'ชื่อ,ชั้น\n"สมศรี, ใจดี",ป.6/1\nสมหมาย\tป.6/1\nสมปอง,ป.5/1\n';
+  const clerk = await userWith(admin, 'clerk3', ['members.edit']);
+  assert.equal((await api('importMembers', { csv }, clerk.token)).ok, false);
+  assert.equal(await ok('importMembers', { csv }, admin), 3);
+  assert.equal((await api('importMembers', { csv: 'สมปอง,ป.5/1' }, admin)).ok, false);
+  assert.equal((await api('importMembers', { csv: '' }, admin)).ok, false);
+  const names = (await ok('load', {}, admin)).members.map((m) => [m.name, m.room]);
+  assert.deepEqual(names, [['สมมติ หนึ่ง', 'ป.5/1'], ['สมศรี, ใจดี', 'ป.6/1'], ['สมหมาย', 'ป.6/1'], ['สมปอง', 'ป.5/1']]);
+  // เลื่อนชั้นพร้อมกัน: ป.5/1 เป็น ป.6/1 และ ป.6/1 เป็น ม.1 ไม่ซ้อนกัน
+  await txn('deposit', '10');
+  assert.equal((await api('promoteRooms', { moves: [{ from: 'ป.5/1', to: 'ป.6/1' }] }, staff)).ok, false);
+  assert.equal((await api('promoteRooms', { moves: [] }, clerk.token)).ok, false);
+  assert.equal((await api('promoteRooms', { moves: [{ from: 'ป.5/1', to: 'ก' }, { from: 'ป.5/1', to: 'ข' }] }, clerk.token)).ok, false);
+  const moved = await ok('promoteRooms', { moves: [{ from: 'ป.5/1', to: 'ป.6/1' }, { from: 'ป.6/1', to: 'ม.1' }] }, clerk.token);
+  assert.equal(moved.moved, 4);
+  assert.deepEqual((await ok('load', {}, admin)).members.map((m) => m.room), ['ป.6/1', 'ม.1', 'ม.1', 'ป.6/1']);
+  // ปิดบัญชีผู้จบ: คนที่มีเงินฝากอยู่ ถูกข้ามและรายงานกลับ
+  const result = await ok('closeGraduates', { room: 'ป.6/1' }, clerk.token);
+  assert.equal(result.closed, 1);
+  assert.deepEqual(result.skipped.map((x) => [x.id, x.savings]), [['M001', 1000]]);
+  const members = (await ok('load', {}, admin)).members;
+  assert.deepEqual(members.map((m) => m.active), [true, true, true, false]);
+  assert.equal((await api('closeGraduates', { room: 'ไม่มีชั้นนี้' }, clerk.token)).ok, false);
+  await ok('setFeature', { key: 'yearEnd', enabled: false }, admin);
+  assert.equal((await api('promoteRooms', { moves: [{ from: 'ม.1', to: 'ม.2' }] }, clerk.token)).ok, false);
 });
 
