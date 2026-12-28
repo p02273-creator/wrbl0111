@@ -2617,7 +2617,11 @@ function withSqlite() {
   const net = { down: false };
   const hub = new Hub({
     sql: nodeSql(new DatabaseSync(':memory:')), secret: env.API_SECRET, defs: SCHEMA, scriptUrl: env.APPS_SCRIPT_URL,
-    fetchFn: async (url, init) => { if (net.down) throw new Error('offline'); return real(url, init); },
+    fetchFn: async (url, init) => {
+      if (net.down) throw new Error('offline');
+      const fake = net.override && net.override(JSON.parse(init.body));
+      return fake ? new Response(JSON.stringify(fake)) : real(url, init);
+    },
     trigger: (fn) => { jobs.push(fn().catch(() => {})); }
   });
   env.DB = { idFromName: () => 'wrbl', get: () => ({ fetch: async (url, init) => Response.json(await hub.handle(JSON.parse(init.body))) }) };
@@ -2689,7 +2693,7 @@ test('sessions, PINs and permissions carry over the move, and the move is refuse
     google.sheets.get('บันทึกทุกคำขอ').cells[2][7] = 'แก้ด้วยมือ';
     const refused = await api('sqliteImport', {}, admin);
     assert.equal(refused.ok, false);
-    assert.match(refused.error, /ลายเซ็น/);
+    assert.match(refused.error, /ชีตตรวจพบว่าบันทึกถูกแก้ไข.*แถวที่? ?\d|แถว 3/);
     assert.equal((await ok('sqliteStatus', {}, admin)).primary, false);
     google.sheets.get('บันทึกทุกคำขอ').cells[2][7] = google.rows('บันทึกทุกคำขอ')[1][7]; // (ยังผิดอยู่ ใช้ล้างด้านล่าง)
   } finally { sq.off(); }
@@ -2750,6 +2754,42 @@ test('a stuck copy is reported, can be skipped by an admin, and without the bind
   } finally { sq.off(); }
   assert.equal((await ok('sqliteStatus', {}, admin)).available, false);
   assert.match((await api('sqliteImport', {}, admin)).error, /Durable Object/);
+});
+
+test('if the Sheet itself says the log is intact but the recomputed signatures differ, the move goes ahead and only new entries are verified from there', async () => {
+  const { admin } = await start();
+  const sq = withSqlite();
+  try {
+    // ทำให้ SQLite คำนวณซ้ำแล้วไม่ตรงกับที่เก็บในชีต แต่ชีตเองยืนยันว่าบันทึกครบ (จำลองข้อมูลที่อ่านออกมาในรูปที่ต่างจากที่ชีตใช้ตรวจ)
+    google.sheets.get('บันทึกทุกคำขอ').cells[2][7] = 'รูปที่ต่างกัน';
+    sq.net.override = (body) => (body.op === 'verifyLog' ? { ok: true, data: { total: 99, ok: true, badRow: 0 } } : null);
+    const moved = await ok('sqliteImport', {}, admin);
+    sq.net.override = null;
+    assert.equal(moved.primary, true);
+    // ส่วนเดิมถือว่าผ่านแล้ว บันทึกใหม่ต่อสายและตรวจได้
+    assert.equal((await ok('verifyLog', {}, admin)).ok, true);
+    await ok('addTxn', { type: 'income', amount: '5', note: 'หลังย้าย' }, admin);
+    const after = await ok('verifyLog', {}, admin);
+    assert.equal(after.ok, true);
+    assert.ok(after.total > 3);
+    // แก้บันทึกใหม่ (หลังย้าย) ใน SQLite ต้องตรวจพบ และแก้แถวสุดท้ายของส่วนเดิมก็ตรวจพบ
+    sq.hub.sql.run("UPDATE rows SET cells = json_set(cells, '$[7]', 'แก้') WHERE sheet = 'activity' AND n = (SELECT MAX(n) FROM rows WHERE sheet = 'activity')");
+    assert.equal((await ok('verifyLog', {}, admin)).ok, false);
+  } finally { sq.off(); }
+});
+
+test('the move reports the row the Sheet found edited, and refuses when the Sheet cannot be asked', async () => {
+  const { admin } = await start();
+  const sq = withSqlite();
+  try {
+    google.sheets.get('บันทึกทุกคำขอ').cells[2][7] = 'แก้ด้วยมือ';
+    const refused = await api('sqliteImport', {}, admin);
+    assert.equal(refused.ok, false);
+    assert.match(refused.error, /เริ่มที่แถว 3/);
+    sq.net.override = (body) => (body.op === 'verifyLog' ? { ok: false, error: 'script' } : null);
+    assert.match((await api('sqliteImport', {}, admin)).error, /Apps Script/);
+    assert.equal((await ok('sqliteStatus', {}, admin)).primary, false);
+  } finally { sq.off(); }
 });
 
 test('the database object calls fetch the way Cloudflare requires, and SQLITE_DISABLED bypasses it', async () => {
