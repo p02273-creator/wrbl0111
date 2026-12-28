@@ -15,6 +15,11 @@
 }
 :root[data-theme=light] { color-scheme: light; }
 :root[data-theme=dark] { color-scheme: dark; }
+/* สีหน้าจอที่ผู้ใช้เลือกเอง (ค่าเริ่มต้นไม่มี data-palette) */
+:root[data-palette=navy] { --teal: light-dark(#1e3a8a, #1e3a8a); --link: light-dark(#1d4ed8, #93c5fd); --field: light-dark(#e8eefb, #17223f); --line: light-dark(#c7d2ea, #2d3d63); --bg: light-dark(#ffffff, #0b1226); --ink: light-dark(#0f1c3f, #e7ecfa); --soft: light-dark(#51608a, #a5b1d6); }
+:root[data-palette=indigo] { --teal: light-dark(#4c1d95, #4c1d95); --link: light-dark(#6d28d9, #c4b5fd); --field: light-dark(#f0eafb, #221846); --line: light-dark(#d9cdf0, #3d2f6b); --bg: light-dark(#ffffff, #130d26); --ink: light-dark(#26104d, #eee9fb); --soft: light-dark(#66548c, #b8abd9); }
+:root[data-palette=sunset] { --teal: light-dark(#92400e, #92400e); --link: light-dark(#b45309, #fbbf24); --field: light-dark(#fbf1e3, #2f2012); --line: light-dark(#ecd5b5, #5a3d20); --bg: light-dark(#ffffff, #1b130a); --ink: light-dark(#3d1e07, #f8eddc); --soft: light-dark(#7a5a3a, #d3b894); }
+:root[data-palette=slate] { --teal: light-dark(#334155, #334155); --link: light-dark(#334155, #cbd5e1); --field: light-dark(#eef1f5, #1e2733); --line: light-dark(#d3dae3, #3a4656); --bg: light-dark(#ffffff, #0f141b); --ink: light-dark(#0f172a, #e5e9ef); --soft: light-dark(#55627a, #aab4c4); }
 * { box-sizing: border-box; min-width: 0; }
 [hidden] { display: none !important; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.55 Anuphan, "Noto Sans Thai", sans-serif; overflow-x: clip; }
@@ -141,6 +146,25 @@ nav button { position: relative; }
 .scan-status.error { color: var(--bad); }
 .scan-box { display: grid; gap: 12px; }
 .scan-manual { display: grid; gap: 8px; }
+
+/* สรุปปิดกะและกราฟ */
+.kpi { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.kpi > div { background: var(--field); border-radius: var(--radius); padding: 10px 12px; }
+.kpi small { display: block; color: var(--soft); font-size: 14px; }
+.kpi b { font-size: 20px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.good { color: var(--link); }
+.chart { width: 100%; height: auto; display: block; }
+.chart .axis { stroke: var(--line); stroke-width: 1; }
+.chart .inc, .chart .exp { fill: none; stroke-width: 2.5; stroke-linejoin: round; stroke-linecap: round; }
+.chart .inc { stroke: var(--link); } .chart .exp { stroke: var(--bad); }
+.chart .inc-dot { fill: var(--link); } .chart .exp-dot { fill: var(--bad); }
+.chart text { fill: var(--soft); font-size: 10px; }
+.legend { display: flex; gap: 16px; color: var(--soft); font-size: 14px; }
+.legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-inline-end: 6px; vertical-align: -1px; }
+.inc-fill { background: var(--link); } .exp-fill { background: var(--bad); }
+.cats > li { padding: 6px 0; }
+.cat .track { display: block; height: 10px; border-radius: 5px; background: var(--field); overflow: hidden; }
+.cat .track > span { display: block; height: 100%; }
 
 @media print {
   body:has(dialog[open]) header, body:has(dialog[open]) main, body:has(dialog[open]) nav { display: none !important; }
