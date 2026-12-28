@@ -530,11 +530,11 @@ flowchart TD
 <!-- /diagram -->
 <!-- /diagram -->
 
-The shift summary card at the top of the Shop screen shows today's bills, total, cash and transfer; the drawer total is shown only to people with `cash.view`.
+The sales-today card at the top of the Shop screen shows today's bills, total, cash and transfer; the drawer total is shown only to people with `cash.view`.
 
 **Charts** (Reports tab, *Graph*; permission `report.view`; action `chartData`): the server adds up income (sales including transfers, plus other income) and expense
 (buying stock, other expenses) per day, or per month for *this year* and *all*. Cancelled entries are taken off their original type. Deposits, withdrawals, shares and opening cash are not
 income or expense. The screen draws a line chart and category bars itself (no chart library, so the strict security policy is untouched).
 
-**Colour themes**: five palettes (emerald, navy, indigo, sunset, slate) chosen in Account menu; stored only in that device's browser, no server data.
+**Colour themes**: five palettes (teal, ocean, plum, amber, graphite) chosen in Account menu; stored only in that device's browser, no server data.
 

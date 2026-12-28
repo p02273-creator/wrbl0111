@@ -59,10 +59,10 @@
   const baht = (satang) => money(satang) + ' บาท';
 
   // สีหน้าจอ (ตั้งได้เองที่เมนูบัญชี เก็บเฉพาะในเครื่องนี้ ไม่กระทบคนอื่นหรือข้อมูล)
-  const PALETTES = [['emerald', 'เขียวมรกต (ปกติ)'], ['navy', 'น้ำเงิน'], ['indigo', 'ม่วง'], ['sunset', 'ส้มทอง'], ['slate', 'เทาเรียบ']];
-  const readPalette = () => { try { return localStorage.getItem('wrbl-palette') || 'emerald'; } catch { return 'emerald'; } };
+  const PALETTES = [['teal', 'เขียวน้ำทะเล (ปกติ)'], ['ocean', 'ฟ้าครามทะเล'], ['plum', 'ม่วงบ๊วย'], ['amber', 'เหลืองอำพัน'], ['graphite', 'เทาถ่าน']];
+  const readPalette = () => { try { return localStorage.getItem('wrbl-palette') || 'teal'; } catch { return 'teal'; } };
   function applyPalette(name) {
-    const ok = PALETTES.some(([key]) => key === name) && name !== 'emerald';
+    const ok = PALETTES.some(([key]) => key === name) && name !== 'teal';
     if (ok) document.documentElement.setAttribute('data-palette', name); else document.documentElement.removeAttribute('data-palette');
     try { localStorage.setItem('wrbl-palette', name); } catch { /* ใช้ได้จนกว่าจะปิดหน้า */ }
   }
@@ -1121,7 +1121,7 @@
   // สรุปยอดขายวันนี้ (ปิดกะ): บิล ยอดรวม แยกเงินสดกับโอน เงินในลิ้นชักตามระบบเห็นเฉพาะผู้มีสิทธิ์ดูเงินสด
   function shiftCard(t) {
     const cell = (label, value) => h('div', {}, h('small', {}, label), h('b', {}, value));
-    return h('section', { className: 'shift' }, h('h2', {}, 'สรุปยอดขายวันนี้' + (t.closed ? ' (ปิดยอดแล้ว)' : '')),
+    return h('section', { className: 'shift' }, h('h2', {}, 'ยอดขายวันนี้' + (t.closed ? ' (ปิดยอดแล้ว)' : '')),
       h('div', { className: 'kpi' }, cell('จำนวนบิล', t.bills + ' บิล'), cell('ยอดขายรวม', baht(t.total)), cell('เงินสด', baht(t.cash)), cell('โอน/พร้อมเพย์', baht(t.transfer))),
       t.drawer !== null && h('p', { className: 'hint' }, `เงินในลิ้นชักตามระบบ (ร้านค้า) ${baht(t.drawer)} รวมเงินตั้งต้นและรายการอื่นของกล่องนี้ ยอดโอนไม่อยู่ในลิ้นชัก`));
   }
