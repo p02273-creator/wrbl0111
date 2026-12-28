@@ -2434,3 +2434,12 @@ test('chart data: income and expense by day and by category, voids taken off, de
   assert.match(yearly.points[0].label, /^\d{4}-\d{2}$/);
   assert.equal((await ok('chartData', { range: 'all' }, admin)).totals.income, 14050);
 });
+
+
+test('today\'s entries tell the POS screen how a sale was paid', async () => {
+  const { admin } = await shop();
+  await ok('sellItems', { lines: [{ sku: 'PEN', qty: 1 }], payment: 'transfer' }, admin);
+  await ok('sellItems', { lines: [{ sku: 'PEN', qty: 1 }] }, admin);
+  const list = (await ok('load', {}, admin)).todayTxns.filter((t) => t.label === 'ขายสินค้า');
+  assert.deepEqual(list.map((t) => t.payment).sort(), ['เงินสด', 'โอน/พร้อมเพย์']);
+});
