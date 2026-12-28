@@ -532,6 +532,8 @@ function append_(key, rows) {
   }
   var missing = start + rows.length - 1 - sheet.getMaxRows();
   if (missing > 0) sheet.insertRowsAfter(sheet.getMaxRows(), missing + 200);
+  // แถวที่สั้นกว่าหัวตารางเติมช่องว่างให้ครบ (Sheets ไม่ยอมรับแถวที่ความกว้างไม่เท่ากับช่วง)
+  rows = rows.map(function (r) { var row = r.slice(0, def.head.length); while (row.length < def.head.length) row.push(''); return row; });
   var range = sheet.getRange(start, 1, rows.length, def.head.length);
   range.setNumberFormats(rows.map(function () {
     return def.head.map(function (_, i) { return def.numeric.indexOf(i + 1) >= 0 ? '#,##0.00' : '@'; });
