@@ -185,7 +185,16 @@ export class SqlStore {
     const rows = this.rows(key).map((r) => r.map(String));
     let prev = 'GENESIS';
     const at = SqlStore.sigAt(def);
-    for (let i = 0; i < rows.length; i++) {
+    // แถวที่ชีตตรวจผ่านแล้วตอนย้ายข้อมูล (จุดยึด) ไม่ต้องคำนวณใหม่ ตรวจเฉพาะว่าแถวสุดท้ายของส่วนนั้นยังเหมือนตอนย้าย แล้วตรวจต่อจากนั้นไป
+    let from = 0;
+    const anchor = this.meta('anchor:' + key);
+    if (anchor) {
+      const { n, sig } = JSON.parse(anchor);
+      if (rows.length < n || (n > 0 && rows[n - 1][at] !== sig)) return { total: rows.length, ok: false, badRow: Math.max(2, Math.min(rows.length, n) + 1) };
+      prev = n > 0 ? sig : 'GENESIS';
+      from = n;
+    }
+    for (let i = from; i < rows.length; i++) {
       const sig = await this.sig(prev, rows[i].filter((_, c) => c !== at));
       if (rows[i][at] !== sig) return { total: rows.length, ok: false, badRow: i + 2 };
       prev = sig;

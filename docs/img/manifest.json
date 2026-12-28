@@ -25,5 +25,5 @@
   "flows/requisition-flow": "500c645a57fb298d",
   "flows/closing-by-denomination": "1cc7ce2622a929d9",
   "flows/year-end": "665690ec59717481",
-  "flows/sqlite-primary": "edd6c07f175d2c22"
+  "flows/sqlite-primary": "0e32a890e3a52777"
 }
