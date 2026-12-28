@@ -223,7 +223,7 @@
 
   function visibleTabs() {
     const show = {
-      record: () => TYPES.some((t) => can('txn.' + t.key)) || can('txn.viewToday') || can('refund.approve'),
+      record: () => TYPES.some((t) => can('txn.' + t.key)) || can('txn.viewToday') || can('refund.approve') || can('requisition.request') || can('requisition.approve'),
       shop: () => on('shop') && ['shop.view', 'shop.sell', 'shop.stock', 'shop.products'].some(can),
       members: () => can('users.manage'),
       close: () => can('day.close') || can('day.reopen') || can('closings.view'),
@@ -294,8 +294,8 @@
   }
 
   function recordView() {
-    if (boxesOn().every((b) => state.closed[b])) return [...boxesOn().map(closedNotice), refundSection(), can('txn.viewToday') && todaySection()];
-    if (!allowedTypes().length) return [refundSection(), can('txn.viewToday') ? todaySection() : (can('refund.approve') ? null : emptyState('ไม่มีรายการให้บันทึก'))];
+    if (boxesOn().every((b) => state.closed[b])) return [...boxesOn().map(closedNotice), refundSection(), requisitionSection(), can('txn.viewToday') && todaySection()];
+    if (!allowedTypes().length) return [refundSection(), requisitionSection(), can('txn.viewToday') ? todaySection() : (can('refund.approve') || can('requisition.request') || can('requisition.approve') ? null : emptyState('ไม่มีรายการให้บันทึก'))];
     const allowed = allowedTypes();
     if (!allowed.some((t) => t.key === draft.type)) draft.type = allowed.length ? allowed[0].key : draft.type;
     const type = TYPES.find((t) => t.key === draft.type);
@@ -304,7 +304,7 @@
         type: 'button', 'aria-pressed': String(t.key === draft.type), onclick: () => { draft.type = t.key; render(); }
       }, t.label)));
     // กล่องเงินของรายการนี้ปิดยอดแล้ว บันทึกไม่ได้ ส่วนอีกกล่องยังบันทึกได้ตามปกติ
-    if (state.closed[boxOf(type.key)]) return [h('section', {}, typeButtons, closedNotice(boxOf(type.key))), refundSection(), can('txn.viewToday') && todaySection()];
+    if (state.closed[boxOf(type.key)]) return [h('section', {}, typeButtons, closedNotice(boxOf(type.key))), refundSection(), requisitionSection(), can('txn.viewToday') && todaySection()];
     const amount = h('input', { id: 'amount', className: 'money', inputMode: 'decimal', autocomplete: 'off', placeholder: '0', value: draft.amount, oninput: () => { draft.amount = amount.value; checkAmount(); }, onblur: () => checkAmount() });
     const amountMsg = h('small', { className: 'field-msg', 'aria-live': 'polite' });
     // ตรวจทันทีระหว่างพิมพ์ ส่วนเซิร์ฟเวอร์ยังตรวจซ้ำทุกครั้งตอนบันทึก
@@ -332,7 +332,7 @@
       type.member || type.admin
         ? h('details', { open: Boolean(draft.note) }, h('summary', {}, 'เพิ่มหมายเหตุ (ไม่ใส่ก็ได้)'), field('หมายเหตุ', note))
         : field('เป็นค่าอะไร', note)
-    ], 'ดูสรุปก่อนบันทึก', async () => confirmTxn(type)), refundSection(), can('txn.viewToday') && todaySection()];
+    ], 'ดูสรุปก่อนบันทึก', async () => confirmTxn(type)), refundSection(), requisitionSection(), can('txn.viewToday') && todaySection()];
   }
 
   function confirmTxn(type) {
@@ -409,7 +409,63 @@
 
   /* ---------- คำขอคืนหุ้น ---------- */
 
-  const pendingForMe = () => (state && state.user && can('refund.approve') ? (state.refunds || []).filter((r) => r.status === 'รออนุมัติ' && r.requestedBy !== state.user.name).length : 0);
+  const waitingForMe = (list, perm) => (can(perm) ? (list || []).filter((r) => r.status === 'รออนุมัติ' && r.requestedBy !== state.user.name).length : 0);
+  const pendingForMe = () => (state && state.user ? waitingForMe(state.refunds, 'refund.approve') + (on('requisition') ? waitingForMe(state.requisitions, 'requisition.approve') : 0) : 0);
+
+  /* ---------- เบิกเงิน ---------- */
+
+  function requisitionSection() {
+    const list = state.requisitions || [];
+    const canAsk = on('requisition') && can('requisition.request');
+    if (!on('requisition') || (!canAsk && !list.length)) return null;
+    return h('section', {}, h('h2', {}, 'เบิกเงิน'),
+      canAsk && h('button', { className: 'primary', onclick: showRequisitionRequest }, 'ขอเบิกเงิน'),
+      list.length > 0 && h('ul', { className: 'list' }, list.map((r) => h('li', {}, h('button', { className: 'row', onclick: () => showRequisition(r) },
+        h('span', {}, h('b', {}, r.purpose), h('small', {}, [`ขอโดย ${r.requestedBy}`, r.status === 'รออนุมัติ' ? '' : `${r.status}โดย ${r.decidedBy}`].filter(Boolean).join(' · '))),
+        h('span', {}, h('b', {}, money(r.amount)), h('small', { className: r.status === 'รออนุมัติ' ? '' : r.status === 'อนุมัติแล้ว' ? 'hint' : 'error' }, r.status)))))));
+  }
+
+  function showRequisitionRequest() {
+    const amount = h('input', { id: 'req-amount', className: 'money', inputMode: 'decimal', autocomplete: 'off', placeholder: '0' });
+    const purpose = h('input', { id: 'req-purpose', maxLength: 100, autocomplete: 'off', placeholder: 'เช่น ซื้อวัตถุดิบทำขนม' });
+    openDialogWith({ back: 'ยกเลิก' }, 'ขอเบิกเงิน',
+      h('p', { className: 'hint' }, 'ยังไม่ได้รับเงิน ต้องให้คนอื่นที่มีสิทธิ์อนุมัติก่อน เงินจะออกจากกล่องเงินร้านค้า'),
+      form([field('จำนวนเงิน (บาท)', amount), field('เบิกไปทำอะไร', purpose)], 'ส่งคำขอ', async () => {
+        if (!validAmount(amount.value) || !toSatang(amount.value)) throw new Error('กรุณาใส่จำนวนเงินให้ถูกต้อง');
+        if (!purpose.value.trim()) throw new Error('กรุณาเขียนว่าเบิกไปทำอะไร');
+        await call('requestRequisition', { amount: cleanAmount(amount.value), purpose: purpose.value });
+        $('dialog').close();
+        toast('ส่งคำขอแล้ว รอคนอื่นอนุมัติ');
+        await reload();
+      }));
+  }
+
+  function showRequisition(r) {
+    const error = h('p', { className: 'error', role: 'alert' });
+    const mine = r.requestedBy === state.user.name;
+    const waiting = r.status === 'รออนุมัติ';
+    const reason = h('input', { id: 'req-reason', maxLength: 100, placeholder: 'เช่น ยังไม่จำเป็น', autocomplete: 'off' });
+    openDialog('ขอเบิกเงิน', h('p', { className: 'big' }, baht(r.amount)),
+      h('p', {}, h('b', {}, r.purpose)),
+      h('p', {}, `ขอโดย ${r.requestedBy} เมื่อ ${thaiDate(r.date)} ${r.time} น.`),
+      h('p', {}, 'สถานะ: ' + r.status + (r.decidedBy ? ` โดย ${r.decidedBy}` : '')), r.decisionNote && h('p', {}, 'เหตุผล: ' + r.decisionNote),
+      waiting && !mine && can('requisition.approve') && h('button', { className: 'primary', onclick: (e) => busy(e.currentTarget, error, async () => {
+        const saved = await call('decideRequisition', { id: r.id, decision: 'approve' });
+        applySaved(saved);
+        showReceipt(saved);
+        await reload();
+      }) }, `อนุมัติ จ่ายเงิน ${baht(r.amount)}`),
+      waiting && !mine && can('requisition.approve') && h('details', {}, h('summary', { className: 'danger' }, 'ไม่อนุมัติ'),
+        form([field('เหตุผล', reason)], 'ยืนยันไม่อนุมัติ', async () => {
+          await call('decideRequisition', { id: r.id, decision: 'reject', note: reason.value });
+          $('dialog').close();
+          toast('ไม่อนุมัติแล้ว');
+          await reload();
+        }, 'destructive')),
+      waiting && mine && h('p', { className: 'hint' }, 'ต้องให้คนอื่นอนุมัติ ผู้ขอเองอนุมัติไม่ได้'),
+      waiting && mine && confirmButton('ยกเลิกคำขอนี้', async () => { await call('cancelRequisition', { id: r.id }); $('dialog').close(); toast('ยกเลิกคำขอแล้ว'); await reload(); }, error),
+      error);
+  }
 
   function refundSection() {
     const list = state.refunds || [];

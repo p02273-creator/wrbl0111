@@ -573,3 +573,37 @@ flowchart TD
 Prices, stock and totals are always decided by the server; the received amount and change are only a convenience on the screen. A parked bill stores just SKUs, quantities and the member code in the
 browser (`localStorage`) and is deleted at sign-out. Cancelling a sale needs `txn.void`, as before.
 
+## 17. Money requisition (เบิกเงิน)
+
+Feature switch `requisition`. Someone who needs cash for the co-op (for example to buy ingredients) asks for it; a **different** person approves and hands over the money. Permissions: `requisition.request` and
+`requisition.approve`. Admins are not exempt: nobody approves their own request.
+
+<!-- diagram:requisition-flow -->
+<!-- diagram:requisition-flow -->
+![requisition flow](img/flows-requisition-flow.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
+```mermaid
+%% name: requisition-flow
+flowchart TD
+  A["Requester: amount and purpose<br/>(Record tab, ขอเบิกเงิน)"] --> B{"Enough cash in the shop box<br/>after money already reserved<br/>by waiting requests?"}
+  B -- "no" --> X["Refuse, show the most they can ask"]
+  B -- "yes" --> C["Request saved as an event<br/>(sheet คำขอเบิกเงิน), cash reserved"]
+  C --> D{"Approver: a different person<br/>with requisition.approve"}
+  D -- "cancel (requester only)" --> E["Cancelled"]
+  D -- "reject (reason needed)" --> F["Rejected"]
+  D -- "approve" --> G{"Day open and cash still enough?"}
+  G -- "no" --> X
+  G -- "yes" --> H["Money entry เบิกเงิน:<br/>shop box cash goes down"]
+  H --> I["Event: approved, with the entry id"]
+  I --> J["Cancel the entry later with the normal void<br/>(reversing entry)"]
+```
+
+</details>
+<!-- /diagram -->
+<!-- /diagram -->
+
+While a request waits, its amount is reserved, so total requests can never exceed the cash in the shop box. The money entry counts as an expense in reports and charts. The feature cannot be switched off while a request is waiting.
+The share box is never used for requisitions. The rules about how the money is accounted for afterwards (receipts, returning change) are not built because the co-op's own rules are not known.
+
