@@ -1765,6 +1765,9 @@ async function googleCallback(request, env) {
     const state = await link.readState(env.API_SECRET, url.searchParams.get('state'));
     if (!state) throw new Error('ลิงก์หมดอายุหรือไม่ถูกต้อง กลับไปกดเชื่อมบัญชี Google ใหม่');
     if (url.searchParams.get('error') || !url.searchParams.get('code')) throw new Error('Google ไม่ได้อนุญาต: ' + (url.searchParams.get('error') || 'ไม่ได้รับรหัส'));
+    // ผู้ที่กดเชื่อมต้องยังเป็นผู้ดูแลระบบอยู่ ณ ตอนนี้ (ถ้าถูกลดสิทธิ์หรือลบระหว่างทาง ไม่เก็บอะไร)
+    const who = (await readDb(env, {})).users.find((u) => u.name === state.user);
+    if (!who || !isAdmin(who)) throw new Error('เฉพาะผู้ดูแลระบบเท่านั้นที่เชื่อมบัญชี Google ได้');
     const token = await link.exchangeCode({ clientId: env.GOOGLE_CLIENT_ID, clientSecret: env.GOOGLE_CLIENT_SECRET, code: url.searchParams.get('code'), redirect: url.origin + link.CALLBACK_PATH });
     const record = { scriptId: state.scriptId, sealed: await link.seal(env.API_SECRET, token), by: state.user, at: now().date };
     await store(env, { op: 'commit', ops: [{ op: 'setProp', key: 'google:auth', value: JSON.stringify(record) }] });
