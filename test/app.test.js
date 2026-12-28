@@ -2123,7 +2123,7 @@ function googleRoutes(m) {
     const base = m.handler(call);
     if (base) return base;
     const method = call.method;
-    if (u.endsWith('/deployments/DEPID1')) {
+    if (/\/deployments\/[\w-]+$/.test(u)) {
       if (method === 'PUT') { state.puts.push(call.json); state.description = call.json.deploymentConfig.description; state.versionNumber = call.json.deploymentConfig.versionNumber; return reply({}); }
       return reply({ deploymentConfig: { scriptId: 'SCRIPTID1', description: state.description, manifestFileName: 'appsscript', versionNumber: state.versionNumber }, updateTime: '2026-12-28T00:00:00Z' });
     }
@@ -2435,6 +2435,34 @@ test('chart data: income and expense by day and by category, voids taken off, de
   assert.equal((await ok('chartData', { range: 'all' }, admin)).totals.income, 14050);
 });
 
+
+test('a school-account web app address gives the deployment id, and when it cannot be read the admin can enter it without reconnecting', async () => {
+  const link = await import('../worker/google-link.js');
+  assert.equal(link.deploymentIdOf('https://script.google.com/macros/s/AKfycbxAAAAAAAAAAAAAAAAA/exec'), 'AKfycbxAAAAAAAAAAAAAAAAA');
+  assert.equal(link.deploymentIdOf('https://script.google.com/a/macros/school.ac.th/s/AKfycbxBBBBBBBBBBBBBBBBB/exec'), 'AKfycbxBBBBBBBBBBBBBBBBB');
+  assert.equal(link.deploymentIdOf('https://script.example/exec'), '');
+  const { admin, staff } = await start();
+  const m = mockGoogle();
+  const world = googleWorld(m);
+  for (const k of ['GOOGLE_REFRESH_TOKEN', 'APPS_SCRIPT_ID', 'APPS_SCRIPT_DEPLOYMENT_ID']) delete env[k];
+  const sealed = await link.seal(env.API_SECRET, 'refresh-from-code');
+  google.props.set('google:auth', JSON.stringify({ scriptId: 'S'.repeat(30), sealed, by: 'ครู', at: '2026-12-28' }));
+  try {
+    const st = await ok('scriptStatus', {}, admin);
+    assert.equal(st.connected, true);
+    assert.deepEqual(st.missing, ['APPS_SCRIPT_DEPLOYMENT_ID']);
+    const stuck = await ok('syncScript', {}, admin);
+    assert.equal(stuck.status, 'not-configured');
+    assert.match(stuck.message, /Deployment ID/);
+    assert.equal(world.calls.length, 0);
+    assert.equal((await api('googleSaveSettings', { deploymentId: 'D'.repeat(25) }, staff)).ok, false);
+    assert.equal((await api('googleSaveSettings', { deploymentId: 'short' }, admin)).ok, false);
+    assert.equal((await ok('googleSaveSettings', { deploymentId: 'D'.repeat(25) }, admin)).saved, true);
+    assert.deepEqual((await ok('scriptStatus', {}, admin)).missing, []);
+    assert.equal((await ok('syncScript', {}, admin)).status, 'updated');
+    assert.ok(world.calls.some((c) => c.url.includes('/deployments/' + 'D'.repeat(25))));
+  } finally { world.restore(); }
+});
 
 test('today\'s entries tell the POS screen how a sale was paid', async () => {
   const { admin } = await shop();

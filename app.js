@@ -15,7 +15,7 @@
   // เงินสองกล่อง: ซื้อหุ้นและคืนหุ้นอยู่กล่องเงินหุ้น ที่เหลืออยู่กล่องร้านค้า (ตรงกับ TYPES.box ของ Worker)
   const BOXES = { shop: 'เงินร้านค้า', shares: 'เงินหุ้น' };
   const boxOf = (key) => ({ buyShare: 'shares', refundShare: 'shares', openingShares: 'shares' }[key] || 'shop');
-  const TABS = [['record', 'บันทึก'], ['shop', 'ร้านค้า'], ['members', 'สมาชิก'], ['close', 'ปิดยอด'], ['report', 'รายงาน']];
+  const TABS = [['record', 'บันทึก'], ['shop', 'ร้านค้า'], ['members', 'สมาชิก'], ['close', 'ปิดยอด'], ['report', 'รายงาน'], ['admin', 'ผู้ดูแล']];
   // ไอคอนที่คนทั่วไปคุ้นเคย เป็นข้อความคงที่ในโค้ด ไม่ได้มาจากข้อมูลผู้ใช้
   const svg = (inner) => `<svg viewBox="0 0 24 24" aria-hidden="true">${inner}</svg>`;
   const ICONS = {
@@ -23,6 +23,7 @@
     members: svg('<circle cx="9" cy="8" r="3"/><path d="M3 19c0-3 3-5 6-5s6 2 6 5"/><circle cx="17" cy="9" r="2.5"/><path d="M16 14c3 0 5 1.5 5 4"/>'),
     close: svg('<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>'),
     report: svg('<path d="M5 20V10M12 20V4M19 20v-7"/>'),
+    admin: svg('<path d="M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6z"/><path d="M9 12l2 2 4-4"/>'),
     shop: svg('<path d="M4 4h2l2 11h10l2-8H7"/><circle cx="9" cy="19" r="1.5"/><circle cx="17" cy="19" r="1.5"/>'),
     user: svg('<circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 4-6 8-6s8 2 8 6"/>')
   };
@@ -226,7 +227,8 @@
       shop: () => on('shop') && ['shop.view', 'shop.sell', 'shop.stock', 'shop.products'].some(can),
       members: () => can('users.manage'),
       close: () => can('day.close') || can('day.reopen') || can('closings.view'),
-      report: () => can('report.view')
+      report: () => can('report.view'),
+      admin: () => isAdmin() || can('log.view')
     };
     return TABS.filter(([key]) => show[key]());
   }
@@ -246,7 +248,7 @@
     $('tabs').replaceChildren(...tabs.map(([key, label]) => h('button', {
       onclick: () => { tab = key; render(); scrollTo(0, 0); }, ...(tab === key ? { 'aria-current': 'page' } : {})
     }, icon(key), label, key === 'record' && pendingForMe() > 0 && h('span', { className: 'badge', 'aria-label': `รออนุมัติ ${pendingForMe()} รายการ` }, String(pendingForMe())))));
-    $('main').replaceChildren(...(tabs.length ? { record: recordView, shop: shopView, members: membersView, close: closeView, report: reportView }[tab]()
+    $('main').replaceChildren(...(tabs.length ? { record: recordView, shop: shopView, members: membersView, close: closeView, report: reportView, admin: adminView }[tab]()
       : [emptyState('เมนูจัดการผู้ใช้และสิทธิ์อยู่ที่ปุ่มชื่อบัญชีด้านบน')]));
   }
 
@@ -762,16 +764,28 @@
 
   /* ---------- บัญชีผู้ใช้ ---------- */
 
+  /* ---------- แท็บผู้ดูแล: เครื่องมือของผู้ดูแลระบบอยู่ที่นี่ที่เดียว ---------- */
+
+  const isAdmin = () => state.user.role === 'admin';
+
+  function adminView() {
+    const items = [
+      can('log.view') && ['บันทึกการใช้งาน', 'ดูว่าใครทำอะไร และตรวจว่าบันทึกถูกแก้หรือไม่', showLog],
+      isAdmin() && on('api') && ['กุญแจ API', 'ให้โปรแกรมหรืออุปกรณ์ส่งข้อมูลเข้าระบบ', () => showApiKeys()],
+      isAdmin() && on('webhooks') && ['เชื่อมต่อแอปอื่น', 'ส่งการเปลี่ยนแปลงสินค้า สต็อก และการขายไปแอปอื่น', () => showHooks()],
+      isAdmin() && on('autoUpdate') && ['อัปเดต Apps Script', 'ตรวจและอัปเดตสคริปต์ให้อัตโนมัติ', () => showScriptUpdate()],
+      isAdmin() && ['เปิด-ปิดฟีเจอร์', 'เปิดหรือปิดส่วนต่าง ๆ ของระบบ', () => showFeatures()]
+    ].filter(Boolean);
+    return [h('h2', {}, 'ผู้ดูแลระบบ'),
+      h('ul', { className: 'list' }, items.map(([title, note, open]) => h('li', {}, h('button', { className: 'row', onclick: open }, h('span', {}, h('b', {}, title), h('small', {}, note)), h('span', { 'aria-hidden': 'true' }, '›'))))),
+      h('p', { className: 'hint' }, 'การจัดการผู้ใช้ กลุ่ม และสิทธิ์อยู่ที่แท็บ "สมาชิก"')];
+  }
+
   function showAccount() {
     const role = state.user.role === 'admin' ? 'ผู้ดูแลระบบ' : isStaff() ? 'ผู้ใช้งาน' : 'สมาชิก';
     const palette = h('select', { id: 'palette', onchange: () => applyPalette(palette.value) }, PALETTES.map(([key, label]) => h('option', { value: key }, label)));
     palette.value = readPalette();
     openDialog(state.user.name, h('p', {}, role), field('สีหน้าจอ', palette),
-      can('log.view') && h('button', { onclick: showLog }, 'บันทึกการใช้งาน'),
-      state.user.role === 'admin' && on('api') && h('button', { onclick: () => showApiKeys() }, 'กุญแจ API'),
-      state.user.role === 'admin' && on('webhooks') && h('button', { onclick: () => showHooks() }, 'เชื่อมต่อแอปอื่น'),
-      state.user.role === 'admin' && on('autoUpdate') && h('button', { onclick: () => showScriptUpdate() }, 'อัปเดต Apps Script'),
-      state.user.role === 'admin' && h('button', { onclick: () => showFeatures() }, 'เปิด-ปิดฟีเจอร์'),
       (can('self.pin') || state.user.mustChange) && h('button', { onclick: () => showChangePin(false) }, 'เปลี่ยน PIN'),
       h('button', { onclick: async () => {
         call('logout').catch(() => {});
@@ -785,7 +799,7 @@
 
   async function showHooks() {
     const body = h('div', {}, skeleton(4));
-    openDialogWith({ back: 'กลับ', onBack: showAccount }, 'เชื่อมต่อแอปอื่น', body);
+    openDialogWith({ back: 'ปิด' }, 'เชื่อมต่อแอปอื่น', body);
     try {
       const [{ hooks, events }, { keys }] = await Promise.all([call('listHooks'), call('listApiKeys')]);
       const name = h('input', { id: 'hook-name', maxLength: 40, placeholder: 'เช่น ระบบสต็อกกลาง' });
@@ -856,7 +870,7 @@
 
   async function showFeatures() {
     const body = h('div', {}, skeleton(5));
-    openDialogWith({ back: 'กลับ', onBack: showAccount }, 'เปิด-ปิดฟีเจอร์', body);
+    openDialogWith({ back: 'ปิด' }, 'เปิด-ปิดฟีเจอร์', body);
     try {
       const { features } = await call('listFeatures');
       const error = h('p', { className: 'error', role: 'alert' });
@@ -878,7 +892,7 @@
 
   async function showScriptUpdate() {
     const body = h('div', {}, skeleton(4));
-    openDialogWith({ back: 'กลับ', onBack: showAccount }, 'อัปเดต Apps Script', body);
+    openDialogWith({ back: 'ปิด' }, 'อัปเดต Apps Script', body);
     try {
       const st = await call('scriptStatus');
       const error = h('p', { className: 'error', role: 'alert' });
@@ -893,12 +907,14 @@
       }
       if (!st.connected) {
         const script = h('input', { type: 'text', placeholder: 'Script ID (Apps Script > Project Settings > IDs)', autocomplete: 'off', 'aria-label': 'Script ID' });
+        const deployment = h('input', { type: 'text', placeholder: 'ไม่บังคับ', autocomplete: 'off', 'aria-label': 'Deployment ID' });
         body.replaceChildren(
           h('p', {}, 'ขั้นต่อไป: เชื่อมบัญชี Google ที่เป็นเจ้าของ Apps Script กดปุ่ม แล้วกดอนุญาตที่หน้า Google เสร็จแล้วระบบพากลับมาเอง'),
           h('label', {}, 'Script ID', script),
+          h('label', {}, 'Deployment ID (ไม่ต้องใส่ ถ้าระบบอ่านเองได้)', deployment),
           h('p', { className: 'hint' }, 'ที่อยู่ที่ต้องใส่เป็น Authorized redirect URI: ' + redirect),
           h('button', { className: 'primary', onclick: (e) => busy(e.currentTarget, error, async () => {
-            const r = await call('googleConnect', { scriptId: script.value, origin: location.origin });
+            const r = await call('googleConnect', { scriptId: script.value, deploymentId: deployment.value, origin: location.origin });
             location.href = r.url;
           }) }, 'เชื่อมบัญชี Google'),
           error);
@@ -907,8 +923,18 @@
       const d = st.deployed;
       const state2 = st.error ? st.error : d && d.upToDate ? 'เป็นรุ่นล่าสุดแล้ว' : 'มีรุ่นใหม่ที่ยังไม่ได้อัปเดต';
       const result = h('p', { role: 'status' });
+      const depInput = h('input', { type: 'text', placeholder: 'Deployment ID (Deploy > Manage deployments)', autocomplete: 'off', 'aria-label': 'Deployment ID' });
+      const fixDeployment = st.missing.includes('APPS_SCRIPT_DEPLOYMENT_ID') && h('div', {},
+        h('p', { className: 'error' }, 'ระบบอ่าน Deployment ID จากที่อยู่เว็บแอปไม่ได้ กรุณาใส่เอง'),
+        field('Deployment ID', depInput),
+        h('button', { type: 'button', className: 'primary', onclick: (e) => busy(e.currentTarget, error, async () => {
+          await call('googleSaveSettings', { deploymentId: depInput.value });
+          toast('บันทึกแล้ว');
+          showScriptUpdate();
+        }) }, 'บันทึก Deployment ID'));
       body.replaceChildren(
         h('p', {}, h('b', {}, state2)),
+        fixDeployment,
         h('p', { className: 'hint' }, `รุ่นสคริปต์ที่ใช้อยู่: ${st.running || '-'} · รุ่นล่าสุดของระบบ: ${st.latest.adapter}${d && d.version ? ' · เวอร์ชัน deployment: ' + d.version : ''}${st.connectedBy ? ' · เชื่อมโดย ' + st.connectedBy : ''}`),
         h('p', { className: 'hint' }, 'ระบบตรวจและอัปเดตให้เองทุกประมาณ 30 นาที ปุ่มนี้ใช้เมื่ออยากให้ทำทันที ถ้าสคริปต์ใหม่ใช้ไม่ได้ ระบบย้อนกลับเวอร์ชันเดิมให้เอง'),
         h('button', { className: 'primary', onclick: (e) => busy(e.currentTarget, error, async () => {
@@ -916,7 +942,7 @@
           result.textContent = r.status === 'updated' ? `อัปเดตแล้ว (เวอร์ชัน ${r.from} เป็น ${r.to})`
             : r.status === 'current' ? 'เป็นรุ่นล่าสุดอยู่แล้ว ไม่ต้องทำอะไร'
             : r.status === 'rolled-back' ? 'สคริปต์ใหม่ใช้ไม่ได้ จึงย้อนกลับเป็นเวอร์ชันเดิมแล้ว: ' + (r.message || '')
-            : r.message || 'ทำไม่สำเร็จ';
+            : r.message || 'ทำไม่สำเร็จ (' + r.status + ')';
         }) }, 'อัปเดตตอนนี้'),
         h('button', { type: 'button', onclick: (e) => busy(e.currentTarget, error, async () => {
           if (!confirm('ยกเลิกการเชื่อมบัญชี Google? ระบบจะหยุดอัปเดตอัตโนมัติจนกว่าจะเชื่อมใหม่')) return;
@@ -932,7 +958,7 @@
 
   async function showApiKeys() {
     const body = h('div', {}, skeleton(4));
-    openDialogWith({ back: 'กลับ', onBack: showAccount }, 'กุญแจ API', body);
+    openDialogWith({ back: 'ปิด' }, 'กุญแจ API', body);
     try {
       const { keys, scopes } = await call('listApiKeys');
       const label = (key) => (scopes.find((s) => s.key === key) || {}).label || key;
