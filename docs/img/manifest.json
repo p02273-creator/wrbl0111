@@ -1,5 +1,5 @@
 {
-  "architecture/big-picture": "c2c6b30ff71ff4db",
+  "architecture/big-picture": "ac8aa230bdd0ef19",
   "architecture/layers-of-protection": "8908fd54bc2ba47d",
   "architecture/data-model-money": "dfded3a252172fbb",
   "architecture/data-model-shop": "d0c8022e4b49ff21",
@@ -17,5 +17,6 @@
   "flows/delivery-states": "ffb73425a120cd3d",
   "flows/delivery-and-retry": "2b01b3068282e3ba",
   "flows/schema-updates": "5497a098eab32406",
-  "flows/request-log": "1eb99ef72d297ca9"
+  "flows/request-log": "1eb99ef72d297ca9",
+  "flows/scan-and-sell": "43d8ebdcca6014e0"
 }
