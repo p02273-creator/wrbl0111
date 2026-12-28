@@ -1,7 +1,7 @@
 // เอกสารสถาปัตยกรรมและผังงานต้องตามโค้ดทัน: ถ้าเพิ่มหรือเปลี่ยนส่วนที่ระบุ ต้องอัปเดตเอกสารด้วย (ดู CLAUDE.md)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { buildReference, features, apiRoutes, hookEvents, actions, catalog, apiScopes, scriptOps, adapterVersion } from '../scripts/gen-docs.mjs';
 import { SCHEMA } from '../worker/schema.js';
 import { blocksOf, nameOf, hashOf } from '../scripts/render-diagrams.mjs';
@@ -81,4 +81,31 @@ test('every diagram has a name and a picture that matches its current source (ph
     }
   }
   assert.deepEqual(Object.keys(manifest).sort(), [...seen].sort(), 'docs/img/manifest.json lists a diagram that no longer exists, or misses one');
+});
+
+test('the handoff for a new session exists, is dated, and CLAUDE.md sends new sessions to it', () => {
+  const handoff = read('docs/HANDOFF.md');
+  assert.match(handoff, /Last updated \*\*?\d{4}-\d{2}-\d{2}|Last updated\*?\*? ?:? ?\*?\*?\d{4}-\d{2}-\d{2}/);
+  for (const part of ['GitHub access', 'In progress', 'Go-live', 'Keep this file current', 'First steps']) assert.ok(handoff.toLowerCase().includes(part.toLowerCase()), `docs/HANDOFF.md is missing "${part}"`);
+  assert.match(read('CLAUDE.md'), /docs\/HANDOFF\.md/);
+});
+
+test('no token, key or signing secret has been committed anywhere in the repository', () => {
+  const patterns = [/github_pat_[A-Za-z0-9_]{20,}/, /\bghp_[A-Za-z0-9]{30,}/, /\bgho_[A-Za-z0-9]{30,}/, /whsec_[0-9a-f]{64}/, /wrbl_[0-9a-f]{8}_[A-Za-z0-9_-]{43}/,
+    /-----BEGIN [A-Z ]*PRIVATE KEY-----/, /\bAIza[0-9A-Za-z_-]{35}\b/, /\b1\/\/0[0-9A-Za-z_-]{40,}/];
+  const skip = new Set(['node_modules', '.git', 'img', 'vendor']);
+  const visit = (dir, found) => {
+    for (const name of readdirSync(dir)) {
+      if (skip.has(name)) continue;
+      const path = dir + '/' + name;
+      if (statSync(path).isDirectory()) visit(path, found);
+      else if (/\.(js|mjs|gs|md|json|jsonc|html|css|yml|yaml|txt)$/.test(name) || name === '_headers') {
+        const text = readFileSync(path, 'utf8');
+        for (const p of patterns) if (p.test(text)) found.push(`${path.replace(root, '')}: ${p}`);
+      }
+    }
+    return found;
+  };
+  const root = new URL('..', import.meta.url).pathname.replace(/\/$/, '');
+  assert.deepEqual(visit(root, []), [], 'something that looks like a secret is in the repository: remove it and rotate it');
 });

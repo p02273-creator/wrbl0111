@@ -1,6 +1,9 @@
 # Working rules for this repository
 
-School co-op money system (WRBL). Thai UI, used on Android phones, very little training. Read `docs/architecture.md` first.
+School co-op money system (WRBL). Thai UI, used on Android phones, very little training.
+
+**New session? Read [`docs/HANDOFF.md`](docs/HANDOFF.md) first** (current state, decisions, what is verified, what is in progress, how to work with the owner, how to get GitHub access), then `docs/architecture.md`.
+**Update `docs/HANDOFF.md` at the end of every piece of work** (state, in-progress items, open questions, the "Last updated" date).
 
 ## Keep the documentation current (always)
 
@@ -17,7 +20,8 @@ The diagrams and tables in `docs/` are part of the product. **Every change that 
    so every diagram has a PNG above it. Give each new diagram a first line `%% name: short-name`. The test fails if a diagram changed and its picture did not.
    Needs Chromium plus `npm i --no-save playwright@1 mermaid@11` (the cloud sandbox already has Chromium; on a machine without it, run `npx playwright install chromium`).
    Keep diagrams narrow and vertical (phone friendly): one idea per diagram, merge repeated "Refuse" boxes, avoid wide side-by-side rows.
-6. Mention in the PR description which docs changed. The PR template has a checklist.
+6. Update `docs/HANDOFF.md` if the state, decisions, in-progress work or open items changed.
+7. Mention in the PR description which docs changed. The PR template has a checklist.
 
 Keep diagrams readable: short labels, one idea per diagram, English text with Thai names only where they are real names (sheet tabs, labels).
 
