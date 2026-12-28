@@ -57,6 +57,12 @@
 | `listDeliveries` | permission `users.manage` | - | - | - |
 | `retryDelivery` | permission `users.manage` | - | - | - |
 | `listFeatures` | permission `users.manage` | - | - | - |
+| `sqliteStatus` | permission `users.manage` | - | - | - |
+| `sqliteImport` | permission `users.manage` | - | - | - |
+| `sqliteSync` | permission `users.manage` | - | - | - |
+| `sqliteVerify` | permission `users.manage` | - | - | - |
+| `sqliteRevert` | permission `users.manage` | - | - | - |
+| `sqliteSkip` | permission `users.manage` | - | - | - |
 | `scriptStatus` | permission `users.manage` | - | - | - |
 | `googleConnect` | permission `users.manage` | autoUpdate | - | - |
 | `googleSaveSettings` | permission `users.manage` | - | yes | - |
@@ -179,6 +185,6 @@
 | `outbox` | คิวส่งข้อมูลออก | 12 | - | รหัสการส่ง (UUID) · วันที่ · เวลา · รหัสการเชื่อมต่อ · ชื่อการเชื่อมต่อ · ประเภท · เนื้อหา (JSON) · สถานะ · ครั้งที่ส่ง · ส่งครั้งต่อไป · ผลล่าสุด · ที่มา |
 | `activity` | บันทึกทุกคำขอ | 13 | hash chain, auto-created | รหัสบันทึก (UUID) · วันที่ · เวลา · ผู้ใช้ · ประเภทบัญชี · ที่อยู่ IP · การกระทำ · ผลลัพธ์ · รายละเอียด · รหัสคำขอ · รหัสรายการ (UUID) · ลายเซ็นต่อเนื่อง · รายละเอียดอ่านง่าย |
 
-## Apps Script adapter (version 7) operations
+## Apps Script adapter (version 8) operations
 
-`read`, `commit`, `logTail`, `verifyLog`, `info`, `migrate`, `query`, `verify`
+`read`, `commit`, `logTail`, `verifyLog`, `info`, `migrate`, `query`, `verify`, `dump`
