@@ -1576,7 +1576,7 @@ const setFeature = (key, enabled, token) => api('setFeature', { key, enabled }, 
 test('only an admin can switch features, everything starts on, and the choice is stored and logged', async () => {
   const { admin, staff } = await start();
   const list = (await ok('listFeatures', {}, admin)).features;
-  assert.deepEqual(list.map((f) => [f.key, f.enabled]), [['savings', true], ['shares', true], ['shop', true], ['api', true], ['webhooks', true], ['memberLogin', true]]);
+  assert.deepEqual(list.map((f) => [f.key, f.enabled]), [['savings', true], ['shares', true], ['shop', true], ['api', true], ['webhooks', true], ['autoUpdate', true], ['memberLogin', true]]);
   assert.ok(list.every((f) => f.label && f.description));
   assert.equal((await api('listFeatures', {}, staff)).ok, false);
   assert.equal((await setFeature('shop', false, staff)).ok, false);
@@ -2088,4 +2088,275 @@ test('barcodes need the newer Apps Script, so they are refused rather than store
     assert.equal((await v1('POST', '/v1/products', { requestId: rid(), products: [{ sku: 'PEN', price: '16' }] }, key)).status, 200);
   } finally { globalThis.fetch = realFetch; }
   assert.equal(google.rows('สินค้า')[0][9] || '', '');
+});
+
+
+/* ---------- อัปเดต Apps Script อัตโนมัติ (Google จำลอง) ---------- */
+
+const GOOGLE_ENV = { GOOGLE_CLIENT_ID: 'cid.apps.example', GOOGLE_CLIENT_SECRET: 'client-secret-xyz', GOOGLE_REFRESH_TOKEN: 'refresh-token-xyz', APPS_SCRIPT_ID: 'SCRIPTID1', APPS_SCRIPT_DEPLOYMENT_ID: 'DEPID1', SCRIPT_CHECK_MINUTES: '0', SCRIPT_VERIFY_WAIT_MS: '0' };
+
+/** Google จำลอง: มี deployment หนึ่งอัน ไฟล์สองไฟล์ และจดทุกคำขอไว้ */
+const m_forms = [];
+function mockGoogle({ description = 'old', versionNumber = 3, head = false, files, failAt, tokenError } = {}) {
+  const state = { description, versionNumber: head ? undefined : versionNumber, files: files || [{ name: 'Code', type: 'SERVER_JS', source: 'OLD CODE' }, { name: 'appsscript', type: 'JSON', source: '{"timeZone":"Asia/Bangkok"}' }], versions: 3, puts: [] };
+  const handler = (call) => {
+    const u = call.url;
+    const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
+    if (u.startsWith('https://oauth2.googleapis.com/token')) {
+      const form = new URLSearchParams(call.body);
+      m_forms.push(Object.fromEntries(form));
+      if (tokenError) return json({ error: tokenError }, 400);
+      if (form.get('grant_type') === 'authorization_code') return form.get('code') === 'good-code' ? json({ access_token: 'x', refresh_token: 'refresh-from-code' }) : json({ error: 'invalid_grant' }, 400);
+      return form.get('refresh_token') === 'refresh-from-code' || form.get('refresh_token') === 'refresh-token-xyz' ? json({ access_token: 'at-123' }) : json({ error: 'invalid_grant' }, 400);
+    }
+    if (call.headers.Authorization !== 'Bearer at-123') return json({ error: { message: 'bad token' } }, 401);
+    if (failAt && u.includes(failAt)) return json({ error: { message: 'Apps Script API has not been used in project 1 before' } }, 403);
+    return null;
+  };
+  return { state, handler };
+}
+
+function googleRoutes(m) {
+  return (call) => {
+    const u = call.url, state = m.state;
+    const reply = (body, status = 200) => new Response(JSON.stringify(body), { status });
+    const base = m.handler(call);
+    if (base) return base;
+    const method = call.method;
+    if (u.endsWith('/deployments/DEPID1')) {
+      if (method === 'PUT') { state.puts.push(call.json); state.description = call.json.deploymentConfig.description; state.versionNumber = call.json.deploymentConfig.versionNumber; return reply({}); }
+      return reply({ deploymentConfig: { scriptId: 'SCRIPTID1', description: state.description, manifestFileName: 'appsscript', versionNumber: state.versionNumber }, updateTime: '2026-12-28T00:00:00Z' });
+    }
+    if (/\/projects\/[\w-]+\/content$/.test(u)) {
+      if (method === 'PUT') { state.files = call.json.files; state.wrote = true; return reply({}); }
+      return reply({ files: state.files });
+    }
+    if (/\/projects\/[\w-]+\/versions$/.test(u)) { state.versions += 1; state.newVersionDescription = call.json.description; return reply({ versionNumber: state.versions }); }
+    return reply({ error: { message: 'unexpected ' + u } }, 404);
+  };
+}
+
+/** outside() แต่เก็บ method ไว้ด้วย */
+function googleWorld(m) {
+  const real = globalThis.fetch;
+  const calls = [];
+  const inner = googleRoutes(m);
+  const prior = globalThis.fetch;
+  globalThis.fetch = async (url, o) => {
+    if (String(url).startsWith('https://script.example')) return prior(url, o);
+    const call = { url: String(url), method: o.method || 'GET', headers: o.headers, body: o.body, json: o.body && String(o.body).startsWith('{') ? JSON.parse(o.body) : undefined };
+    calls.push(call);
+    return inner(call);
+  };
+  Object.assign(env, GOOGLE_ENV);
+  return { calls, restore: () => { globalThis.fetch = real; for (const k of Object.keys(GOOGLE_ENV)) delete env[k]; } };
+}
+
+import { buildScriptSource } from '../scripts/gen-script-source.mjs';
+import { SCRIPT_SOURCE, SCRIPT_HASH } from '../worker/script-source.js';
+
+test('the bundled script source always matches apps-script/Code.gs (run npm run script:build after editing it)', () => {
+  assert.equal(buildScriptSource().includes(SCRIPT_HASH), true);
+  assert.equal(SCRIPT_SOURCE, source);
+});
+
+test('auto update is inactive and harmless until the Google settings exist, and only an admin can see or run it', async () => {
+  const { admin, staff } = await start();
+  const world = googleWorld(mockGoogle());
+  for (const k of Object.keys(GOOGLE_ENV)) delete env[k];
+  try {
+    const status = await ok('scriptStatus', {}, admin);
+    assert.equal(status.configured, false);
+    assert.deepEqual(status.missing.sort(), Object.keys(GOOGLE_ENV).filter((k) => k.startsWith('GOOGLE_') || k.startsWith('APPS_')).sort());
+    assert.equal((await ok('syncScript', {}, admin)).status, 'not-configured');
+    assert.equal(world.calls.length, 0);
+    assert.equal((await api('scriptStatus', {}, staff)).ok, false);
+    assert.equal((await api('syncScript', {}, staff)).ok, false);
+  } finally { world.restore(); }
+});
+
+test('an outdated deployment is updated: only Code is replaced, a version is made, the deployment is repointed, then it is current', async () => {
+  const { admin } = await start();
+  const m = mockGoogle();
+  const world = googleWorld(m);
+  try {
+    const before = await ok('scriptStatus', {}, admin);
+    assert.equal(before.configured, true);
+    assert.equal(before.deployed.upToDate, false);
+    const done = await ok('syncScript', {}, admin);
+    assert.equal(done.status, 'updated');
+    assert.equal(done.from, 3);
+    assert.equal(done.to, 4);
+    assert.equal(m.state.files.find((f) => f.name === 'Code').source, source);
+    assert.equal(m.state.files.find((f) => f.name === 'appsscript').source, '{"timeZone":"Asia/Bangkok"}');
+    assert.equal(m.state.newVersionDescription, 'wrbl:' + SCRIPT_HASH);
+    assert.deepEqual(m.state.puts[0].deploymentConfig, { scriptId: 'SCRIPTID1', description: 'wrbl:' + SCRIPT_HASH, manifestFileName: 'appsscript', versionNumber: 4 });
+    assert.equal((await ok('scriptStatus', {}, admin)).deployed.upToDate, true);
+    const again = await ok('syncScript', {}, admin);
+    assert.equal(again.status, 'current');
+    assert.equal(m.state.versions, 4);
+    const log = google.rows('บันทึกทุกคำขอ').map((r) => r.join('|')).join('\n');
+    assert.match(log, /อัปเดต Apps Script/);
+    assert.ok(!log.includes('refresh-token-xyz') && !log.includes('client-secret-xyz') && !log.includes('at-123'));
+    assert.equal(google.props.has('scriptsync'), false);
+  } finally { world.restore(); }
+});
+
+test('if the new script does not answer properly the deployment is rolled back to the old version', async () => {
+  const { admin } = await start();
+  const m = mockGoogle();
+  const world = googleWorld(m);
+  const prior = globalThis.fetch;
+  globalThis.fetch = async (url, o) => {
+    if (String(url).startsWith('https://script.example') && JSON.parse(o.body).op === 'info') return new Response(JSON.stringify({ ok: true, data: { adapter: 1 } }));
+    return prior(url, o);
+  };
+  try {
+    const done = await ok('syncScript', {}, admin);
+    assert.equal(done.status, 'rolled-back');
+    assert.equal(m.state.versionNumber, 3);
+    assert.equal(m.state.description, 'old');
+    assert.equal(m.state.puts.length, 2);
+    assert.equal(google.props.has('scriptsync'), false);
+  } finally { globalThis.fetch = prior; world.restore(); }
+});
+
+test('auto update refuses a project without a Code file and a HEAD deployment, and explains Google errors', async () => {
+  const { admin } = await start();
+  let m = mockGoogle({ files: [{ name: 'appsscript', type: 'JSON', source: '{}' }] });
+  let world = googleWorld(m);
+  try {
+    const res = await api('syncScript', {}, admin);
+    assert.equal(res.ok, false);
+    assert.match(res.error, /ไม่พบไฟล์ Code/);
+    assert.equal(m.state.wrote, undefined);
+  } finally { world.restore(); }
+  m = mockGoogle({ head: true });
+  world = googleWorld(m);
+  try { assert.match((await api('syncScript', {}, admin)).error, /HEAD/); } finally { world.restore(); }
+  m = mockGoogle({ tokenError: 'invalid_grant' });
+  world = googleWorld(m);
+  try { assert.match((await api('syncScript', {}, admin)).error, /refresh token/); } finally { world.restore(); }
+  m = mockGoogle({ failAt: '/deployments/' });
+  world = googleWorld(m);
+  try { assert.match((await api('syncScript', {}, admin)).error, /Apps Script API/); } finally { world.restore(); }
+});
+
+test('a running update blocks a second one, and a stale lock is ignored', async () => {
+  const { admin } = await start();
+  const m = mockGoogle();
+  const world = googleWorld(m);
+  try {
+    google.props.set('scriptsync', JSON.stringify({ at: Date.now(), by: 'x' }));
+    assert.equal((await ok('syncScript', {}, admin)).status, 'busy');
+    assert.equal(world.calls.length, 0);
+    google.props.set('scriptsync', JSON.stringify({ at: Date.now() - 10 * 60 * 1000, by: 'x' }));
+    assert.equal((await ok('syncScript', {}, admin)).status, 'updated');
+    assert.equal(google.props.has('scriptsync'), false);
+  } finally { world.restore(); }
+});
+
+test('the cron job updates the script by itself, only when the feature is on and configured, and checks at most every N minutes', async () => {
+  const { admin } = await start();
+  const m = mockGoogle();
+  const world = googleWorld(m);
+  const tick = async () => { const jobs = []; await worker.scheduled({}, env, { waitUntil: (p) => jobs.push(p) }); await Promise.all(jobs); };
+  try {
+    await ok('setFeature', { key: 'autoUpdate', enabled: false }, admin);
+    await tick();
+    assert.equal(m.state.wrote, undefined);
+    await ok('setFeature', { key: 'autoUpdate', enabled: true }, admin);
+    env.SCRIPT_CHECK_MINUTES = '60';
+    await tick(); // ครั้งแรกหลังเปิด: ตรวจรอบที่แล้วเพิ่งผ่านไปไม่ถึงชั่วโมง จึงยังไม่ทำ
+    assert.equal(m.state.wrote, undefined);
+    env.SCRIPT_CHECK_MINUTES = '0';
+    await tick();
+    assert.equal(m.state.wrote, true);
+    assert.equal(m.state.description, 'wrbl:' + SCRIPT_HASH);
+    const calls = world.calls.length;
+    await tick();
+    assert.ok(world.calls.length > calls); // ตรวจซ้ำ (อ่าน deployment) แต่ไม่เขียนใหม่
+    assert.equal(m.state.versions, 4);
+    for (const k of Object.keys(GOOGLE_ENV)) delete env[k];
+    const before = world.calls.length;
+    await tick();
+    assert.equal(world.calls.length, before);
+  } finally { world.restore(); }
+});
+
+
+test('an admin connects Google from the website: no secrets on a computer, the token is stored encrypted, and updates then work', async () => {
+  const { admin, staff } = await start();
+  const m = mockGoogle();
+  const world = googleWorld(m);
+  for (const k of ['GOOGLE_REFRESH_TOKEN', 'APPS_SCRIPT_ID', 'APPS_SCRIPT_DEPLOYMENT_ID']) delete env[k];
+  env.APPS_SCRIPT_URL = 'https://script.example/macros/s/DEPID1/exec';
+  const SCRIPT_ID = 'S'.repeat(30);
+  const origin = 'https://site.example';
+  try {
+    assert.equal((await api('googleConnect', { scriptId: SCRIPT_ID, origin }, staff)).ok, false);
+    assert.equal((await api('googleConnect', { scriptId: 'short', origin }, admin)).ok, false);
+    assert.equal((await api('googleConnect', { scriptId: SCRIPT_ID, origin: 'http://site.example' }, admin)).ok, false);
+    const before = await ok('scriptStatus', {}, admin);
+    assert.equal(before.connected, false);
+    assert.equal(before.needsClient, false);
+    assert.equal((await ok('syncScript', {}, admin)).status, 'not-configured');
+
+    const { url, redirect } = await ok('googleConnect', { scriptId: SCRIPT_ID, origin }, admin);
+    assert.equal(redirect, origin + '/oauth/google/callback');
+    const u = new URL(url);
+    assert.equal(u.origin + u.pathname, 'https://accounts.google.com/o/oauth2/v2/auth');
+    assert.equal(u.searchParams.get('access_type'), 'offline');
+    assert.equal(u.searchParams.get('client_id'), GOOGLE_ENV.GOOGLE_CLIENT_ID);
+    assert.match(u.searchParams.get('scope'), /script\.projects.*script\.deployments/);
+    const state = u.searchParams.get('state');
+
+    const callback = (qs) => worker.fetch(new Request(origin + '/oauth/google/callback?' + qs), env);
+    // state ปลอม หรือ Google ปฏิเสธ: ไม่เก็บอะไร
+    assert.match(await (await callback('code=good-code&state=forged')).text(), /ไม่สำเร็จ/);
+    assert.match(await (await callback('error=access_denied&state=' + encodeURIComponent(state))).text(), /ไม่สำเร็จ/);
+    assert.match(await (await callback('code=bad-code&state=' + encodeURIComponent(state))).text(), /ไม่สำเร็จ/);
+    assert.equal(google.props.has('google:auth'), false);
+
+    // ผู้กดเชื่อมถูกลดสิทธิ์ก่อนกลับมา: ไม่เก็บอะไร
+    const demoted = JSON.parse(google.props.get('user:ครู'));
+    google.props.set('user:ครู', JSON.stringify({ ...demoted, role: 'staff' }));
+    assert.match(await (await callback('code=good-code&state=' + encodeURIComponent(state))).text(), /เฉพาะผู้ดูแลระบบ/);
+    assert.equal(google.props.has('google:auth'), false);
+    google.props.set('user:ครู', JSON.stringify(demoted));
+    const page = await callback('code=good-code&state=' + encodeURIComponent(state));
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /เชื่อมบัญชี Google แล้ว/);
+    assert.equal(m_forms.at(-1).redirect_uri === undefined, false);
+    const stored = google.props.get('google:auth');
+    assert.ok(!stored.includes('refresh-from-code'), 'the refresh token must not be stored in plain text');
+    assert.equal(JSON.parse(stored).scriptId, SCRIPT_ID);
+    const log = google.rows('บันทึกทุกคำขอ').map((r) => r.join('|')).join('\n');
+    assert.ok(!log.includes('refresh-from-code'));
+    assert.match(log, /เชื่อมบัญชี Google/);
+
+    const after = await ok('scriptStatus', {}, admin);
+    assert.equal(after.connected, true);
+    assert.equal(after.connectedBy, 'ครู');
+    const done = await ok('syncScript', {}, admin);
+    assert.equal(done.status, 'updated');
+    assert.ok(world.calls.some((c) => c.url.includes('/projects/' + 'S'.repeat(30) + '/content'))); // ใช้ Script ID ที่เชื่อมไว้
+  } catch (err) { throw err; } finally { world.restore(); env.APPS_SCRIPT_URL = 'https://script.example/exec'; }
+});
+
+test('a connect link expires, a wrong secret cannot read the stored token, and disconnecting removes it', async () => {
+  const { admin } = await start();
+  const link = await import('../worker/google-link.js');
+  const old = await link.signState('k', { scriptId: 'x' }, Date.now() - 11 * 60000);
+  assert.equal(await link.readState('k', old), null);
+  const fresh = await link.signState('k', { scriptId: 'x' });
+  assert.equal((await link.readState('k', fresh)).scriptId, 'x');
+  assert.equal(await link.readState('other', fresh), null);
+  const sealed = await link.seal('k', 'tok');
+  assert.equal(await link.open('k', sealed), 'tok');
+  assert.equal(await link.open('other', sealed), '');
+  assert.equal(link.deploymentIdOf('https://script.google.com/macros/s/AKfy-123_x/exec'), 'AKfy-123_x');
+  google.props.set('google:auth', JSON.stringify({ scriptId: 'S'.repeat(30), sealed, by: 'ครู', at: '2026-12-28' }));
+  assert.equal((await ok('googleDisconnect', {}, admin)).disconnected, true);
+  assert.equal(google.props.has('google:auth'), false);
 });

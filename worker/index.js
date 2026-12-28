@@ -5,6 +5,8 @@
  */
 
 import { schemaFor, schemaHash } from './schema.js';
+import * as link from './google-link.js';
+import { missingSettings, marker, deployedStatus, updateScript, GoogleError, REQUIRED as SCRIPT_SETTINGS, SCRIPT_ADAPTER } from './script-sync.js';
 
 const TZ = 'Asia/Bangkok';
 const SESSION_SECONDS = 6 * 60 * 60;
@@ -121,6 +123,10 @@ const ACTIONS = {
   listDeliveries: { fn: listDeliveries, perm: 'users.manage' },
   retryDelivery: { fn: retryDelivery, perm: 'users.manage' },
   listFeatures: { fn: (data, { db, user }) => { adminOnly(user); return featuresReply(db); }, perm: 'users.manage' },
+  scriptStatus: { fn: scriptStatus, perm: 'users.manage' },
+  googleConnect: { fn: googleConnect, feature: 'autoUpdate', perm: 'users.manage' },
+  googleDisconnect: { fn: googleDisconnect, perm: 'users.manage', write: true },
+  syncScript: { fn: syncScript, feature: 'autoUpdate', perm: 'users.manage' },
   setFeature: { fn: setFeature, perm: 'users.manage', write: true, needs: ['refunds'] },
   activityLog: { fn: activityLog, perm: 'log.view' },
   verifyLog: { fn: verifyLog, perm: 'log.view' }
@@ -130,6 +136,7 @@ export default {
   async fetch(request, env, ctx) {
     const path = new URL(request.url).pathname;
     if (path.startsWith('/v1/')) return apiFetch(request, env, ctx);
+    if (path === link.CALLBACK_PATH && request.method === 'GET') return googleCallback(request, env);
     if (path !== '/api') return env.ASSETS.fetch(request);
     if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405 });
     // ทุกคำขอมีบันทึกหนึ่งแถว: ใครทำอะไร จากที่ไหน ผลเป็นอย่างไร (ไม่เก็บ PIN โทเคน หรือรหัสลับ)
@@ -160,6 +167,7 @@ export default {
   // Cron Trigger (ทุก 5 นาที): ส่งข้อมูลออกที่ค้างหรือส่งไม่สำเร็จซ้ำ
   async scheduled(event, env, ctx) {
     ctx.waitUntil(runDue(env).catch((err) => console.error('scheduled failed: ' + (err && err.message))));
+    ctx.waitUntil(autoUpdateScript(env).catch((err) => console.error('script update failed: ' + (err && err.message))));
   }
 };
 
@@ -346,7 +354,7 @@ async function readDb(env, extra = {}) {
       schemaSent = want;
     } catch { /* สคริปต์รุ่นเก่า ไม่มีคำสั่งนี้ ข้ามไป */ }
   }
-  let raw = await store(env, { op: 'read', props: { keys: 'key:', features: 'feature:', hooks: 'hook:' }, ...extra });
+  let raw = await store(env, { op: 'read', props: { keys: 'key:', features: 'feature:', hooks: 'hook:', lock: 'scriptsync', google: 'google:' }, ...extra });
   // Apps Script ยังไม่ได้แผนผังแผ่นงานล่าสุด (เพิ่มแผ่นหรือคอลัมน์ใหม่ใน worker/schema.js) ส่งให้สร้างให้ แล้วอ่านใหม่
   // ผลการนับรหัสผิดและการตรวจคำขอซ้ำใช้ของการอ่านครั้งแรก เพื่อไม่ให้นับซ้ำ
   const wanted = await schemaHash(raw.adapter);
@@ -354,7 +362,7 @@ async function readDb(env, extra = {}) {
     const done = await store(env, { op: 'migrate', hash: wanted, sheets: schemaFor(raw.adapter) });
     if (done.warnings && done.warnings.length) console.error('schema warnings: ' + done.warnings.join(' | '));
     const { attempts, requestKey, revokedKey, ...rest } = extra;
-    const again = await store(env, { op: 'read', props: { keys: 'key:', features: 'feature:', hooks: 'hook:' }, ...rest });
+    const again = await store(env, { op: 'read', props: { keys: 'key:', features: 'feature:', hooks: 'hook:', lock: 'scriptsync', google: 'google:' }, ...rest });
     raw = { ...again, locked: raw.locked, done: raw.done, revoked: raw.revoked };
   }
   const txns = raw.txns.filter((r) => r[0]).map((r) => ({
@@ -378,6 +386,8 @@ async function readDb(env, extra = {}) {
   adapterVersion = Number(raw.adapter || 0);
   return { ...raw, adapter: adapterVersion, txns, members, closings, groups: Array.isArray(raw.groups) ? raw.groups : [], keys: ((raw.props || {}).keys || []).filter((k) => k && k.id),
     hooks: ((raw.props || {}).hooks || []).filter((h) => h && h.id),
+    scriptLock: ((raw.props || {}).lock || [])[0] || null,
+    googleAuth: ((raw.props || {}).google || [])[0] || null,
     features: new Map(((raw.props || {}).features || []).filter((f) => f && f.key).map((f) => [f.key, f.enabled !== false])) };
 }
 
@@ -1651,6 +1661,124 @@ async function retryDelivery(data, { db, user, env }) {
   return { ok: r.ok, status: r.status, message: r.message, state: r.status === 0 ? r.message : r.status, outcome: r.ok ? SENT : WAITING };
 }
 
+/* ---------- อัปเดตโค้ด Apps Script อัตโนมัติ ---------- */
+
+const LOCK_KEY = 'scriptsync';
+const LOCK_STALE_MS = 5 * 60 * 1000;
+let lastScriptCheck = 0;
+
+const lockBusy = (db) => Boolean(db.scriptLock && Date.now() - Number(db.scriptLock.at || 0) < LOCK_STALE_MS);
+
+/** บันทึกเหตุการณ์ของระบบเองลงบันทึกทุกคำขอ (ผู้ใช้ = system) */
+async function logSystem(env, action, outcome, detail) {
+  await writeLog(env, { id: crypto.randomUUID(), ip: '', action, user: 'system', role: 'system', outcome, detail: text(detail, 300), note: '', reason: '', requestId: '', txnUid: '' });
+}
+
+const googleMessage = (err) => (err instanceof GoogleError ? err.message : 'อัปเดตไม่สำเร็จ: ' + ((err && (err.userMessage || err.message)) || 'ไม่ทราบสาเหตุ'));
+
+/** อัปเดตสคริปต์หนึ่งรอบ มีกุญแจกันทำซ้อน คืนผลเป็นข้อความที่เจ้าของอ่านได้ ไม่โยนข้อผิดพลาดของ Google ออกไป */
+/** ค่าที่ใช้คุยกับ Google: ตัวแปรใน Cloudflare ถ้ามี ไม่งั้นใช้ที่เชื่อมจากหน้าเว็บ (refresh token ถอดรหัสด้วย API_SECRET) รหัส deployment อ่านจากที่อยู่เว็บแอป */
+async function scriptEnv(env, db) {
+  const auth = db.googleAuth;
+  const token = env.GOOGLE_REFRESH_TOKEN || (auth && auth.sealed ? await link.open(env.API_SECRET, auth.sealed) : '');
+  return { ...env, GOOGLE_REFRESH_TOKEN: token, APPS_SCRIPT_ID: env.APPS_SCRIPT_ID || (auth && auth.scriptId) || '', APPS_SCRIPT_DEPLOYMENT_ID: env.APPS_SCRIPT_DEPLOYMENT_ID || link.deploymentIdOf(env.APPS_SCRIPT_URL) };
+}
+
+async function runScriptSync(rawEnv, db, { force = false, by = 'system' } = {}) {
+  const env = await scriptEnv(rawEnv, db);
+  const missing = missingSettings(env);
+  if (missing.length) return { status: 'not-configured', missing };
+  if (lockBusy(db)) return { status: 'busy', message: 'กำลังอัปเดตอยู่ รอสักครู่แล้วดูสถานะอีกครั้ง' };
+  await store(env, { op: 'commit', ops: [{ op: 'setProp', key: LOCK_KEY, value: JSON.stringify({ at: Date.now(), by }) }] });
+  try {
+    const result = await updateScript(env, {
+      force,
+      verify: async () => (await store(env, { op: 'info' })).adapter,
+      wait: (ms) => new Promise((r) => setTimeout(r, env.SCRIPT_VERIFY_WAIT_MS !== undefined ? Number(env.SCRIPT_VERIFY_WAIT_MS) : ms))
+    });
+    if (result.status !== 'current') await logSystem(env, 'อัปเดต Apps Script', result.status === 'updated' ? 'สำเร็จ' : 'ย้อนกลับ', `${by}: เวอร์ชัน ${result.from} -> ${result.to}, adapter ${result.adapter}${result.message ? ', ' + result.message : ''}`);
+    return result;
+  } catch (err) {
+    const message = googleMessage(err);
+    await logSystem(env, 'อัปเดต Apps Script', 'ล้มเหลว', `${by}: ${message}`);
+    return { status: 'error', message };
+  } finally {
+    await store(env, { op: 'commit', ops: [{ op: 'delProp', key: LOCK_KEY }] }).catch(() => {});
+  }
+}
+
+async function scriptStatus(data, { env: rawEnv, db, user }) {
+  adminOnly(user);
+  const env = await scriptEnv(rawEnv, db);
+  const missing = missingSettings(env);
+  const base = { enabled: featureOn(db, 'autoUpdate'), configured: !missing.length, missing, required: SCRIPT_SETTINGS,
+    needsClient: !(rawEnv.GOOGLE_CLIENT_ID && rawEnv.GOOGLE_CLIENT_SECRET), connected: Boolean(env.GOOGLE_REFRESH_TOKEN && env.APPS_SCRIPT_ID), connectedBy: db.googleAuth ? db.googleAuth.by : '', latest: { adapter: SCRIPT_ADAPTER, marker: marker() }, running: Number(db.adapter) || 0, busy: lockBusy(db) };
+  if (missing.length) return base;
+  try { return { ...base, deployed: await deployedStatus(env) }; } catch (err) { return { ...base, error: googleMessage(err) }; }
+}
+
+async function syncScript(data, { env, db, user }) {
+  adminOnly(user);
+  const result = await runScriptSync(env, db, { force: data.force === true, by: user.name });
+  if (result.status === 'error') fail(result.message);
+  return result;
+}
+
+/** เรียกจาก Cron: ตรวจทุก SCRIPT_CHECK_MINUTES นาที (ค่าเริ่มต้น 30) แล้วอัปเดตถ้ายังไม่ใช่รุ่นล่าสุด */
+async function autoUpdateScript(env) {
+  if (!env.APPS_SCRIPT_URL || !env.API_SECRET || !env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) return 'skip';
+  const every = (env.SCRIPT_CHECK_MINUTES !== undefined ? Number(env.SCRIPT_CHECK_MINUTES) : 30) * 60000;
+  if (Date.now() - lastScriptCheck < every) return 'throttled';
+  lastScriptCheck = Date.now();
+  const db = await readDb(env, {});
+  if (!featureOn(db, 'autoUpdate')) return 'off';
+  return (await runScriptSync(env, db, { by: 'system' })).status; // ถ้ายังไม่ได้เชื่อมบัญชี Google ผลคือ not-configured และไม่แตะอะไร
+}
+
+/** ผู้ดูแลกดเชื่อมบัญชี Google: คืนลิงก์ไปหน้าอนุญาตของ Google (state ลงลายเซ็น หมดอายุ 10 นาที) */
+async function googleConnect(data, { env, user }) {
+  adminOnly(user);
+  if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) fail('ยังไม่ได้ใส่ GOOGLE_CLIENT_ID และ GOOGLE_CLIENT_SECRET ใน Cloudflare (ดูขั้นตอนใน README)');
+  const scriptId = String(data.scriptId || '').trim();
+  if (!/^[\w-]{20,100}$/.test(scriptId)) fail('Script ID ไม่ถูกต้อง (ดูที่ Apps Script > Project Settings > IDs)');
+  let origin;
+  try { const u = new URL(String(data.origin || '')); if (u.protocol !== 'https:') throw new Error(); origin = u.origin; } catch { fail('เปิดหน้าเว็บผ่าน https เท่านั้น'); }
+  const redirect = origin + link.CALLBACK_PATH;
+  const state = await link.signState(env.API_SECRET, { scriptId, user: user.name });
+  return { url: link.authUrl({ clientId: env.GOOGLE_CLIENT_ID, redirect, state }), redirect };
+}
+
+function googleDisconnect(data, { user, ops }) {
+  adminOnly(user);
+  ops.push({ op: 'delProp', key: 'google:auth' }, auditOp(user, 'ยกเลิกการเชื่อมบัญชี Google', ''));
+  return { disconnected: true };
+}
+
+const htmlPage = (title, message) => new Response(`<!doctype html><html lang="th"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><body style="font-family:sans-serif;max-width:32rem;margin:2rem auto;padding:0 1rem"><h1>${title}</h1><p>${message.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c])}</p><p><a href="/">กลับไปหน้าเว็บ</a></p></body></html>`,
+  { status: 200, headers: { ...SAFE_HEADERS, 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'" } });
+
+/** Google ส่งผู้ดูแลกลับมาที่นี่พร้อม code แลกเป็น refresh token แล้วเก็บแบบเข้ารหัส (ไม่แสดงและไม่บันทึก token ที่ไหนเลย) */
+async function googleCallback(request, env) {
+  const url = new URL(request.url);
+  try {
+    if (!env.APPS_SCRIPT_URL || !env.API_SECRET || !env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) throw new Error('ยังตั้งค่าระบบไม่ครบ');
+    const state = await link.readState(env.API_SECRET, url.searchParams.get('state'));
+    if (!state) throw new Error('ลิงก์หมดอายุหรือไม่ถูกต้อง กลับไปกดเชื่อมบัญชี Google ใหม่');
+    if (url.searchParams.get('error') || !url.searchParams.get('code')) throw new Error('Google ไม่ได้อนุญาต: ' + (url.searchParams.get('error') || 'ไม่ได้รับรหัส'));
+    // ผู้ที่กดเชื่อมต้องยังเป็นผู้ดูแลระบบอยู่ ณ ตอนนี้ (ถ้าถูกลดสิทธิ์หรือลบระหว่างทาง ไม่เก็บอะไร)
+    const who = (await readDb(env, {})).users.find((u) => u.name === state.user);
+    if (!who || !isAdmin(who)) throw new Error('เฉพาะผู้ดูแลระบบเท่านั้นที่เชื่อมบัญชี Google ได้');
+    const token = await link.exchangeCode({ clientId: env.GOOGLE_CLIENT_ID, clientSecret: env.GOOGLE_CLIENT_SECRET, code: url.searchParams.get('code'), redirect: url.origin + link.CALLBACK_PATH });
+    const record = { scriptId: state.scriptId, sealed: await link.seal(env.API_SECRET, token), by: state.user, at: now().date };
+    await store(env, { op: 'commit', ops: [{ op: 'setProp', key: 'google:auth', value: JSON.stringify(record) }] });
+    await logSystem(env, 'เชื่อมบัญชี Google', 'สำเร็จ', `โดย ${state.user}`);
+    return htmlPage('เชื่อมบัญชี Google แล้ว', 'ระบบจะอัปเดต Apps Script ให้เอง กลับไปที่เว็บ เมนูบัญชี > อัปเดต Apps Script แล้วกดอัปเดตตอนนี้ได้เลย');
+  } catch (err) {
+    await logSystem(env, 'เชื่อมบัญชี Google', 'ล้มเหลว', (err && err.message) || '').catch(() => {});
+    return htmlPage('เชื่อมบัญชี Google ไม่สำเร็จ', (err && (err.userMessage || err.message)) || 'ไม่ทราบสาเหตุ');
+  }
+}
+
 /* ---------- เปิด/ปิดฟีเจอร์ (ผู้ดูแลระบบ) ---------- */
 
 // ฟีเจอร์ที่ผู้ดูแลระบบเปิดปิดได้ ค่าเริ่มต้นเปิดทั้งหมด ปิดแล้วทั้งหน้าเว็บ API และคำสั่งฝั่งเซิร์ฟเวอร์ใช้ไม่ได้ ข้อมูลเดิมยังอยู่ครบ
@@ -1660,6 +1788,7 @@ const FEATURES = [
   { key: 'shop', label: 'ร้านค้า', description: 'สินค้า สต็อก การขาย ทั้งหน้าเว็บและ API' },
   { key: 'api', label: 'API สำหรับระบบภายนอก', description: 'ให้โปรแกรมหรืออุปกรณ์ส่งข้อมูลเข้าระบบด้วยกุญแจ API' },
   { key: 'webhooks', label: 'ส่งข้อมูลไปแอปอื่น', description: 'ส่งการเปลี่ยนแปลงสินค้า สต็อก และการขายไปยังแอปอื่นโดยอัตโนมัติ (รูปแบบเดียวกับ API ขาเข้า)' },
+  { key: 'autoUpdate', label: 'อัปเดต Apps Script อัตโนมัติ', description: 'ระบบอัปเดตโค้ด Apps Script ให้เองเมื่อมีรุ่นใหม่ (ต้องตั้งค่าบัญชี Google ก่อน ดูใน README)' },
   { key: 'memberLogin', label: 'สมาชิกเข้าดูข้อมูลตัวเอง', description: 'สมาชิกเข้าสู่ระบบเพื่อดูยอดและรายการของตัวเอง (ผู้ใช้ที่ทำงานได้ไม่ถูกกระทบ)' }
 ];
 const MEMBER_LOGIN_OFF = 'ขณะนี้ปิดไม่ให้สมาชิกเข้าดูข้อมูล กรุณาสอบถามผู้ดูแลระบบ';
