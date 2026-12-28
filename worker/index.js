@@ -130,6 +130,7 @@ const ACTIONS = {
   listFeatures: { fn: (data, { db, user }) => { adminOnly(user); return featuresReply(db); }, perm: 'users.manage' },
   scriptStatus: { fn: scriptStatus, perm: 'users.manage' },
   googleConnect: { fn: googleConnect, feature: 'autoUpdate', perm: 'users.manage' },
+  googleSaveSettings: { fn: googleSaveSettings, perm: 'users.manage', write: true },
   googleDisconnect: { fn: googleDisconnect, perm: 'users.manage', write: true },
   syncScript: { fn: syncScript, feature: 'autoUpdate', perm: 'users.manage' },
   setFeature: { fn: setFeature, perm: 'users.manage', write: true, needs: ['refunds'] },
@@ -1746,6 +1747,7 @@ async function retryDelivery(data, { db, user, env }) {
 /* ---------- อัปเดตโค้ด Apps Script อัตโนมัติ ---------- */
 
 const LOCK_KEY = 'scriptsync';
+const SETTING_NAMES = { GOOGLE_CLIENT_ID: 'GOOGLE_CLIENT_ID (ใน Cloudflare)', GOOGLE_CLIENT_SECRET: 'GOOGLE_CLIENT_SECRET (ใน Cloudflare)', GOOGLE_REFRESH_TOKEN: 'การเชื่อมบัญชี Google', APPS_SCRIPT_ID: 'Script ID', APPS_SCRIPT_DEPLOYMENT_ID: 'Deployment ID (อ่านจากที่อยู่เว็บแอปไม่ได้ ใส่เองในหน้านี้)' };
 const LOCK_STALE_MS = 5 * 60 * 1000;
 let lastScriptCheck = 0;
 
@@ -1763,13 +1765,13 @@ const googleMessage = (err) => (err instanceof GoogleError ? err.message : 'อ�
 async function scriptEnv(env, db) {
   const auth = db.googleAuth;
   const token = env.GOOGLE_REFRESH_TOKEN || (auth && auth.sealed ? await link.open(env.API_SECRET, auth.sealed) : '');
-  return { ...env, GOOGLE_REFRESH_TOKEN: token, APPS_SCRIPT_ID: env.APPS_SCRIPT_ID || (auth && auth.scriptId) || '', APPS_SCRIPT_DEPLOYMENT_ID: env.APPS_SCRIPT_DEPLOYMENT_ID || link.deploymentIdOf(env.APPS_SCRIPT_URL) };
+  return { ...env, GOOGLE_REFRESH_TOKEN: token, APPS_SCRIPT_ID: env.APPS_SCRIPT_ID || (auth && auth.scriptId) || '', APPS_SCRIPT_DEPLOYMENT_ID: env.APPS_SCRIPT_DEPLOYMENT_ID || (auth && auth.deploymentId) || link.deploymentIdOf(env.APPS_SCRIPT_URL) };
 }
 
 async function runScriptSync(rawEnv, db, { force = false, by = 'system' } = {}) {
   const env = await scriptEnv(rawEnv, db);
   const missing = missingSettings(env);
-  if (missing.length) return { status: 'not-configured', missing };
+  if (missing.length) return { status: 'not-configured', missing, message: 'ยังตั้งค่าไม่ครบ: ' + missing.map((k) => SETTING_NAMES[k] || k).join(', ') };
   if (lockBusy(db)) return { status: 'busy', message: 'กำลังอัปเดตอยู่ รอสักครู่แล้วดูสถานะอีกครั้ง' };
   await store(env, { op: 'commit', ops: [{ op: 'setProp', key: LOCK_KEY, value: JSON.stringify({ at: Date.now(), by }) }] });
   try {
@@ -1825,9 +1827,21 @@ async function googleConnect(data, { env, user }) {
   if (!/^[\w-]{20,100}$/.test(scriptId)) fail('Script ID ไม่ถูกต้อง (ดูที่ Apps Script > Project Settings > IDs)');
   let origin;
   try { const u = new URL(String(data.origin || '')); if (u.protocol !== 'https:') throw new Error(); origin = u.origin; } catch { fail('เปิดหน้าเว็บผ่าน https เท่านั้น'); }
+  const deploymentId = String(data.deploymentId || '').trim();
+  if (deploymentId && !link.validDeploymentId(deploymentId)) fail('Deployment ID ไม่ถูกต้อง (ดูที่ Deploy > Manage deployments)');
   const redirect = origin + link.CALLBACK_PATH;
-  const state = await link.signState(env.API_SECRET, { scriptId, user: user.name });
+  const state = await link.signState(env.API_SECRET, { scriptId, user: user.name, ...(deploymentId ? { deploymentId } : {}) });
   return { url: link.authUrl({ clientId: env.GOOGLE_CLIENT_ID, redirect, state }), redirect };
+}
+
+/** ใส่หรือแก้ Deployment ID ของบัญชีที่เชื่อมไว้แล้ว (ใช้เมื่อระบบอ่านจากที่อยู่เว็บแอปไม่ได้) ไม่ต้องเชื่อมบัญชีใหม่ */
+function googleSaveSettings(data, { db, user, ops }) {
+  adminOnly(user);
+  if (!db.googleAuth) fail('ยังไม่ได้เชื่อมบัญชี Google');
+  const deploymentId = String(data.deploymentId || '').trim();
+  if (!link.validDeploymentId(deploymentId)) fail('Deployment ID ไม่ถูกต้อง (ดูที่ Deploy > Manage deployments)');
+  ops.push({ op: 'setProp', key: 'google:auth', value: JSON.stringify({ ...db.googleAuth, deploymentId }) }, auditOp(user, 'ตั้ง Deployment ID ของ Apps Script', ''));
+  return { saved: true };
 }
 
 function googleDisconnect(data, { user, ops }) {
@@ -1851,7 +1865,7 @@ async function googleCallback(request, env) {
     const who = (await readDb(env, {})).users.find((u) => u.name === state.user);
     if (!who || !isAdmin(who)) throw new Error('เฉพาะผู้ดูแลระบบเท่านั้นที่เชื่อมบัญชี Google ได้');
     const token = await link.exchangeCode({ clientId: env.GOOGLE_CLIENT_ID, clientSecret: env.GOOGLE_CLIENT_SECRET, code: url.searchParams.get('code'), redirect: url.origin + link.CALLBACK_PATH });
-    const record = { scriptId: state.scriptId, sealed: await link.seal(env.API_SECRET, token), by: state.user, at: now().date };
+    const record = { scriptId: state.scriptId, ...(state.deploymentId ? { deploymentId: state.deploymentId } : {}), sealed: await link.seal(env.API_SECRET, token), by: state.user, at: now().date };
     await store(env, { op: 'commit', ops: [{ op: 'setProp', key: 'google:auth', value: JSON.stringify(record) }] });
     await logSystem(env, 'เชื่อมบัญชี Google', 'สำเร็จ', `โดย ${state.user}`);
     return htmlPage('เชื่อมบัญชี Google แล้ว', 'ระบบจะอัปเดต Apps Script ให้เอง กลับไปที่เว็บ เมนูบัญชี > อัปเดต Apps Script แล้วกดอัปเดตตอนนี้ได้เลย');
