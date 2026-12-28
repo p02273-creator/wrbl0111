@@ -2318,6 +2318,12 @@ test('an admin connects Google from the website: no secrets on a computer, the t
     assert.match(await (await callback('code=bad-code&state=' + encodeURIComponent(state))).text(), /ไม่สำเร็จ/);
     assert.equal(google.props.has('google:auth'), false);
 
+    // ผู้กดเชื่อมถูกลดสิทธิ์ก่อนกลับมา: ไม่เก็บอะไร
+    const demoted = JSON.parse(google.props.get('user:ครู'));
+    google.props.set('user:ครู', JSON.stringify({ ...demoted, role: 'staff' }));
+    assert.match(await (await callback('code=good-code&state=' + encodeURIComponent(state))).text(), /เฉพาะผู้ดูแลระบบ/);
+    assert.equal(google.props.has('google:auth'), false);
+    google.props.set('user:ครู', JSON.stringify(demoted));
     const page = await callback('code=good-code&state=' + encodeURIComponent(state));
     assert.equal(page.status, 200);
     assert.match(await page.text(), /เชื่อมบัญชี Google แล้ว/);
