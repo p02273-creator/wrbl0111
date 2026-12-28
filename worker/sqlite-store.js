@@ -31,7 +31,8 @@ export function durableSql(storage) {
   return {
     all: (q, p = []) => storage.sql.exec(q, ...p).toArray(),
     run: (q, p = []) => { storage.sql.exec(q, ...p); },
-    exec: (q) => { storage.sql.exec(q); },
+    // แยกทีละคำสั่ง ไม่พึ่งว่า exec รองรับหลายคำสั่งในข้อความเดียวหรือไม่
+    exec: (q) => { for (const statement of q.split(';').map((x) => x.trim()).filter(Boolean)) storage.sql.exec(statement); },
     tx: (fn) => storage.transactionSync(fn)
   };
 }

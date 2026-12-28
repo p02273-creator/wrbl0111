@@ -2752,3 +2752,27 @@ test('a stuck copy is reported, can be skipped by an admin, and without the bind
   assert.match((await api('sqliteImport', {}, admin)).error, /Durable Object/);
 });
 
+test('the database object calls fetch the way Cloudflare requires, and SQLITE_DISABLED bypasses it', async () => {
+  // Cloudflare ปฏิเสธการเรียก fetch ถ้า this ไม่ใช่ globalThis (Illegal invocation) แต่ Node ไม่ปฏิเสธ จึงจำลองข้อห้ามนี้
+  const real = globalThis.fetch;
+  globalThis.fetch = function strict(url, init) {
+    if (this !== undefined && this !== globalThis) throw new TypeError('Illegal invocation');
+    return real(url, init);
+  };
+  try {
+    const hub = new Hub({ sql: nodeSql(new DatabaseSync(':memory:')), secret: env.API_SECRET, defs: SCHEMA, scriptUrl: env.APPS_SCRIPT_URL }); // ไม่ส่ง fetchFn: ใช้ค่าเริ่มต้นเหมือนใน Durable Object จริง
+    const forwarded = await hub.handle({ op: 'info' });
+    assert.equal(forwarded.ok, true, JSON.stringify(forwarded));
+    assert.equal(forwarded.data.adapter, 8);
+    assert.equal((await hub.handle({ op: 'scriptInfo' })).ok, true);
+  } finally { globalThis.fetch = real; }
+  // สวิตช์ฉุกเฉิน: ตั้ง SQLITE_DISABLED=1 แล้ว Worker ไม่แตะตัวกลางเลย
+  const { admin } = await start();
+  env.DB = { idFromName: () => 'x', get: () => ({ fetch: async () => { throw new Error('ต้องไม่ถูกเรียก'); } }) };
+  env.SQLITE_DISABLED = '1';
+  try {
+    assert.equal((await ok('load', {}, admin)).user.role, 'admin');
+    await ok('addTxn', { type: 'income', amount: '5', note: 'ทดสอบ' }, admin);
+  } finally { delete env.DB; delete env.SQLITE_DISABLED; }
+});
+
