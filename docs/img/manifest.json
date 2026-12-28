@@ -22,5 +22,7 @@
   "flows/script-auto-update": "0fedb1124175795b",
   "flows/payment-and-shift": "b6bffcf300c69858",
   "flows/pos-screen": "87280114001f4477",
-  "flows/requisition-flow": "500c645a57fb298d"
+  "flows/requisition-flow": "500c645a57fb298d",
+  "flows/closing-by-denomination": "1cc7ce2622a929d9",
+  "flows/year-end": "665690ec59717481"
 }

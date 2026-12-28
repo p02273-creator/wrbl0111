@@ -607,3 +607,59 @@ flowchart TD
 While a request waits, its amount is reserved, so total requests can never exceed the cash in the shop box. The money entry counts as an expense in reports and charts. The feature cannot be switched off while a request is waiting.
 The share box is never used for requisitions. The rules about how the money is accounted for afterwards (receipts, returning change) are not built because the co-op's own rules are not known.
 
+## 18. Export, statements, counting by denomination, year-end tools
+
+Each has its own feature switch (Admin tab): `export`, `statement`, `denominations`, `yearEnd`.
+
+**Export (`export`, permission `export.data`).** Admin tab, *ส่งออกข้อมูล (CSV)*: download members (with balances), all money entries, or the daily closings as a CSV file (opens in any spreadsheet).
+The file holds member names, so only people with the permission can get it, and every download is in the request log. Cells that start with a formula character are prefixed so a spreadsheet will not run them.
+
+**Member statement (`statement`).** In a member's dialog, *ใบสรุปบัญชี*: entries with running savings and share balances for a date range, opening and closing balances, shop purchases, and a print button.
+Needs `members.history` (or the member's own `self.history`).
+
+<!-- diagram:closing-by-denomination -->
+<!-- diagram:closing-by-denomination -->
+![closing by denomination](img/flows-closing-by-denomination.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
+```mermaid
+%% name: closing-by-denomination
+flowchart TD
+  A["Closing screen: open<br/>count by note and coin"] --> B["Enter how many of each:<br/>1000, 500, 100, 50, 20, 10,<br/>5, 2, 1, 0.50, 0.25"]
+  B --> C["Screen adds them up<br/>and fills the counted amount"]
+  C --> D["Close day"]
+  D --> E{"Server: do the notes and coins<br/>add up to the counted amount?"}
+  E -- "no" --> X["Refuse, show both totals"]
+  E -- "yes" --> F["Closing saved with the breakdown<br/>(shown in the closings list)"]
+```
+
+</details>
+<!-- /diagram -->
+<!-- /diagram -->
+
+<!-- diagram:year-end -->
+<!-- diagram:year-end -->
+![year end](img/flows-year-end.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
+```mermaid
+%% name: year-end
+flowchart TD
+  A["Members tab, Year-end tools"] --> B["Import a list<br/>(paste or .csv: name, class)"]
+  A --> C["Promote classes<br/>(all classes move at once)"]
+  A --> D["Close graduates of a class"]
+  B --> E["Same checks as adding members<br/>(no duplicates, up to 200)"]
+  C --> F["Each active member's class changes<br/>old class decides the new one"]
+  D --> G{"Savings and shares<br/>both zero?"}
+  G -- "yes" --> H["Account closed"]
+  G -- "no" --> I["Skipped and listed,<br/>withdraw or refund first"]
+```
+
+</details>
+<!-- /diagram -->
+<!-- /diagram -->
+
+Money entries are append-only, so closing or promoting never changes past entries; the old class and name stay on them.
+
