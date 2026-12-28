@@ -14,12 +14,13 @@ const DUMP_PAGE = 1000;
 const MAX_BACKOFF_MS = 15 * 60 * 1000;
 
 export class Hub {
-  constructor({ sql, secret, defs, scriptUrl, fetchFn = globalThis.fetch, now = () => Date.now(), schedule = () => {}, trigger = (fn) => { fn().catch(() => {}); } }) {
+  constructor({ sql, secret, defs, scriptUrl, fetchFn = (url, init) => globalThis.fetch(url, init), now = () => Date.now(), schedule = () => {}, trigger = (fn) => { fn().catch(() => {}); } }) {
     this.store = new SqlStore(sql, { secret, defs, now });
     this.sql = sql;
     this.secret = secret;
     this.scriptUrl = scriptUrl;
-    this.fetchFn = fetchFn;
+    // เรียกผ่านฟังก์ชันห่อ ไม่เก็บ fetch ของระบบไว้เป็นเมธอดของวัตถุนี้ เพราะ Cloudflare ปฏิเสธการเรียก fetch ที่ this ไม่ใช่ตัวมันเอง (Illegal invocation)
+    this.fetchFn = (url, init) => fetchFn(url, init);
     this.now = now;
     this.schedule = schedule;
     this.trigger = trigger;
