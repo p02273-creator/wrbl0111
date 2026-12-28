@@ -8,7 +8,8 @@ How the main things work, step by step. See [`architecture.md`](architecture.md)
 1. [Every web request](#1-every-web-request) · 2. [Signing in](#2-signing-in) · 3. [Who may do what](#3-who-may-do-what) · 4. [Recording a money entry](#4-recording-a-money-entry) ·
 5. [Closing the day](#5-closing-the-day-one-box-at-a-time) · 6. [Share refund approval](#6-share-refund-approval) · 7. [A shop sale](#7-a-shop-sale-web-or-api) ·
 8. [External API requests](#8-external-api-requests-v1) · 9. [Two-way sync with another app](#9-two-way-sync-with-another-app) · 10. [Outgoing delivery and retry](#10-outgoing-delivery-and-retry) ·
-11. [Sheet and schema updates](#11-sheet-and-schema-updates) · 12. [Request log and tamper check](#12-request-log-and-tamper-check)
+11. [Sheet and schema updates](#11-sheet-and-schema-updates) · 12. [Request log and tamper check](#12-request-log-and-tamper-check) ·
+13. [Barcode scanning with the phone camera](#13-barcode-scanning-with-the-phone-camera)
 
 ## 1. Every web request
 
@@ -418,3 +419,43 @@ flowchart TD
 <!-- /diagram -->
 
 PINs, tokens and secrets are never written to the log.
+
+## 13. Barcode scanning with the phone camera
+
+For sellers (`shop.sell`): Shop tab, then **Scan**. Each product can have a barcode (set in the Products screen, or by scanning it into the form).
+A scanner that acts as a keyboard (USB or Bluetooth) can type into the box on the same page.
+
+<!-- diagram:scan-and-sell -->
+![scan and sell](img/flows-scan-and-sell.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
+```mermaid
+%% name: scan-and-sell
+flowchart TD
+  A["Seller opens Shop, then Scan,<br/>and taps Open camera"] --> B["Browser asks for the camera<br/>(first time only)"]
+  B --> C{"Camera allowed?"}
+  C -- "no" --> X["Show a clear Thai message<br/>(allow it in browser settings)"]
+  C -- "yes" --> D{"Browser has its own<br/>barcode detector?<br/>(Chrome on Android)"}
+  D -- "yes" --> E["Use it"]
+  D -- "no" --> F["Load the bundled decoder (ZXing)<br/>once, from this site"]
+  E --> G["Look at a picture about every 0.15 s<br/>(pictures never leave the phone)"]
+  F --> G
+  G --> H{"Same code still in view?"}
+  H -- "yes" --> G
+  H -- "no" --> I{"Barcode or SKU in the<br/>product list?"}
+  I -- "no" --> J["Say so, low beep"]
+  I -- "yes" --> K{"For sale and in stock?"}
+  K -- "no" --> J
+  K -- "yes" --> L["Add 1 to the cart, beep"]
+  L --> G
+  L --> M["Seller confirms: the normal sale<br/>(server price, one atomic save)"]
+```
+
+</details>
+<!-- /diagram -->
+
+The camera needs HTTPS and the browser's permission. The camera box is kept between redraws so the camera stays on after each sale. It is switched off when the seller
+leaves the page, signs out, or hides the app. The server accepts a product barcode (unique, 3 to 40 letters or digits, kept as text so leading zeros survive) and the
+external API accepts `{"barcode": "...", "qty": 1}` in a sale line instead of `sku`.
+

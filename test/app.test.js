@@ -574,7 +574,7 @@ test('the Worker defines the sheets and the script follows without a code change
     assert.deepEqual(google.sheets.get('บันทึกย่อย').cells[0], NOTES.head);
     assert.equal(google.sheets.get('สมาชิก').cells[0][5], 'อีเมลผู้ปกครอง');
     assert.ok(google.props.get('schema:notes'));
-    assert.equal(script({ op: 'info' }).data.adapter, 6);
+    assert.equal(script({ op: 'info' }).data.adapter, 7);
     // ใช้แผ่นใหม่ได้ทันที
     assert.equal(script({ op: 'commit', ops: [{ op: 'append', sheet: 'notes', rows: [['n1', 'ซื้อปากกา', 20]] }] }).ok, true);
     assert.equal(script({ op: 'query', sheet: 'notes' }).data.total, 1);
@@ -837,7 +837,7 @@ test('products: create, change price, validate everything first, and a repeat sa
   assert.equal(sheet()[2][4], 'ปิด');
   const inv = (await v1('GET', '/v1/inventory', undefined, key)).data;
   assert.equal(inv.count, 3);
-  assert.deepEqual(inv.products.find((p) => p.sku === 'PEN'), { sku: 'PEN', name: 'ปากกา', price: 16, unit: 'ชิ้น', active: true, reorder: 0, stock: 10, low: false });
+  assert.deepEqual(inv.products.find((p) => p.sku === 'PEN'), { sku: 'PEN', name: 'ปากกา', price: 16, unit: 'ชิ้น', active: true, reorder: 0, barcode: '', stock: 10, low: false });
   assert.match(google.rows(LOG).filter((r) => r[6] === 'POST /v1/products' && r[7] === 'สำเร็จ')[1][12], /PEN ฿?15\.00 บาท → 16\.00 บาท|PEN 15\.00 บาท → 16\.00 บาท/);
 });
 
@@ -1442,7 +1442,7 @@ test('API responses are not cached or sniffed, and the site sends strict browser
   assert.equal(v1res.headers.get('X-Content-Type-Options'), 'nosniff');
   const headers = readFileSync(new URL('../_headers', import.meta.url), 'utf8');
   for (const needle of ["default-src 'none'", "script-src 'self'", "frame-ancestors 'none'", "form-action 'none'", 'X-Content-Type-Options: nosniff',
-    'X-Frame-Options: DENY', 'Referrer-Policy: no-referrer', 'Permissions-Policy: camera=()', 'Strict-Transport-Security', 'Cross-Origin-Opener-Policy: same-origin']) {
+    'X-Frame-Options: DENY', 'Referrer-Policy: no-referrer', 'Permissions-Policy: camera=(self)', 'Strict-Transport-Security', 'Cross-Origin-Opener-Policy: same-origin']) {
     assert.ok(headers.includes(needle), needle);
   }
   assert.ok(!/unsafe-inline|unsafe-eval/.test(headers));
@@ -1767,7 +1767,7 @@ test('a change is queued with the same save and sent in the same format the inbo
     assert.deepEqual(server.calls.map((c) => c.headers['X-WRBL-Event']), ['products', 'stock', 'sales', 'sales.void']);
     // เหมือน POST /v1/products
     const [p] = by('products');
-    assert.deepEqual(p.json.products, [{ sku: 'NEW', name: 'ยางลบ', price: 5, unit: 'ก้อน', active: true, reorder: 3 }, { sku: 'PEN', name: 'ปากกา', price: 16, unit: 'ชิ้น', active: true, reorder: 0 }]);
+    assert.deepEqual(p.json.products, [{ sku: 'NEW', name: 'ยางลบ', price: 5, unit: 'ก้อน', active: true, reorder: 3, barcode: '' }, { sku: 'PEN', name: 'ปากกา', price: 16, unit: 'ชิ้น', active: true, reorder: 0, barcode: '' }]);
     // เหมือน POST /v1/stock: นับสต็อกส่งเป็นจำนวนที่นับได้จริง
     const [st] = by('stock');
     assert.deepEqual(st.json.items, [{ sku: 'PEN', kind: 'receive', qty: 5 }, { sku: 'BK1', kind: 'count', qty: 2 }, { sku: 'NEW', kind: 'receive', qty: 1 }, { sku: 'NEW', kind: 'adjust', qty: -1, note: 'ชำรุด' }, { sku: 'PEN', kind: 'count', qty: 14 }]);
@@ -2012,4 +2012,80 @@ test('an older script is never sent the outbox (the shop itself asks for the scr
   assert.ok(!ops.includes('outbox'));
   assert.equal(google.rows(OUTBOX).length, 0);
   assert.ok(key);
+});
+
+/* ---------- บาร์โค้ดของสินค้า ---------- */
+
+test('a product can have a barcode, which must be unique, well formed and keep its leading zeros', async () => {
+  const { admin, key } = await shop();
+  const put = (products) => v1('POST', '/v1/products', { requestId: rid(), products }, key);
+  const barcodes = () => google.rows('สินค้า').map((r) => [r[0], r[9]]);
+  assert.equal((await put([{ sku: 'PEN', barcode: '0123456789012' }, { sku: 'BK1', barcode: '8850006001234' }])).status, 200);
+  assert.deepEqual(barcodes(), [['PEN', '0123456789012'], ['BK1', '8850006001234']]);
+  assert.equal(typeof google.rows('สินค้า')[0][9], 'string');
+  const inv = (await v1('GET', '/v1/inventory', undefined, key)).data.products;
+  assert.deepEqual(inv.map((p) => [p.sku, p.barcode]), [['PEN', '0123456789012'], ['BK1', '8850006001234']]);
+  // ซ้ำกับสินค้าอื่น ซ้ำกับรหัสสินค้าอื่น หรือซ้ำกันเองในคำขอเดียว
+  const bad = async (products, pattern) => { const r = await put(products); assert.equal(r.status, 400, JSON.stringify(products)); assert.match(r.error, pattern); };
+  await bad([{ sku: 'BK1', barcode: '0123456789012' }], /ซ้ำกับสินค้า PEN/);
+  await bad([{ sku: 'BK1', barcode: 'PEN' }], /ซ้ำกับสินค้า PEN/);
+  await bad([{ sku: 'NEW', name: 'ใหม่', price: 5, barcode: '8850006001234' }], /ซ้ำกับสินค้า BK1/);
+  await bad([{ sku: '8850006001234', name: 'ใหม่', price: 5 }], /ซ้ำกับบาร์โค้ด/);
+  await bad([{ sku: 'N1', name: 'a', price: 1, barcode: '5551234' }, { sku: 'N2', name: 'b', price: 1, barcode: '5551234' }], /ในคำขอเดียวกัน/);
+  for (const code of ['12', 'ab cd', 'ก12345', '1'.repeat(41), '12;34']) await bad([{ sku: 'PEN', barcode: code }], /บาร์โค้ด/);
+  assert.deepEqual(barcodes(), [['PEN', '0123456789012'], ['BK1', '8850006001234']]);
+  // แก้ราคาโดยไม่ส่งบาร์โค้ด บาร์โค้ดไม่หาย ส่งค่าว่างเพื่อลบ ใช้ซ้ำของที่ลบแล้วได้
+  await put([{ sku: 'PEN', price: '17' }]);
+  assert.equal(barcodes()[0][1], '0123456789012');
+  assert.equal((await put([{ sku: 'PEN', barcode: '' }])).status, 200);
+  assert.equal(barcodes()[0][1], '');
+  assert.equal((await put([{ sku: 'BK1', barcode: '0123456789012' }])).status, 200);
+  assert.equal((await ok('load', {}, admin)).today.length > 0, true);
+});
+
+test('a sale line can name the product by barcode, and an unknown or blank barcode is refused', async () => {
+  const { key, stockOf } = await shop();
+  await v1('POST', '/v1/products', { requestId: rid(), products: [{ sku: 'PEN', barcode: '8850006009999' }] }, key);
+  const sale = (lines) => v1('POST', '/v1/sales', { requestId: rid(), sales: [{ lines }] }, key);
+  const r = await sale([{ barcode: '8850006009999', qty: 2 }, { sku: 'BK1', qty: 1 }]);
+  assert.equal(r.status, 200);
+  assert.equal(r.data.sales[0].amount, 55.5);
+  assert.equal(await stockOf('PEN'), 8);
+  assert.equal((await sale([{ barcode: '0000000000000', qty: 1 }])).status, 400);
+  assert.equal((await sale([{ barcode: '', qty: 1 }])).status, 400);
+  assert.equal((await sale([{ qty: 1 }])).status, 400);
+  // ระบุทั้งสองอย่าง ใช้รหัสสินค้า
+  assert.equal((await sale([{ sku: 'BK1', barcode: '8850006009999', qty: 1 }])).data.sales[0].amount, 25.5);
+  assert.equal(await stockOf('BK1'), 2);
+});
+
+test('barcodes leave with the product when it is sent to another app, in the same shape that is accepted', async () => {
+  const { key } = await connected();
+  const server = outside();
+  try {
+    await v1('POST', '/v1/products', { requestId: rid(), products: [{ sku: 'PEN', barcode: '8850006009999' }] }, key);
+    assert.deepEqual(server.calls[0].json.products[0].barcode, '8850006009999');
+    const replay = await v1('POST', server.calls[0].headers['X-WRBL-Path'], server.calls[0].json, key);
+    assert.equal(replay.status, 200);
+    assert.equal(replay.data.unchanged, 1);
+  } finally { server.restore(); }
+});
+
+test('barcodes need the newer Apps Script, so they are refused rather than stored wrongly', async () => {
+  const { key } = await shop();
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, o) => {
+    const res = await realFetch(url, o);
+    if (!['read', 'info'].includes(JSON.parse(o.body).op)) return res;
+    const reply = JSON.parse(await res.text());
+    reply.data.adapter = 6;
+    return new Response(JSON.stringify(reply));
+  };
+  try {
+    const r = await v1('POST', '/v1/products', { requestId: rid(), products: [{ sku: 'PEN', barcode: '8850006009999' }] }, key);
+    assert.equal(r.status, 503);
+    assert.match(r.error, /รุ่น 7/);
+    assert.equal((await v1('POST', '/v1/products', { requestId: rid(), products: [{ sku: 'PEN', price: '16' }] }, key)).status, 200);
+  } finally { globalThis.fetch = realFetch; }
+  assert.equal(google.rows('สินค้า')[0][9] || '', '');
 });

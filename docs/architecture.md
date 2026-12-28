@@ -24,7 +24,7 @@ stock). **Google Apps Script** is a thin, generic reader/writer in front of a **
 flowchart TB
   PEOPLE["People<br/>Admin and finance students,<br/>sellers, members"]
   OTHER["Another app<br/>(inventory, till, ...)"]
-  ASSETS["Static site<br/>index.html, app.js, style.css<br/>strict security headers"]
+  ASSETS["Static site<br/>index.html, app.js, scanner.js,<br/>style.css, camera barcode decoder<br/>strict security headers"]
   subgraph W["Cloudflare Worker (worker/index.js)"]
     ENTRY["Entry points<br/>/api web actions<br/>/v1 external API (API key)<br/>Cron every 5 minutes"]
     RULES["Rules engine<br/>permissions, feature switches,<br/>two cash boxes, balances, voids,<br/>refund approval, shop and stock"]
@@ -65,6 +65,7 @@ flowchart TB
 | Users, groups, API keys, connections, feature switches, schema | Apps Script **Script Properties** (`user:`, `group:`, `key:`, `hook:`, `feature:`, `schema:`) | Not in the repo and not in a Sheet tab that gets shared |
 | Login lockout counters, repeated-request memory, sign-outs | Apps Script **cache** (expires by itself) | Short-lived by nature |
 | Browser session | Signed token in `sessionStorage` (6 hours) | Nothing stored on the server except sign-outs |
+| Camera pictures (barcode scanning) | Nowhere: decoded on the phone, only the barcode number is used | The camera never leaves the browser |
 | Secrets | `API_SECRET` in Cloudflare and in Script Properties (`apiSecret`) | Never in the repo |
 
 Nothing about students, PINs, tokens or secrets is committed to this repository.
