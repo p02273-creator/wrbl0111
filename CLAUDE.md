@@ -13,7 +13,11 @@ The diagrams and tables in `docs/` are part of the product. **Every change that 
    diagrams.
 4. Run `npm run docs:check` to validate the Mermaid syntax (needs `npm i --no-save mermaid@11 jsdom@26` once; CI does this for you). A broken diagram shows as an
    error box on GitHub.
-5. Mention in the PR description which docs changed. The PR template has a checklist.
+5. Run `npm run docs:images` to redraw the pictures of the diagrams (`docs/img/*.png`) and commit them. The GitHub phone app cannot draw Mermaid and shows raw code,
+   so every diagram has a PNG above it. Give each new diagram a first line `%% name: short-name`. The test fails if a diagram changed and its picture did not.
+   Needs Chromium plus `npm i --no-save playwright@1 mermaid@11` (the cloud sandbox already has Chromium; on a machine without it, run `npx playwright install chromium`).
+   Keep diagrams narrow and vertical (phone friendly): one idea per diagram, merge repeated "Refuse" boxes, avoid wide side-by-side rows.
+6. Mention in the PR description which docs changed. The PR template has a checklist.
 
 Keep diagrams readable: short labels, one idea per diagram, English text with Thai names only where they are real names (sheet tabs, labels).
 
@@ -22,6 +26,7 @@ Keep diagrams readable: short labels, one idea per diagram, English text with Th
 - `npm test` runs every test (Worker with the real Apps Script code and a fake Google, plus the docs checks).
 - `npm run docs` regenerates `docs/reference.md`.
 - `npm run docs:check` validates the diagrams.
+- `npm run docs:images` redraws the diagram pictures.
 
 ## Rules of the system (do not break)
 

@@ -14,55 +14,42 @@ Contents: [1 Big picture](#1-big-picture) · [2 Where data lives](#2-where-data-
 Three places hold logic or data. The **browser** only shows screens. The **Cloudflare Worker** owns every rule (logins, permissions, amounts, balances,
 stock). **Google Apps Script** is a thin, generic reader/writer in front of a **Google Sheet**; it never decides anything about money.
 
+<!-- diagram:big-picture -->
+![big picture](img/architecture-big-picture.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
 ```mermaid
+%% name: big-picture
 flowchart TB
-  subgraph People["People"]
-    ADM["Admin<br/>(a finance student)"]
-    STAFF["Finance and seller students"]
-    MEM["Members (about 40)"]
-  end
-
+  PEOPLE["People<br/>Admin and finance students,<br/>sellers, members"]
   OTHER["Another app<br/>(inventory, till, ...)"]
-
-  subgraph CF["Cloudflare"]
-    ASSETS["Static site<br/>index.html, app.js, style.css<br/>strict CSP and security headers (_headers)"]
-    subgraph W["Worker  (worker/index.js)"]
-      WEB["/api<br/>web actions"]
-      V1["/v1<br/>external API<br/>(API keys)"]
-      CRON["Cron, every 5 minutes<br/>retry outgoing messages"]
-      RULES["Rules engine<br/>permissions, feature switches, two cash boxes,<br/>balances, voids, refund approval, shop and stock"]
-      REQLOG["Request log<br/>(hash chain)"]
-      OUTBOX["Outbox and<br/>webhook delivery"]
-      MIG["Schema migration<br/>(worker/schema.js)"]
-    end
+  ASSETS["Static site<br/>index.html, app.js, style.css<br/>strict security headers"]
+  subgraph W["Cloudflare Worker (worker/index.js)"]
+    ENTRY["Entry points<br/>/api web actions<br/>/v1 external API (API key)<br/>Cron every 5 minutes"]
+    RULES["Rules engine<br/>permissions, feature switches,<br/>two cash boxes, balances, voids,<br/>refund approval, shop and stock"]
+    SIDE["Request log (hash chain)<br/>Outbox and webhook delivery<br/>Schema migration"]
+    ENTRY --> RULES
+    RULES --> SIDE
   end
-
-  subgraph GAS["Google Apps Script web app  (apps-script/Code.gs, adapter v6)"]
-    ADAPTER["Generic adapter<br/>read, commit, query, migrate, verify, info"]
-    PROPS[("Script Properties<br/>users, groups, API keys,<br/>connections, feature switches, schema")]
-    CACHE[("Script cache<br/>login lockout counters,<br/>replay guard, sign-outs")]
+  subgraph GAS["Google Apps Script web app (adapter v6)"]
+    ADAPTER["Generic adapter<br/>read, commit, query,<br/>migrate, verify, info"]
+    PROPS[("Script Properties<br/>users, groups, API keys,<br/>connections, features, schema")]
+    CACHE[("Script cache<br/>lockouts, replay guard,<br/>sign-outs")]
+    ADAPTER --> PROPS
+    ADAPTER --> CACHE
   end
-
-  SHEET[("Google Sheet<br/>members, money entries, closings, products,<br/>stock movements, refunds, outbox, request log")]
-
-  ADM -->|"HTTPS"| ASSETS
-  STAFF -->|"HTTPS"| ASSETS
-  MEM -->|"HTTPS"| ASSETS
-  ASSETS -->|"POST /api<br/>session token"| WEB
-  OTHER -->|"HTTPS + API key"| V1
-  WEB --> RULES
-  V1 --> RULES
-  CRON --> OUTBOX
-  RULES --> REQLOG
-  RULES --> OUTBOX
-  RULES -->|"POST with shared secret<br/>(API_SECRET)"| ADAPTER
-  OUTBOX -->|"read and update queue"| ADAPTER
-  MIG -->|"migrate"| ADAPTER
-  ADAPTER --> PROPS
-  ADAPTER --> CACHE
+  SHEET[("Google Sheet<br/>members, money, closings, products,<br/>stock, refunds, outbox, request log")]
+  PEOPLE -->|"HTTPS"| ASSETS
+  ASSETS -->|"POST /api + session token"| ENTRY
+  OTHER -->|"HTTPS + API key"| ENTRY
+  SIDE -.->|"signed POST (same shape as /v1)"| OTHER
+  RULES -->|"shared secret API_SECRET"| ADAPTER
   ADAPTER --> SHEET
-  OUTBOX -->|"signed POST<br/>(same shape as /v1)"| OTHER
 ```
+
+</details>
+<!-- /diagram -->
 
 ## 2. Where data lives
 
@@ -84,59 +71,101 @@ Nothing about students, PINs, tokens or secrets is committed to this repository.
 
 ## 3. Layers of protection
 
+<!-- diagram:layers-of-protection -->
+![layers of protection](img/architecture-layers-of-protection.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
 ```mermaid
-flowchart LR
+%% name: layers-of-protection
+flowchart TB
   REQ["Request"] --> HDR["Browser headers<br/>strict CSP, frame ban, nosniff, HSTS"]
-  HDR --> AUTH["Sign-in<br/>PIN, slow salted hash,<br/>lockout per name and per machine,<br/>same work for unknown names"]
-  AUTH --> PERM["Permission check<br/>every action must declare one<br/>(default deny)"]
+  HDR --> AUTH["Sign-in<br/>PIN with a slow salted hash,<br/>lockout per name and per machine,<br/>same work for unknown names"]
+  AUTH --> PERM["Permission check<br/>every action declares one<br/>(default deny)"]
   PERM --> FEAT["Feature switch<br/>admin can turn parts off"]
-  FEAT --> RULE["Money rules on the server<br/>amounts in satang, balances from entries,<br/>per-box cash, no editing money rows"]
+  FEAT --> RULE["Money rules on the server<br/>satang, balances from entries,<br/>per-box cash, no editing money rows"]
   RULE --> ATOM["Atomic save<br/>lock, version check,<br/>repeat-safe request id"]
   ATOM --> LOG["Request log<br/>hash chain detects tampering"]
-  ATOM --> GUARD["Apps Script guards<br/>append-only sheets, no secret edits,<br/>all-or-nothing batches"]
+  ATOM --> GUARD["Apps Script guards<br/>append-only tabs, no secret edits,<br/>all-or-nothing batches"]
 ```
+
+</details>
+<!-- /diagram -->
 
 ## 4. Data model
 
+<!-- diagram:data-model-money -->
+![data model money](img/architecture-data-model-money.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
 ```mermaid
+%% name: data-model-money
 erDiagram
   MEMBER ||--o{ TXN : "has entries"
   MEMBER ||--o{ REFUND_EVENT : "refund requests"
-  MEMBER |o--o| USER : "own login (id is the username)"
-  USER }o--o| GROUP : "permission group"
-  TXN ||--o{ STOCK_MOVE : "a sale moves stock"
-  PRODUCT ||--o{ STOCK_MOVE : "per product"
-  TXN ||--o| ACTIVITY : "uuid appears in the log"
-  HOOK ||--o{ OUTBOX : "one row per message"
-  API_KEY ||--o{ ACTIVITY : "calls are logged"
-
-  MEMBER { string id "M001" string name string room string status }
-  TXN { string no "2569-0001" string uid "UUID" string type string box "shop or shares" number cash number savings number shares string voids "reverses another entry" }
-  CLOSING { string date string box number expected number counted string status }
-  PRODUCT { string sku string name number price number reorder }
-  STOCK_MOVE { string sku string kind "receive count adjust sale void" number qty string ref }
-  REFUND_EVENT { string requestId string event "ask approve reject cancel" string by }
-  OUTBOX { string id string type "products stock sales sales.void" string status "waiting sent failed" number attempts }
-  ACTIVITY { string id string user string action string outcome string signature "hash chain" }
-  USER { string name string role "admin or user or member" string hash }
-  GROUP { string id string name }
-  HOOK { string id string url string events }
-  API_KEY { string id string name string scopes }
+  MEMBER |o--o| USER : "own login"
+  USER }o--o| GROUP : "in a group"
+  TXN ||--o| ACTIVITY : "uuid in the log"
+  MEMBER { string id }
+  TXN { string uid string box }
+  REFUND_EVENT { string event }
+  USER { string name }
+  GROUP { string name }
+  ACTIVITY { string id }
 ```
 
-`MEMBER`, `TXN`, `CLOSING`, `PRODUCT`, `STOCK_MOVE`, `REFUND_EVENT`, `OUTBOX` and `ACTIVITY` are Sheet tabs. `USER`, `GROUP`, `HOOK` and `API_KEY` are Script Properties.
-All columns are listed in [`reference.md`](reference.md).
+</details>
+<!-- /diagram -->
+
+**Shop, stock and connections:**
+
+<!-- diagram:data-model-shop -->
+![data model shop](img/architecture-data-model-shop.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
+```mermaid
+%% name: data-model-shop
+erDiagram
+  TXN ||--o{ STOCK_MOVE : "a sale moves stock"
+  PRODUCT ||--o{ STOCK_MOVE : "per product"
+  HOOK ||--o{ OUTBOX : "one row per message"
+  API_KEY ||--o{ ACTIVITY : "calls are logged"
+  TXN { string uid }
+  PRODUCT { string sku }
+  STOCK_MOVE { string kind }
+  OUTBOX { string status }
+  HOOK { string url }
+  API_KEY { string name }
+  ACTIVITY { string id }
+```
+
+</details>
+<!-- /diagram -->
+
+`MEMBER`, `TXN`, `PRODUCT`, `STOCK_MOVE`, `REFUND_EVENT`, `OUTBOX` and `ACTIVITY` are Sheet tabs (daily closings are in the closings tab). `USER`, `GROUP`, `HOOK` and `API_KEY` are Script Properties.
+Only the key fields are drawn here; every column of every tab is listed in [`reference.md`](reference.md).
 
 ## 5. Deployment
 
+<!-- diagram:deployment -->
+![deployment](img/architecture-deployment.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
 ```mermaid
-flowchart LR
+%% name: deployment
+flowchart TB
   DEV["Branch on GitHub<br/>(PR reviewed by the owner)"] -->|"merge to main"| MAIN["main"]
   MAIN -->|"Cloudflare Workers Builds"| LIVE["Worker wrbl0111<br/>+ static site + cron"]
   PASTE["Owner pastes apps-script/Code.gs<br/>and deploys a new web app version<br/>(access: Anyone)"] --> GAS2["Apps Script web app"]
   LIVE -->|"API_SECRET"| GAS2
   GAS2 --> SHEET2[("Google Sheet")]
 ```
+
+</details>
+<!-- /diagram -->
 
 - The Worker builds from `main`. Nothing goes to `main` without the owner's approval.
 - The Apps Script is pasted by hand. The Worker reads the script's **adapter version** (`info`) and only uses features the script supports, so updating the
