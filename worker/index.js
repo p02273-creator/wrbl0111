@@ -347,7 +347,8 @@ async function handle(req, env, ip, entry) {
  */
 async function callStore(env, body) {
   try {
-    if (env.DB) {
+    // SQLITE_DISABLED=1 ตั้งใน Cloudflare ได้ทันทีโดยไม่ต้องเผยแพร่โค้ดใหม่ เพื่อข้ามฐานข้อมูลหลักไปใช้ Apps Script ตรง ๆ (ใช้เฉพาะตอนยังไม่ได้ย้ายข้อมูล)
+    if (env.DB && env.SQLITE_DISABLED !== '1') {
       const res = await env.DB.get(env.DB.idFromName('wrbl')).fetch('https://db.internal/', { method: 'POST', body: JSON.stringify(body) });
       return JSON.parse(await res.text());
     }
