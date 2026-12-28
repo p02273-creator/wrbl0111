@@ -26,9 +26,8 @@ const CAM = path.join(os.tmpdir(), 'wrbl-fake-camera.y4m');
   fs.writeFileSync(CAM, Buffer.concat([Buffer.from(`YUV4MPEG2 W${W} H${H} F10:1 Ip A1:1 C420jpeg\n`), ...Array.from({ length: 30 }, () => frame)]));
 }
 // ---- ระบบจริง (Worker + Apps Script จริง) กับ Google จำลอง
-const testSrc = fs.readFileSync(R + '/test/app.test.js', 'utf8').split('\n');
-const fakeSrc = testSrc.slice(testSrc.findIndex((l) => l.startsWith('function fakeGoogle')), testSrc.findIndex((l) => l.startsWith('beforeEach'))).join('\n');
-const google = new Function('vm', 'createHmac', 'randomUUID', 'source', 'console', fakeSrc + '\nreturn fakeGoogle;')(vm, createHmac, randomUUID, fs.readFileSync(R + '/apps-script/Code.gs', 'utf8'), console)();
+const { fakeGoogle } = await import(R + '/test/fake-google.js');
+const google = fakeGoogle();
 google.context.setup();
 const { default: worker } = await import(R + '/worker/index.js');
 const env = { APPS_SCRIPT_URL: 'x', API_SECRET: google.props.get('apiSecret') };

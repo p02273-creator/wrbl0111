@@ -4,11 +4,8 @@ import { JSDOM } from 'jsdom'; import fs from 'node:fs'; import vm from 'node:vm
 // ต้องติดตั้งก่อน: npm i --no-save jsdom@26     รัน: node scripts/ui-e2e.mjs    (ไม่รวมใน npm test)
 // ไม่ได้ทดสอบหน้าตาจริงของ CSS ดู scripts/scan-e2e.mjs เป็นตัวอย่างการทดสอบใน Chromium จริง
 const R = new URL('..', import.meta.url).pathname;
-const testSrc = fs.readFileSync(R + 'test/app.test.js', 'utf8').split('\n');
-const fakeSrc = testSrc.slice(testSrc.findIndex((l) => l.startsWith('function fakeGoogle')), testSrc.findIndex((l) => l.startsWith('beforeEach'))).join('\n');
-const source = fs.readFileSync(R + 'apps-script/Code.gs', 'utf8');
-const mk = new Function('vm', 'createHmac', 'randomUUID', 'source', 'console', fakeSrc + '\nreturn fakeGoogle;');
-const google = mk(vm, createHmac, randomUUID, source, console)();
+const { fakeGoogle } = await import(R + 'test/fake-google.js');
+const google = fakeGoogle();
 google.context.setup();
 const { default: worker } = await import(R + 'worker/index.js');
 const env = { APPS_SCRIPT_URL: 'x', API_SECRET: google.props.get('apiSecret') };

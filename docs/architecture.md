@@ -12,7 +12,8 @@ Contents: [1 Big picture](#1-big-picture) · [2 Where data lives](#2-where-data-
 ## 1. Big picture
 
 Three places hold logic or data. The **browser** only shows screens. The **Cloudflare Worker** owns every rule (logins, permissions, amounts, balances,
-stock). **Google Apps Script** is a thin, generic reader/writer in front of a **Google Sheet**; it never decides anything about money.
+stock). Data lives in a **SQLite database inside a Cloudflare Durable Object** (the main database, once the admin moves to it). **Google Apps Script** is a thin, generic reader/writer in front of a **Google Sheet**,
+which becomes a copy kept in sync: every change is queued and written to the Sheet in order. Apps Script never decides anything about money. Until the move, the Sheet is the main database as before.
 
 <!-- diagram:big-picture -->
 ![big picture](img/architecture-big-picture.png)
@@ -32,19 +33,26 @@ flowchart TB
     ENTRY --> RULES
     RULES --> SIDE
   end
-  subgraph GAS["Google Apps Script web app (adapter v7)"]
+  subgraph DBX["Cloudflare Durable Object WrblDb"]
+    DB[("SQLite main database<br/>sheets as tables, users, groups,<br/>keys, features, request log")]
+    QUEUE["Copy queue<br/>(in order, retried)"]
+    DB --> QUEUE
+  end
+  subgraph GAS["Google Apps Script web app (adapter v8)"]
     ADAPTER["Generic adapter<br/>read, commit, query,<br/>migrate, verify, info"]
     PROPS[("Script Properties<br/>users, groups, API keys,<br/>connections, features, schema")]
     CACHE[("Script cache<br/>lockouts, replay guard,<br/>sign-outs")]
     ADAPTER --> PROPS
     ADAPTER --> CACHE
   end
-  SHEET[("Google Sheet<br/>members, money, closings, products,<br/>stock, refunds, outbox, request log")]
+  SHEET[("Google Sheet: a copy kept in sync<br/>members, money, closings, products,<br/>stock, refunds, outbox, request log")]
   PEOPLE -->|"HTTPS"| ASSETS
   ASSETS -->|"POST /api + session token"| ENTRY
   OTHER -->|"HTTPS + API key"| ENTRY
   SIDE -.->|"signed POST (same shape as /v1)"| OTHER
-  RULES -->|"shared secret API_SECRET"| ADAPTER
+  RULES -->|"every read and write<br/>(after the move to SQLite)"| DB
+  QUEUE -.->|"same changes, in order, API_SECRET"| ADAPTER
+  RULES -.->|"before the move: directly"| ADAPTER
   ADAPTER --> SHEET
 ```
 
@@ -55,6 +63,7 @@ flowchart TB
 
 | Data | Stored in | Why there |
 |---|---|---|
+| Everything below, once moved to SQLite | The SQLite database in the Durable Object (main) | Fast, works while Google is down, one writer at a time; the Sheet is the synchronised copy |
 | Members, money entries, daily closings | Sheet tabs `สมาชิก`, `รายการเงิน`, `ปิดยอดรายวัน` | The co-op can read and audit them in a spreadsheet |
 | Payment method of each sale (cash or transfer) | Column `ช่องทางชำระ` of the money tab | Lets transfers count as sales without adding drawer cash |
 | Colour theme | Browser `localStorage` (display only) | A personal screen setting, not data |

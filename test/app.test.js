@@ -3,45 +3,16 @@ import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHmac, randomUUID } from 'node:crypto';
-import vm from 'node:vm';
+import { fakeGoogle } from './fake-google.js';
 import worker from '../worker/index.js';
+import { DatabaseSync } from 'node:sqlite';
+import { Hub } from '../worker/db-hub.js';
+import { nodeSql } from '../worker/sqlite-store.js';
 import { SCHEMA, schemaHash } from '../worker/schema.js';
 
 const source = readFileSync(new URL('../apps-script/Code.gs', import.meta.url), 'utf8');
 const env = { APPS_SCRIPT_URL: 'https://script.example/exec' };
 let google, beforeCommit;
-
-function fakeGoogle() {
-  const props = new Map(), cache = new Map(), sheets = new Map();
-  const sheet = () => {
-    const cells = [];
-    const range = (row, col, n = 1, width = 1) => ({
-      getValues: () => Array.from({ length: n }, (_, i) => Array.from({ length: width }, (_, j) => cells[row - 1 + i]?.[col - 1 + j] ?? '')),
-      setValues(values) { values.forEach((r, i) => r.forEach((v, j) => { (cells[row - 1 + i] ||= [])[col - 1 + j] = v; })); return this; },
-      setNumberFormat() { return this; }, setNumberFormats() { return this; }, setFontWeight() { return this; }, setFormula() { return this; }
-    });
-    return { cells, getRange: (a, ...rest) => (typeof a === 'string' ? range(1, 1) : range(a, ...rest)), getLastRow: () => cells.length,
-      getMaxRows: () => 1000, insertRowsAfter() {}, setFrozenRows() {} };
-  };
-  const book = {
-    getId: () => 'book', setSpreadsheetTimeZone() {}, getSheetByName: (name) => sheets.get(name) || null,
-    insertSheet: (name) => sheets.set(name, sheet()).get(name)
-  };
-  const context = vm.createContext({
-    console: { log() {}, error: console.error },
-    SpreadsheetApp: { getActiveSpreadsheet: () => book, openById: () => book, flush() {} },
-    PropertiesService: { getScriptProperties: () => ({
-      getProperty: (k) => props.get(k) ?? null, setProperty: (k, v) => props.set(k, String(v)),
-      deleteProperty: (k) => props.delete(k), getProperties: () => Object.fromEntries(props) }) },
-    CacheService: { getScriptCache: () => ({ get: (k) => cache.get(k) ?? null, put: (k, v) => cache.set(k, v), remove: (k) => cache.delete(k) }) },
-    LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) },
-    ContentService: { MimeType: {}, createTextOutput: (s) => ({ setMimeType: () => s }) },
-    Utilities: { getUuid: randomUUID, formatDate: (d) => d.toISOString().slice(0, 10),
-      computeHmacSha256Signature: (v, k) => createHmac('sha256', k).update(v).digest(), base64Encode: (b) => Buffer.from(b).toString('base64') }
-  });
-  vm.runInContext(source, context);
-  return { context, props, sheets, rows: (name) => sheets.get(name).cells.slice(1) };
-}
 
 beforeEach(() => {
   google = fakeGoogle();
@@ -574,7 +545,7 @@ test('the Worker defines the sheets and the script follows without a code change
     assert.deepEqual(google.sheets.get('บันทึกย่อย').cells[0], NOTES.head);
     assert.equal(google.sheets.get('สมาชิก').cells[0][5], 'อีเมลผู้ปกครอง');
     assert.ok(google.props.get('schema:notes'));
-    assert.equal(script({ op: 'info' }).data.adapter, 7);
+    assert.equal(script({ op: 'info' }).data.adapter, 8);
     // ใช้แผ่นใหม่ได้ทันที
     assert.equal(script({ op: 'commit', ops: [{ op: 'append', sheet: 'notes', rows: [['n1', 'ซื้อปากกา', 20]] }] }).ok, true);
     assert.equal(script({ op: 'query', sheet: 'notes' }).data.total, 1);
@@ -2635,5 +2606,149 @@ test('year-end tools: import a list, promote whole classes at once, close gradua
   assert.equal((await api('closeGraduates', { room: 'ไม่มีชั้นนี้' }, clerk.token)).ok, false);
   await ok('setFeature', { key: 'yearEnd', enabled: false }, admin);
   assert.equal((await api('promoteRooms', { moves: [{ from: 'ม.1', to: 'ม.2' }] }, clerk.token)).ok, false);
+});
+
+/* ---------- SQLite เป็นฐานข้อมูลหลัก มี Google Sheets เป็นสำเนาที่ซิงค์ตาม ---------- */
+
+/** ผูก Durable Object จำลอง (Hub จริงบน node:sqlite) ให้ Worker ใช้ และคุมให้ Google ล่มได้ */
+function withSqlite() {
+  const jobs = [];
+  const real = globalThis.fetch;
+  const net = { down: false };
+  const hub = new Hub({
+    sql: nodeSql(new DatabaseSync(':memory:')), secret: env.API_SECRET, defs: SCHEMA, scriptUrl: env.APPS_SCRIPT_URL,
+    fetchFn: async (url, init) => { if (net.down) throw new Error('offline'); return real(url, init); },
+    trigger: (fn) => { jobs.push(fn().catch(() => {})); }
+  });
+  env.DB = { idFromName: () => 'wrbl', get: () => ({ fetch: async (url, init) => Response.json(await hub.handle(JSON.parse(init.body))) }) };
+  return { hub, net, flush: async () => { while (jobs.length) await jobs.shift(); }, off: () => { delete env.DB; } };
+}
+const sheetRowsOf = (name) => google.rows(name).filter((r) => r[0] !== '' && r[0] !== undefined);
+
+test('before the move the database object just forwards to the Sheet, and only an admin can move the data', async () => {
+  const sq = withSqlite();
+  try {
+    const { admin, staff, txn } = await start();
+    await txn('deposit', '100');
+    assert.equal(google.rows('รายการเงิน').length, 1);
+    const status = await ok('sqliteStatus', {}, admin);
+    assert.equal(status.available, true);
+    assert.equal(status.primary, false);
+    assert.equal((await api('sqliteStatus', {}, staff)).ok, false);
+    assert.equal((await api('sqliteImport', {}, staff)).ok, false);
+    assert.equal((await api('sqliteImport', {}, admin)).ok, true);
+    assert.equal((await api('sqliteImport', {}, admin)).ok, false); // ทำซ้ำไม่ได้
+  } finally { sq.off(); }
+});
+
+test('after the move SQLite serves every read and write even if Google is down, and the Sheet copy catches up in order', async () => {
+  const { admin, key } = await shop(); // ข้อมูลเดิมในชีต: สมาชิก ธุรกรรม สินค้า สต็อก บันทึก
+  const sq = withSqlite();
+  try {
+    await ok('addTxn', { type: 'deposit', amount: '50', memberId: 'M001' }, admin);
+    const before = { txns: sheetRowsOf('รายการเงิน').length, log: sheetRowsOf('บันทึกทุกคำขอ').length, products: sheetRowsOf('สินค้า').length };
+    const moved = await ok('sqliteImport', {}, admin);
+    assert.equal(moved.primary, true);
+    assert.equal(moved.counts.txns, before.txns);
+    assert.equal(moved.counts.products, before.products);
+    assert.equal(moved.pending, 0);
+    // Google ล่ม: ยังอ่านและบันทึกได้ทั้งหมด (ฝาก ขาย ปิดยอด ดูบันทึก)
+    sq.net.down = true;
+    const dep = await ok('addTxn', { type: 'deposit', amount: '25', memberId: 'M001' }, admin);
+    assert.equal(dep.savingsAfter, 7500);
+    assert.equal((await ok('sellItems', { lines: [{ sku: 'PEN', qty: 2 }], payment: 'transfer' }, admin)).sales[0].amount, 30);
+    assert.equal((await ok('inventory', {}, admin)).products.find((p) => p.sku === 'PEN').stock, 8);
+    assert.equal((await v1('GET', '/v1/inventory?sku=PEN', undefined, key)).data.products[0].stock, 8);
+    assert.equal((await ok('load', {}, admin)).members[0].savings, 7500);
+    await sq.flush();
+    let status = await ok('sqliteStatus', {}, admin);
+    assert.ok(status.pending >= 2);
+    assert.ok(status.stuck && status.stuck.tries >= 1);
+    assert.equal(google.rows('รายการเงิน').length, before.txns); // ชีตยังไม่ได้อะไรเพิ่ม
+    // Google กลับมา: ซิงค์แล้วชีตตรงกับ SQLite ทุกแผ่น และลายเซ็นของบันทึกในชีตต่อเนื่องถูกต้อง
+    sq.net.down = false;
+    status = await ok('sqliteSync', {}, admin);
+    assert.equal(status.pending, 0);
+    assert.equal(status.stuck, null);
+    const same = await ok('sqliteVerify', {}, admin);
+    assert.equal(same.same, true, JSON.stringify(same.rows));
+    assert.equal(google.rows('รายการเงิน').length, before.txns + 2);
+    assert.equal(JSON.parse(google.context.doPost({ postData: { contents: JSON.stringify({ op: 'verifyLog', secret: env.API_SECRET }) } })).data.ok, true);
+    // ชีตกับ SQLite ได้ลายเซ็นของบันทึกเหมือนกันทุกแถว
+    const sheetSigs = sheetRowsOf('บันทึกทุกคำขอ').map((r) => r[11]);
+    const sqlSigs = sq.hub.sql.all("SELECT cells FROM rows WHERE sheet = 'activity' ORDER BY n").map((r) => JSON.parse(r.cells)[11]);
+    assert.deepEqual(sheetSigs.slice(0, sqlSigs.length), sqlSigs.slice(0, sheetSigs.length));
+  } finally { sq.off(); }
+});
+
+test('sessions, PINs and permissions carry over the move, and the move is refused if the log in the Sheet was edited by hand', async () => {
+  const { admin, staff } = await start();
+  const sq = withSqlite();
+  try {
+    // ลายเซ็นของบันทึกในชีตถูกแก้ด้วยมือ: ไม่ย้าย และไม่เปลี่ยนอะไร
+    google.sheets.get('บันทึกทุกคำขอ').cells[2][7] = 'แก้ด้วยมือ';
+    const refused = await api('sqliteImport', {}, admin);
+    assert.equal(refused.ok, false);
+    assert.match(refused.error, /ลายเซ็น/);
+    assert.equal((await ok('sqliteStatus', {}, admin)).primary, false);
+    google.sheets.get('บันทึกทุกคำขอ').cells[2][7] = google.rows('บันทึกทุกคำขอ')[1][7]; // (ยังผิดอยู่ ใช้ล้างด้านล่าง)
+  } finally { sq.off(); }
+  // ใช้ชีตใหม่ที่ไม่ถูกแก้ แล้วย้าย
+  const { admin: admin2, staff: staff2 } = await (async () => { google = fakeGoogle(); google.context.setup(); env.API_SECRET = google.props.get('apiSecret'); return start(); })();
+  const sq2 = withSqlite();
+  try {
+    await ok('sqliteImport', {}, admin2);
+    // โทเคนเดิมใช้ต่อได้ ผู้ใช้และ PIN เดิมเข้าได้ และสิทธิ์ยังเป็นตามเดิม
+    assert.equal((await ok('load', {}, admin2)).user.role, 'admin');
+    assert.equal((await ok('load', {}, staff2)).user.name, 'เจ้าหน้าที่');
+    const again = (await ok('login', { name: 'เจ้าหน้าที่', pin: '739104' })).token;
+    assert.ok(again);
+    assert.equal((await api('login', { name: 'เจ้าหน้าที่', pin: '000000' })).ok, false);
+    // ตั้งผู้ใช้ใหม่หลังย้าย อยู่ใน SQLite และไปอยู่ในชีตหลังซิงค์
+    await ok('saveUser', { name: 'ใหม่', pin: '264813' }, admin2);
+    await sq2.flush();
+    await ok('sqliteSync', {}, admin2);
+    assert.ok([...google.props.keys()].includes('user:ใหม่'));
+    assert.ok(staff && admin);
+  } finally { sq2.off(); }
+});
+
+test('moving back to the Sheet is allowed only when nothing is waiting to be copied', async () => {
+  const { admin } = await start();
+  const sq = withSqlite();
+  try {
+    await ok('sqliteImport', {}, admin);
+    sq.net.down = true;
+    await ok('addTxn', { type: 'income', amount: '10', note: 'ทดสอบ' }, admin);
+    const refused = await api('sqliteRevert', {}, admin);
+    assert.equal(refused.ok, false);
+    assert.match(refused.error, /รอส่ง/);
+    assert.equal((await ok('sqliteStatus', {}, admin)).primary, true);
+    sq.net.down = false;
+    assert.equal((await ok('sqliteRevert', {}, admin)).primary, false);
+    // กลับมาใช้ชีตตรง ๆ: เขียนแล้วเห็นในชีตทันที และข้อมูลที่เขียนระหว่างใช้ SQLite อยู่ในชีตครบ
+    assert.equal(google.rows('รายการเงิน').length, 1);
+    await ok('addTxn', { type: 'income', amount: '5', note: 'หลังกลับ' }, admin);
+    assert.equal(google.rows('รายการเงิน').length, 2);
+    // ย้ายใหม่ได้อีกครั้ง
+    assert.equal((await ok('sqliteImport', {}, admin)).counts.txns, 2);
+  } finally { sq.off(); }
+});
+
+test('a stuck copy is reported, can be skipped by an admin, and without the binding the screens say how to set it up', async () => {
+  const { admin } = await start();
+  const sq = withSqlite();
+  try {
+    await ok('sqliteImport', {}, admin);
+    sq.hub.sql.run('INSERT INTO mirror (body, at, tries, error) VALUES (?, ?, 3, ?)', [JSON.stringify({ kind: 'commit', ops: [{ op: 'append', sheet: 'nosuch', rows: [['x']] }] }), Date.now(), 'script']);
+    const status = await ok('sqliteStatus', {}, admin);
+    assert.equal(status.stuck.tries, 3);
+    await ok('sqliteSkip', {}, admin);
+    await sq.flush();
+    assert.equal((await ok('sqliteStatus', {}, admin)).pending, 0);
+    assert.equal((await api('sqliteSkip', {}, admin)).ok, false);
+  } finally { sq.off(); }
+  assert.equal((await ok('sqliteStatus', {}, admin)).available, false);
+  assert.match((await api('sqliteImport', {}, admin)).error, /Durable Object/);
 });
 

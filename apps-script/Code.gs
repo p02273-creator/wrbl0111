@@ -12,7 +12,8 @@ var TZ = 'Asia/Bangkok';
 // เลข 6 = ลายเซ็นต่อเนื่องไม่จำเป็นต้องอยู่คอลัมน์สุดท้าย (sigCol) จึงเพิ่มคอลัมน์ต่อท้ายแผ่นบันทึกได้
 // เลข 7 = คอลัมน์ที่เพิ่มต่อท้ายแผ่นเดิมถูกตั้งรูปแบบเป็นข้อความ (กันบาร์โค้ดที่ขึ้นต้นด้วย 0 กลายเป็นตัวเลข)
 // Worker ใช้เลขนี้ตัดสินว่าจะส่งอะไรเพิ่มได้บ้าง จึงอัปเดต Worker ก่อนหรือหลังสคริปต์ก็ไม่ทำให้ระบบล้ม
-var ADAPTER = 7;
+// เลข 8 = มีคำสั่ง dump อ่านแผ่นงานทีละหน้า ใช้ตอนย้ายข้อมูลเข้า SQLite (ฐานข้อมูลหลัก) ชีตกลายเป็นสำเนาที่ซิงค์ตาม
+var ADAPTER = 8;
 var MAX_FAILS = 5;
 var LOCKOUT_SECONDS = 15 * 60;
 
@@ -114,6 +115,7 @@ function doPost(e) {
     if (req.op === 'migrate') return json_({ ok: true, data: migrate_(req) });
     if (req.op === 'query') return json_({ ok: true, data: query_(req) });
     if (req.op === 'verify') return json_({ ok: true, data: verify_(String(req.sheet)) });
+    if (req.op === 'dump') return json_({ ok: true, data: dump_(req) });
     return json_({ ok: false, error: 'op' });
   } catch (err) {
     console.error(err && err.stack || err);
@@ -454,6 +456,14 @@ function activityRows_() {
   var last = sheet.getLastRow();
   if (last < 2) return [];
   return sheet.getRange(2, 1, last - 1, def_('activity').head.length).getValues().map(function (row) { return row.map(String); });
+}
+
+// อ่านแถวทั้งหมดของแผ่นทีละหน้า (from นับจาก 0) ไม่รวมแถวหัวตาราง ใช้ตอนย้ายข้อมูลเข้าฐานข้อมูลหลัก
+function dump_(req) {
+  var key = String(req.sheet);
+  def_(key);
+  var all = rows_(key), from = Math.max(0, Number(req.from) || 0), limit = Math.min(Number(req.limit) || 1000, 2000);
+  return { total: all.length, rows: all.slice(from, from + limit) };
 }
 
 function logTail_(limit) {

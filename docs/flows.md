@@ -663,3 +663,39 @@ flowchart TD
 
 Money entries are append-only, so closing or promoting never changes past entries; the old class and name stay on them.
 
+## 19. SQLite main database with the Google Sheet as a synchronised copy
+
+Admin tab, *ฐานข้อมูลหลัก (SQLite)*. A Cloudflare **Durable Object** holds a SQLite database and handles one request at a time. It speaks the same operations as the Apps Script adapter
+(read, commit, query, migrate, verify, info, logTail), so every rule in the Worker is unchanged. A test sends identical operation sequences to the real Apps Script code and to the SQLite store and compares every reply.
+
+<!-- diagram:sqlite-primary -->
+<!-- diagram:sqlite-primary -->
+![sqlite primary](img/flows-sqlite-primary.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
+```mermaid
+%% name: sqlite-primary
+flowchart TD
+  A["Before the move:<br/>the object forwards everything<br/>to Apps Script and the Sheet"] --> B["Admin taps Move to SQLite"]
+  B --> C["Pause writes for a few seconds<br/>and copy every sheet, user, group,<br/>key and switch into SQLite"]
+  C --> D{"Row counts equal and<br/>request-log signatures valid?"}
+  D -- "no" --> X["Cancel, nothing changes,<br/>Sheet stays the main database"]
+  D -- "yes" --> E["SQLite is the main database"]
+  E --> F["Every read and write is answered<br/>by SQLite (works if Google is down)"]
+  F --> G["Each saved change is queued<br/>in the same transaction"]
+  G --> H["Queue is sent to Apps Script in order<br/>(repeat-safe, retried with back-off,<br/>also on the 5-minute cron)"]
+  H --> I["Google Sheet copy is up to date"]
+  E --> J{"Admin wants the Sheet<br/>as main again?"}
+  J -- "queue empty" --> K["Switch back, Sheet is complete"]
+  J -- "queue not empty" --> L["Refused until it is empty"]
+```
+
+</details>
+<!-- /diagram -->
+<!-- /diagram -->
+
+Rules: the copy goes one way (SQLite to Sheet); edits made by hand in the Sheet are not read back and can be overwritten, and a hand edit of the request-log tab breaks the move (the check refuses it). The queue keeps its order, so
+the chained request-log signatures come out identical in both places. If the Sheet refuses an item, the queue stops, the screen shows the error, and an admin can retry, or skip that item and then run *verify*.
+Counts per sheet can be compared with *Check against Google Sheets*. Sessions, PINs and permissions carry over because users and keys are copied with the data and `API_SECRET` is unchanged.
+
