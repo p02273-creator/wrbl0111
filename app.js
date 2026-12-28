@@ -893,12 +893,14 @@
       }
       if (!st.connected) {
         const script = h('input', { type: 'text', placeholder: 'Script ID (Apps Script > Project Settings > IDs)', autocomplete: 'off', 'aria-label': 'Script ID' });
+        const deployment = h('input', { type: 'text', placeholder: 'ไม่บังคับ', autocomplete: 'off', 'aria-label': 'Deployment ID' });
         body.replaceChildren(
           h('p', {}, 'ขั้นต่อไป: เชื่อมบัญชี Google ที่เป็นเจ้าของ Apps Script กดปุ่ม แล้วกดอนุญาตที่หน้า Google เสร็จแล้วระบบพากลับมาเอง'),
           h('label', {}, 'Script ID', script),
+          h('label', {}, 'Deployment ID (ไม่ต้องใส่ ถ้าระบบอ่านเองได้)', deployment),
           h('p', { className: 'hint' }, 'ที่อยู่ที่ต้องใส่เป็น Authorized redirect URI: ' + redirect),
           h('button', { className: 'primary', onclick: (e) => busy(e.currentTarget, error, async () => {
-            const r = await call('googleConnect', { scriptId: script.value, origin: location.origin });
+            const r = await call('googleConnect', { scriptId: script.value, deploymentId: deployment.value, origin: location.origin });
             location.href = r.url;
           }) }, 'เชื่อมบัญชี Google'),
           error);
@@ -907,8 +909,18 @@
       const d = st.deployed;
       const state2 = st.error ? st.error : d && d.upToDate ? 'เป็นรุ่นล่าสุดแล้ว' : 'มีรุ่นใหม่ที่ยังไม่ได้อัปเดต';
       const result = h('p', { role: 'status' });
+      const depInput = h('input', { type: 'text', placeholder: 'Deployment ID (Deploy > Manage deployments)', autocomplete: 'off', 'aria-label': 'Deployment ID' });
+      const fixDeployment = st.missing.includes('APPS_SCRIPT_DEPLOYMENT_ID') && h('div', {},
+        h('p', { className: 'error' }, 'ระบบอ่าน Deployment ID จากที่อยู่เว็บแอปไม่ได้ กรุณาใส่เอง'),
+        field('Deployment ID', depInput),
+        h('button', { type: 'button', className: 'primary', onclick: (e) => busy(e.currentTarget, error, async () => {
+          await call('googleSaveSettings', { deploymentId: depInput.value });
+          toast('บันทึกแล้ว');
+          showScriptUpdate();
+        }) }, 'บันทึก Deployment ID'));
       body.replaceChildren(
         h('p', {}, h('b', {}, state2)),
+        fixDeployment,
         h('p', { className: 'hint' }, `รุ่นสคริปต์ที่ใช้อยู่: ${st.running || '-'} · รุ่นล่าสุดของระบบ: ${st.latest.adapter}${d && d.version ? ' · เวอร์ชัน deployment: ' + d.version : ''}${st.connectedBy ? ' · เชื่อมโดย ' + st.connectedBy : ''}`),
         h('p', { className: 'hint' }, 'ระบบตรวจและอัปเดตให้เองทุกประมาณ 30 นาที ปุ่มนี้ใช้เมื่ออยากให้ทำทันที ถ้าสคริปต์ใหม่ใช้ไม่ได้ ระบบย้อนกลับเวอร์ชันเดิมให้เอง'),
         h('button', { className: 'primary', onclick: (e) => busy(e.currentTarget, error, async () => {
@@ -916,7 +928,7 @@
           result.textContent = r.status === 'updated' ? `อัปเดตแล้ว (เวอร์ชัน ${r.from} เป็น ${r.to})`
             : r.status === 'current' ? 'เป็นรุ่นล่าสุดอยู่แล้ว ไม่ต้องทำอะไร'
             : r.status === 'rolled-back' ? 'สคริปต์ใหม่ใช้ไม่ได้ จึงย้อนกลับเป็นเวอร์ชันเดิมแล้ว: ' + (r.message || '')
-            : r.message || 'ทำไม่สำเร็จ';
+            : r.message || 'ทำไม่สำเร็จ (' + r.status + ')';
         }) }, 'อัปเดตตอนนี้'),
         h('button', { type: 'button', onclick: (e) => busy(e.currentTarget, error, async () => {
           if (!confirm('ยกเลิกการเชื่อมบัญชี Google? ระบบจะหยุดอัปเดตอัตโนมัติจนกว่าจะเชื่อมใหม่')) return;
