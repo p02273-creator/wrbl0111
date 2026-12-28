@@ -25,6 +25,8 @@ const TYPES = {
   income: { label: 'รายรับอื่น', member: false, cash: 1, savings: 0, shares: 0, note: true },
   expense: { label: 'รายจ่าย', member: false, cash: -1, savings: 0, shares: 0, note: true },
   // เบิกเงินจากกล่องเงินร้านค้า สร้างได้ทางการอนุมัติคำขอเท่านั้น (ต้องมีอีกคนอนุมัติ)
+  // เงินทอนที่ผู้เบิกคืนหลังใช้จริงน้อยกว่าที่เบิก สร้างได้ทางการเคลียร์เงินเบิกเท่านั้น
+  requisitionReturn: { label: 'คืนเงินเบิก', member: false, cash: 1, savings: 0, shares: 0, internal: true, feature: 'requisitionClearing' },
   requisition: { label: 'เบิกเงิน', member: false, cash: -1, savings: 0, shares: 0, internal: true, feature: 'requisition' },
   opening: { label: 'เงินสดตั้งต้น', member: false, cash: 1, savings: 0, shares: 0, admin: true },
   openingShares: { label: 'เงินสดตั้งต้น (เงินหุ้น)', member: false, cash: 1, savings: 0, shares: 0, admin: true, box: 'shares', feature: 'shares' },
@@ -50,6 +52,7 @@ const CATALOG = [
   { key: 'txn.refundShare', label: 'ขอคืนหุ้น (ต้องมีอีกคนอนุมัติ)', area: 'บันทึกรายการ' },
   { key: 'requisition.request', label: 'ขอเบิกเงินจากกล่องเงินร้านค้า (ต้องมีอีกคนอนุมัติ)', area: 'บันทึกรายการ' },
   { key: 'requisition.approve', label: 'อนุมัติหรือไม่อนุมัติการเบิกเงิน (ต้องไม่ใช่คนที่ขอเอง)', area: 'บันทึกรายการ' },
+  { key: 'shop.discount', label: 'ให้ส่วนลดตอนขายหน้าร้าน', area: 'ร้านค้า' },
   { key: 'refund.approve', label: 'อนุมัติหรือไม่อนุมัติการคืนหุ้น (ต้องไม่ใช่คนที่ขอเอง)', area: 'บันทึกรายการ' },
   { key: 'txn.income', label: 'รายรับอื่น', area: 'บันทึกรายการ' },
   { key: 'txn.expense', label: 'รายจ่าย', area: 'บันทึกรายการ' },
@@ -96,6 +99,12 @@ const ACTIONS = {
   load: { fn: load, self: true, needs: ['refunds', 'requisitions'] },
   requestRequisition: { fn: requestRequisition, feature: 'requisition', perm: 'requisition.request', write: true, needs: ['requisitions'] },
   cancelRequisition: { fn: cancelRequisition, perm: 'requisition.request', write: true, needs: ['requisitions'] },
+  clearRequisition: { fn: clearRequisition, feature: 'requisitionClearing', perm: 'requisition.approve', write: true, needs: ['requisitions'] },
+  dayReport: { fn: dayReport, feature: 'dayReport', perm: 'report.view' },
+  reorderList: { fn: reorderList, feature: 'reorderList', needs: ['products'], allow: (data, { perms }) => ['shop.view', 'shop.sell', 'shop.stock', 'shop.products'].some((p) => perms.has(p)) },
+  setCost: { fn: setCost, feature: 'profit', perm: 'shop.products', write: true, needs: ['products'] },
+  signOutEveryone: { fn: signOutEveryone, feature: 'sessions', perm: 'users.manage', write: true },
+  signOutUser: { fn: signOutUser, feature: 'sessions', perm: 'users.manage', write: true },
   decideRequisition: { fn: decideRequisition, feature: 'requisition', perm: 'requisition.approve', write: true, needs: ['requisitions'] },
   requestRefund: { fn: requestRefund, feature: 'shares', perm: 'txn.refundShare', write: true, needs: ['refunds'] },
   cancelRefund: { fn: cancelRefund, perm: 'txn.refundShare', write: true, needs: ['refunds'] },
@@ -304,6 +313,9 @@ async function handle(req, env, ip, entry) {
     const user = db.users.find((u) => u.name === session.name);
     // salt เปลี่ยนทุกครั้งที่ตั้ง PIN ใหม่ การเข้าสู่ระบบเดิมจึงใช้ไม่ได้ทันที
     if (db.revoked || !user || user.salt !== session.salt) fail('กรุณาเข้าสู่ระบบใหม่', 'LOGIN');
+    // ผู้ดูแลสั่งให้ทุกคนหรือคนนี้ออกจากระบบ: โทเคนที่ออกก่อนเวลานั้นใช้ไม่ได้ (โทเคนเก่าที่ไม่มีเวลาออกถือว่าเก่าที่สุด)
+    const cutoff = Math.max(db.epoch || 0, Number(user.signedOutAt) || 0);
+    if (cutoff && !(Number(session.iat) >= cutoff)) fail('กรุณาเข้าสู่ระบบใหม่', 'LOGIN');
     entry.role = user.role;
     // สิทธิ์อ่านใหม่จากชีตทุกคำขอ ผู้ดูแลเปลี่ยนสิทธิ์แล้วมีผลทันที
     const perms = permsOf(user, db);
@@ -395,7 +407,7 @@ async function readDb(env, extra = {}) {
       schemaSent = want;
     } catch { /* สคริปต์รุ่นเก่า ไม่มีคำสั่งนี้ ข้ามไป */ }
   }
-  let raw = await store(env, { op: 'read', props: { keys: 'key:', features: 'feature:', hooks: 'hook:', lock: 'scriptsync', google: 'google:' }, ...extra });
+  let raw = await store(env, { op: 'read', props: { keys: 'key:', features: 'feature:', hooks: 'hook:', lock: 'scriptsync', google: 'google:', epoch: 'sessionEpoch' }, ...extra });
   // Apps Script ยังไม่ได้แผนผังแผ่นงานล่าสุด (เพิ่มแผ่นหรือคอลัมน์ใหม่ใน worker/schema.js) ส่งให้สร้างให้ แล้วอ่านใหม่
   // ผลการนับรหัสผิดและการตรวจคำขอซ้ำใช้ของการอ่านครั้งแรก เพื่อไม่ให้นับซ้ำ
   const wanted = await schemaHash(raw.adapter);
@@ -403,7 +415,7 @@ async function readDb(env, extra = {}) {
     const done = await store(env, { op: 'migrate', hash: wanted, sheets: schemaFor(raw.adapter) });
     if (done.warnings && done.warnings.length) console.error('schema warnings: ' + done.warnings.join(' | '));
     const { attempts, requestKey, revokedKey, ...rest } = extra;
-    const again = await store(env, { op: 'read', props: { keys: 'key:', features: 'feature:', hooks: 'hook:', lock: 'scriptsync', google: 'google:' }, ...rest });
+    const again = await store(env, { op: 'read', props: { keys: 'key:', features: 'feature:', hooks: 'hook:', lock: 'scriptsync', google: 'google:', epoch: 'sessionEpoch' }, ...rest });
     raw = { ...again, locked: raw.locked, done: raw.done, revoked: raw.revoked };
   }
   const txns = raw.txns.filter((r) => r[0]).map((r) => ({
@@ -429,6 +441,7 @@ async function readDb(env, extra = {}) {
     hooks: ((raw.props || {}).hooks || []).filter((h) => h && h.id),
     scriptLock: ((raw.props || {}).lock || [])[0] || null,
     googleAuth: ((raw.props || {}).google || [])[0] || null,
+    epoch: Number((((raw.props || {}).epoch || [])[0] || {}).at) || 0,
     features: new Map(((raw.props || {}).features || []).filter((f) => f && f.key).map((f) => [f.key, f.enabled !== false])) };
 }
 
@@ -474,7 +487,7 @@ const sessionKey = (env) => hmacKey('session:' + env.API_SECRET);
 
 async function session(user, env) {
   const payload = base64url(encoder.encode(JSON.stringify({
-    name: user.name, salt: user.salt, id: crypto.randomUUID(), expires: Date.now() + SESSION_SECONDS * 1000
+    name: user.name, salt: user.salt, id: crypto.randomUUID(), iat: Date.now(), expires: Date.now() + SESSION_SECONDS * 1000
   })));
   const signature = base64url(await crypto.subtle.sign('HMAC', await sessionKey(env), encoder.encode(payload)));
   return { token: `${payload}.${signature}`, name: user.name, role: user.role };
@@ -509,7 +522,10 @@ async function login(data, env, ip, entry) {
   checkAttempt(db, correct);
   if (!featureOn(db, 'memberLogin') && ![...permsOf(user, db)].some((p) => !isSelf(p))) fail(MEMBER_LOGIN_OFF);
   // PIN รุ่นเดิม เปลี่ยนเป็นรุ่นใหม่ตอนนี้ (ใช้ salt เดิม เซสชันของคนนี้จึงไม่หลุด)
-  const upgrade = String(user.hash).startsWith('v2:') ? [] : [userOp({ ...user, hash: await hashPin(String(data.pin), user.salt, 2) })];
+  const upgraded = String(user.hash).startsWith('v2:') ? user : { ...user, hash: await hashPin(String(data.pin), user.salt, 2) };
+  // บันทึกเวลาเข้าใช้ล่าสุด (เมื่อเปิดฟีเจอร์การเข้าใช้งาน) รวมในคำสั่งเดียวกับการอัปเกรด PIN
+  const stamped = featureOn(db, 'sessions') ? { ...upgraded, lastLogin: Date.now() } : upgraded;
+  const upgrade = stamped === user ? [] : [userOp(stamped)];
   await store(env, { op: 'commit', ops: finishOps([{ op: 'cacheDel', key: `fail:${name}|${ip}` }, { op: 'cacheDel', key: 'fail:' + name }, ...upgrade, auditOp(user, 'เข้าสู่ระบบ', upgrade.length ? 'ปรับการเก็บ PIN ให้แข็งแรงขึ้น' : '')], entry) });
   return session(user, env);
 }
@@ -541,7 +557,7 @@ function ownPerms(u) {
 }
 
 function listUsers(users) {
-  return users.map((u) => ({ name: u.name, role: u.role, memberId: u.memberId || '', groupId: u.groupId || '', perms: u.role === 'admin' ? [] : ownPerms(u) }));
+  return users.map((u) => ({ name: u.name, role: u.role, lastLogin: Number(u.lastLogin) || 0, memberId: u.memberId || '', groupId: u.groupId || '', perms: u.role === 'admin' ? [] : ownPerms(u) }));
 }
 
 /** สิทธิ์จริงของผู้ใช้ = สิทธิ์จากกลุ่ม + สิทธิ์ที่ตั้งให้รายคน ส่วนผู้ดูแลระบบได้ทุกสิทธิ์เสมอ */
@@ -1097,6 +1113,117 @@ function shiftToday(db, seesCash) {
   };
 }
 
+/* ---------- เคลียร์เงินเบิก ---------- */
+
+/** หลังเบิกไปใช้: อีกคนหนึ่งบันทึกยอดใช้จริงและใบเสร็จ ส่วนที่เหลือคืนเข้ากล่องเงินร้านค้าเป็นรายการ "คืนเงินเบิก" */
+function clearRequisition(data, ctx) {
+  const { db, user, ops } = ctx;
+  const r = requisitionsOf(db).find((x) => x.id === String(data.id)) || fail('ไม่พบคำขอนี้');
+  if (r.status !== REFUND_END['อนุมัติ']) fail('เคลียร์ได้เฉพาะคำขอที่อนุมัติและจ่ายเงินแล้ว');
+  if (r.cleared) fail('คำขอนี้เคลียร์แล้ว');
+  if (r.requestedBy === user.name) fail('ผู้เคลียร์ต้องไม่ใช่คนเดียวกับผู้ขอ กรุณาให้อีกคนทำ');
+  const spent = parseAmount(data.spent, true);
+  if (spent > r.amount) fail(`ใช้จริงมากกว่าที่เบิก (${baht(r.amount)}) ถ้าต้องใช้เพิ่ม ให้ขอเบิกเพิ่มเป็นคำขอใหม่`);
+  const note = required(text(data.note, 100), 'กรุณาเขียนรายการที่ซื้อหรือเลขที่ใบเสร็จ');
+  const returned = r.amount - spent;
+  let out = {}, uid = '';
+  if (returned > 0) {
+    requireOpenDay(db, 'shop');
+    const t = {
+      label: TYPES.requisitionReturn.label, memberId: '', name: '', amount: returned, note: text(`${r.purpose} / คืนเงินทอน ผู้ขอ ${r.requestedBy} รับโดย ${user.name}`, 100),
+      cash: returned, savings: 0, shares: 0, voids: '', voidedBy: '', box: 'shop'
+    };
+    out = writeTxn(t, ctx);
+    uid = t.uid;
+  }
+  ops.push(requisitionRow(r.id, 'เคลียร์เงิน', r.amount, user.name, r.purpose, note, uid, spent / 100, returned / 100),
+    auditOp(user, 'เคลียร์เงินเบิก', `${r.purpose}: เบิก ${baht(r.amount)} ใช้จริง ${baht(spent)} คืน ${baht(returned)} / ${note}`));
+  return { ...out, request: { id: r.id, spent, returned } };
+}
+
+/* ---------- ต้นทุนและกำไรโดยประมาณ ---------- */
+
+function setCost(data, { db, user, ops }) {
+  const p = productsOf(db).find((x) => x.sku === String(data.sku)) || fail('ไม่พบสินค้านี้');
+  const cost = data.cost === '' || data.cost === undefined ? 0 : parseAmount(data.cost, true);
+  ops.push({ op: 'update', sheet: 'products', where: [['รหัสสินค้า', '=', p.sku]], values: { 'ต้นทุนต่อหน่วย': bahtNumber(cost), 'แก้ไขล่าสุด': now().date } },
+    auditOp(user, 'ตั้งต้นทุนสินค้า', `${p.sku}: ${baht(p.cost)} > ${baht(cost)}`));
+  return { sku: p.sku, cost };
+}
+
+/** กำไรโดยประมาณของเดือน = (ราคาขายปัจจุบัน - ต้นทุนปัจจุบัน) x จำนวนที่ขายสุทธิ เฉพาะสินค้าที่ตั้งต้นทุนไว้ ไม่หักส่วนลด และไม่ใช่กำไรตามบัญชี */
+function profitEstimate(products, netMoves) {
+  const sold = (sku) => Math.max(0, -(Number(netMoves[sku]) || 0));
+  let estimated = 0, withCost = 0, withoutCost = 0;
+  for (const p of products) {
+    const n = sold(p.sku);
+    if (!n) continue;
+    if (p.cost > 0) { estimated += (p.price - p.cost) * n; withCost++; } else withoutCost++;
+  }
+  return { estimated: Math.round(estimated), withCost, withoutCost };
+}
+
+/* ---------- รายการสินค้าที่ต้องสั่งซื้อ ---------- */
+
+async function reorderList(data, { db, env }) {
+  needShop();
+  const levels = await stockLevels(env, null);
+  const showCost = featureOn(db, 'profit');
+  const items = productsOf(db).filter((p) => p.active && p.reorder > 0 && (levels[p.sku] || 0) <= p.reorder).map((p) => {
+    const stock = levels[p.sku] || 0;
+    // แนะนำให้ซื้อจนมีสองเท่าของจุดสั่งซื้อ อย่างน้อยหนึ่งหน่วย
+    const suggest = Math.max(p.reorder * 2 - stock, 1);
+    return { sku: p.sku, name: p.name, unit: p.unit, stock, reorder: p.reorder, suggest, ...(showCost && p.cost > 0 ? { cost: p.cost, total: p.cost * suggest } : {}) };
+  }).sort((a, b) => a.stock - b.stock || a.name.localeCompare(b.name));
+  return { issued: now().date, items, estimate: showCost ? items.reduce((n, i) => n + (i.total || 0), 0) : null, withoutCost: showCost ? items.filter((i) => !i.cost).length : 0 };
+}
+
+/* ---------- สรุปประจำวัน ---------- */
+
+function dayReport(data, { db }) {
+  const today = now().date;
+  const date = data.date === undefined || data.date === '' ? today : /^\d{4}-\d{2}-\d{2}$/.test(String(data.date)) ? String(data.date) : fail('วันที่ไม่ถูกต้อง');
+  if (date > today) fail('เลือกวันที่หลังวันนี้ไม่ได้');
+  const rows = db.txns.filter((t) => t.date === date);
+  const by = (label, field) => sum(rows.filter((t) => t.base === label), field);
+  const sellers = new Map();
+  for (const t of rows) {
+    if (t.base !== TYPES.sale.label) continue;
+    const s = sellers.get(t.by) || { name: t.by, bills: 0, total: 0 };
+    if (t.label === TYPES.sale.label && !t.voidedBy) s.bills++;
+    s.total += t.sale;
+    sellers.set(t.by, s);
+  }
+  const total = sum(rows, 'sale'), transfer = sum(rows, 'transfer');
+  const upTo = db.txns.filter((t) => t.date <= date);
+  return {
+    date, issued: today, entries: rows.length,
+    sales: { bills: rows.filter((t) => t.label === TYPES.sale.label && !t.voidedBy).length, cancelled: rows.filter((t) => t.voids && t.base === TYPES.sale.label).length, total, cash: total - transfer, transfer },
+    sellers: [...sellers.values()].filter((s) => s.bills || s.total).sort((a, b) => b.total - a.total),
+    income: by(TYPES.income.label, 'cash'), expense: -by(TYPES.expense.label, 'cash'),
+    requisition: -by(TYPES.requisition.label, 'cash'), requisitionReturned: by(TYPES.requisitionReturn.label, 'cash'),
+    savings: featureOn(db, 'savings') ? { deposit: by(TYPES.deposit.label, 'savings'), withdraw: -by(TYPES.withdraw.label, 'savings') } : null,
+    shares: featureOn(db, 'shares') ? { bought: by(TYPES.buyShare.label, 'shares'), refunded: -by(TYPES.refundShare.label, 'shares') } : null,
+    boxes: Object.fromEntries(Object.keys(BOXES).map((b) => [b, { label: BOXES[b], endOfDay: cashIn(upTo, b) }])),
+    closings: db.closings.filter((c) => c.date === date && c.closed).map((c) => ({ box: c.box, label: BOXES[c.box] || '', time: c.time, expected: c.expected, counted: c.counted, diff: c.diff, by: c.by, note: c.note, detail: c.detail }))
+  };
+}
+
+/* ---------- ออกจากระบบทุกเครื่อง และเวลาเข้าใช้ล่าสุด ---------- */
+
+function signOutEveryone(data, { user, ops }) {
+  adminOnly(user);
+  ops.push({ op: 'setProp', key: 'sessionEpoch', value: JSON.stringify({ at: Date.now(), by: user.name }) }, auditOp(user, 'บังคับทุกคนออกจากระบบ', ''));
+  return { signedOut: 'everyone' };
+}
+
+function signOutUser(data, { db, user, ops }) {
+  adminOnly(user);
+  const target = db.users.find((u) => u.name === String(data.name)) || fail('ไม่พบผู้ใช้นี้');
+  ops.push(userOp({ ...target, signedOutAt: Date.now() }), auditOp(user, 'บังคับออกจากระบบ', target.name));
+  return { signedOut: target.name };
+}
+
 /* ---------- กราฟรายรับรายจ่าย ---------- */
 
 const CHART_RANGES = ['today', 'week', '7', '30', 'month', 'year', 'all'];
@@ -1131,7 +1258,7 @@ function chartData(data, { db }) {
     if (t.base === TYPES.sale.label) { inc = t.sale; cat = TYPES.sale.label; }
     else if (t.base === TYPES.income.label) { inc = t.cash; cat = TYPES.income.label; }
     else if (t.base === TYPES.expense.label) { exp = -t.cash; cat = String(origin.note || '').startsWith('ซื้อสินค้า') ? 'ซื้อสินค้าเข้า' : 'รายจ่ายอื่น'; }
-    else if (t.base === TYPES.requisition.label) { exp = -t.cash; cat = TYPES.requisition.label; }
+    else if (t.base === TYPES.requisition.label || t.base === TYPES.requisitionReturn.label) { exp = -t.cash; cat = TYPES.requisition.label; }
     else continue;
     bump(income, key(t.date), inc);
     bump(expense, key(t.date), exp);
@@ -1151,7 +1278,17 @@ function chartData(data, { db }) {
   };
 }
 
-async function report(data, { db, env }) {
+/** สัดส่วนหุ้นของสมาชิกแต่ละคน (เฉพาะผู้ที่ดูรายชื่อสมาชิกได้ เพราะมีชื่อ) */
+function shareHolders(db, perms) {
+  if (!featureOn(db, 'shareChart') || !featureOn(db, 'shares') || !perms.has('members.view')) return null;
+  const per = new Map();
+  for (const t of db.txns) if (t.memberId) per.set(t.memberId, (per.get(t.memberId) || 0) + t.shares);
+  const list = db.members.map((m) => ({ id: m.id, name: m.name, room: m.room, shares: per.get(m.id) || 0 })).filter((h) => h.shares > 0).sort((a, b) => b.shares - a.shares);
+  const total = list.reduce((n, h) => n + h.shares, 0);
+  return { total, members: list.map((h) => ({ ...h, percent: total ? Math.round((h.shares / total) * 1000) / 10 : 0 })) };
+}
+
+async function report(data, { db, env, perms }) {
   const month = String(data.month);
   if (!/^\d{4}-\d{2}$/.test(month)) fail('กรุณาเลือกเดือน');
   const labelOf = new Map(db.txns.map((t) => [t.no, t.label]));
@@ -1167,7 +1304,8 @@ async function report(data, { db, env }) {
     month, cashBefore: sum(before, 'cash'), cashAfter: sum(upTo, 'cash'), totals,
     boxes: Object.fromEntries(Object.keys(BOXES).map((b) => [b, { label: BOXES[b], before: cashIn(before, b), after: cashIn(upTo, b) }])),
     transfer: sum(inMonth, 'transfer'),
-    net: cashOf.income + cashOf.expense + cashOf.requisition + sum(inMonth, 'sale'), savings: sum(upTo, 'savings'), shares: sum(upTo, 'shares'),
+    net: cashOf.income + cashOf.expense + cashOf.requisition + cashOf.requisitionReturn + sum(inMonth, 'sale'), savings: sum(upTo, 'savings'), shares: sum(upTo, 'shares'),
+    holders: shareHolders(db, perms),
     count: inMonth.length,
     closings: db.closings.filter((c) => c.date.slice(0, 7) === month && c.closed),
     shop: await shopReport(db, env, month, inMonth)
@@ -1209,7 +1347,7 @@ function refundRow(id, event, member, amount, by, note, txnUid) {
   return { op: 'append', sheet: 'refunds', rows: [[id, event, at.date, at.time, member.id, member.name, amount / 100, by, note, txnUid]] };
 }
 
-function requestRefund(data, { db, user, ops }) {
+function requestRefund(data, { db, user, ops, events }) {
   const member = findMember(db, data.memberId);
   if (!member.active) fail('สมาชิกคนนี้ปิดบัญชีแล้ว');
   const amount = parseAmount(data.amount);
@@ -1219,6 +1357,7 @@ function requestRefund(data, { db, user, ops }) {
   if (amount + reserved > held) fail(`หุ้นไม่พอ มีอยู่ ${baht(held)}${reserved ? ` (มีคำขอรออนุมัติอยู่ ${baht(reserved)})` : ''}`);
   const id = crypto.randomUUID();
   ops.push(refundRow(id, 'ขอคืนหุ้น', member, amount, user.name, note, ''), auditOp(user, 'ขอคืนหุ้น', `${member.id} ${baht(amount)}`));
+  alert(events, db, 'alert.refund', `มีคำขอคืนหุ้น ${baht(amount)} ของ ${member.name} จาก ${user.name}`, { id, memberId: member.id, amount: bahtNumber(amount), requestedBy: user.name });
   return { id, memberId: member.id, name: member.name, amount, requestedBy: user.name, status: REFUND_PENDING };
 }
 
@@ -1267,7 +1406,9 @@ function requisitionsOf(db) {
     const id = String(c[0]), event = String(c[1]);
     if (event === 'ขอเบิกเงิน') {
       byId.set(id, { id, date: String(c[2]), time: String(c[3]), amount: satang(c[4]), requestedBy: String(c[5]), purpose: String(c[6]), note: String(c[7]),
-        status: REFUND_PENDING, decidedBy: '', decisionNote: '', txnUid: '' });
+        status: REFUND_PENDING, decidedBy: '', decisionNote: '', txnUid: '', cleared: false, spent: 0, returned: 0, clearedBy: '', clearNote: '' });
+    } else if (byId.has(id) && event === 'เคลียร์เงิน') {
+      Object.assign(byId.get(id), { cleared: true, spent: satang(c[9]), returned: satang(c[10]), clearedBy: String(c[5]), clearNote: String(c[7]) });
     } else if (byId.has(id) && REFUND_END[event]) {
       Object.assign(byId.get(id), { status: REFUND_END[event], decidedBy: String(c[5]), decisionNote: String(c[7]), txnUid: String(c[8] || '') });
     }
@@ -1281,12 +1422,12 @@ function visibleRequisitions(db, user, perms) {
   return [...list.filter((r) => r.status === REFUND_PENDING), ...list.filter((r) => r.status !== REFUND_PENDING).reverse().slice(0, 30)];
 }
 
-function requisitionRow(id, event, amount, by, purpose, note, txnUid) {
+function requisitionRow(id, event, amount, by, purpose, note, txnUid, spent = '', returned = '') {
   const at = now();
-  return { op: 'append', sheet: 'requisitions', rows: [[id, event, at.date, at.time, amount / 100, by, purpose, note, txnUid]] };
+  return { op: 'append', sheet: 'requisitions', rows: [[id, event, at.date, at.time, amount / 100, by, purpose, note, txnUid, spent, returned]] };
 }
 
-function requestRequisition(data, { db, user, ops }) {
+function requestRequisition(data, { db, user, ops, events }) {
   const amount = parseAmount(data.amount);
   const purpose = required(text(data.purpose, 100), 'กรุณาเขียนว่าเบิกไปทำอะไร');
   // เงินที่ยังไม่ได้จ่ายแต่มีคำขอรออยู่ นับเป็นเงินที่ถูกจองไว้ กันขอเกินเงินที่มี
@@ -1295,6 +1436,7 @@ function requestRequisition(data, { db, user, ops }) {
   if (amount > available) fail(`เงินในกล่องเงินร้านค้าไม่พอ ขอได้ไม่เกิน ${baht(Math.max(0, available))}${reserved ? ` (มีคำขอรออนุมัติอยู่ ${baht(reserved)})` : ''}`);
   const id = crypto.randomUUID();
   ops.push(requisitionRow(id, 'ขอเบิกเงิน', amount, user.name, purpose, '', ''), auditOp(user, 'ขอเบิกเงิน', `${baht(amount)} / ${purpose}`));
+  alert(events, db, 'alert.requisition', `มีคำขอเบิกเงิน ${baht(amount)} จาก ${user.name}: ${purpose}`, { id, amount: bahtNumber(amount), purpose, requestedBy: user.name });
   return { id, amount, purpose, requestedBy: user.name, status: REFUND_PENDING };
 }
 
@@ -1525,7 +1667,7 @@ async function runApi(request, url, env, entry) {
 /* ---------- สินค้าและสต็อก ---------- */
 
 const productsOf = (db) => ((db.extra || {}).products || { rows: [] }).rows.map(({ row, cells: c }) => ({
-  row, sku: String(c[0]), name: String(c[1]), price: satang(c[2]), unit: String(c[3] || ''), active: String(c[4]) !== 'ปิด', uid: String(c[7] || ''), reorder: Number(c[8]) || 0, barcode: String(c[9] || '')
+  row, sku: String(c[0]), name: String(c[1]), price: satang(c[2]), unit: String(c[3] || ''), active: String(c[4]) !== 'ปิด', uid: String(c[7] || ''), reorder: Number(c[8]) || 0, barcode: String(c[9] || ''), cost: satang(c[10])
 })).filter((p) => p.sku);
 
 const listOf = (body, name, max = MAX_API_ITEMS) => {
@@ -1612,7 +1754,7 @@ function apiProducts(body, { db, ops, by, events }) {
     }
     for (const done of changedNow) if (done.sku !== sku && barcode && done.barcode === barcode) apiFail(400, `รายการที่ ${i + 1}: บาร์โค้ด ${barcode} ซ้ำกับสินค้า ${done.sku} ในคำขอเดียวกัน`);
     if (!old) {
-      ops.push({ op: 'append', sheet: 'products', rows: [[sku, name, bahtNumber(price), unit, active ? 'ใช้งาน' : 'ปิด', at.date, at.date, crypto.randomUUID(), reorder, barcode]] });
+      ops.push({ op: 'append', sheet: 'products', rows: [[sku, name, bahtNumber(price), unit, active ? 'ใช้งาน' : 'ปิด', at.date, at.date, crypto.randomUUID(), reorder, barcode, '']] });
       created++;
       changed.push({ sku, name, price: bahtNumber(price), unit, active, reorder, barcode });
       changedNow.push({ sku, barcode });
@@ -1692,6 +1834,7 @@ async function apiSales(body, { db, ops, env, requestId, key, by, events }) {
   const sales = listOf(body, 'sales', MAX_SALES);
   const products = new Map(productsOf(db).map((p) => [p.sku, p]));
   const prepared = [], results = [], wanted = {};
+  let levelBefore = {};
   sales.forEach((sale, i) => {
     if (!sale || typeof sale !== 'object') apiFail(400, `รายการที่ ${i + 1}: ต้องเป็นออบเจ็กต์`);
     const externalId = sale.externalId === undefined ? '' : String(sale.externalId);
@@ -1726,12 +1869,19 @@ async function apiSales(body, { db, ops, env, requestId, key, by, events }) {
     const payment = sale.payment === undefined || sale.payment === '' ? 'cash' : String(sale.payment);
     if (!Object.hasOwn(PAYMENTS, payment)) apiFail(400, `รายการที่ ${i + 1}: payment ต้องเป็น cash หรือ transfer`);
     if (payment === 'transfer' && adapterVersion < 4) apiFail(503, 'การขายแบบโอนต้องอัปเดต Apps Script เป็นรุ่น 4 ขึ้นไป', 'OLD_SCRIPT');
-    prepared.push({ i, externalId, reqId, cleaned, amount, member, payment });
+    // ส่วนลดเป็นจำนวนเงิน ต้องมากกว่า 0 และน้อยกว่ายอดรวม ยอดที่บันทึกคือยอดหลังลด ส่วนสต็อกกับราคาต่อหน่วยยังเป็นราคาเดิม
+    const discount = sale.discount === undefined || sale.discount === '' || sale.discount === null ? 0 : atItem(i, () => parseAmount(sale.discount, true));
+    if (discount) {
+      if (!featureOn(db, 'discounts')) apiFail(400, `รายการที่ ${i + 1}: ฟีเจอร์ส่วนลดถูกปิดใช้งานอยู่`, 'FEATURE_OFF');
+      if (discount >= amount) apiFail(400, `รายการที่ ${i + 1}: ส่วนลดต้องน้อยกว่ายอดรวม`);
+    }
+    prepared.push({ i, externalId, reqId, cleaned, amount: amount - discount, discount, member, payment });
   });
   if (prepared.length) {
     // ส่งซ้ำรายการเดิมหลังปิดยอดแล้วยังได้ผลเดิม แต่ขายใหม่ไม่ได้ (409 = สถานะของระบบไม่ให้ทำ ไม่ใช่ข้อมูลผิด)
     try { requireOpenDay(db, 'shop'); } catch (err) { err.status = 409; err.code = 'CLOSED'; throw err; }
     const level = await stockLevels(env, Object.keys(wanted));
+    levelBefore = level;
     for (const [sku, qty] of Object.entries(wanted)) {
       if ((level[sku] || 0) < qty) apiFail(409, `สินค้า ${sku} มีในสต็อก ${level[sku] || 0} ไม่พอขาย ${qty}`, 'STOCK');
     }
@@ -1741,18 +1891,25 @@ async function apiSales(body, { db, ops, env, requestId, key, by, events }) {
   for (const s of prepared) {
     const t = {
       label: TYPES.sale.label, memberId: s.member ? s.member.id : '', name: s.member ? s.member.name : '',
-      amount: s.amount, note: s.externalId ? 'อ้างอิง ' + s.externalId : '', cash: s.payment === 'transfer' ? 0 : s.amount, savings: 0, shares: 0, voids: '', voidedBy: '', box: 'shop',
+      amount: s.amount, note: [s.externalId ? 'อ้างอิง ' + s.externalId : '', s.discount ? 'ส่วนลด ' + baht(s.discount) : ''].filter(Boolean).join(' / '), cash: s.payment === 'transfer' ? 0 : s.amount, savings: 0, shares: 0, voids: '', voidedBy: '', box: 'shop',
       payment: adapterVersion >= 4 ? PAYMENTS[s.payment] : ''
     };
     const saved = writeTxn(t, { db, user: by, ops, requestId: s.reqId });
     t.requestId = s.reqId;
     db.txns.push(t);
     for (const line of s.cleaned) ops.push(stockRow('ขาย', line.sku, -line.qty, bahtNumber(line.price), t.uid, by.name, '', at));
-    results.push({ externalId: s.externalId, no: t.no, uid: t.uid, amount: bahtNumber(s.amount), lines: s.cleaned.length });
+    results.push({ externalId: s.externalId, no: t.no, uid: t.uid, amount: bahtNumber(s.amount), ...(s.discount ? { discount: bahtNumber(s.discount) } : {}), lines: s.cleaned.length });
     // ส่งต่อรูปแบบเดียวกับ POST /v1/sales โดยใช้รหัสรายการ (UUID) เป็น externalId ไว้ใช้อ้างถึงตอนยกเลิก
-    sentSales.push({ externalId: t.uid, ...(s.member ? { memberId: s.member.id } : {}), ...(s.payment === 'transfer' ? { payment: 'transfer' } : {}), lines: s.cleaned.map((l) => ({ sku: l.sku, qty: l.qty })) });
+    sentSales.push({ externalId: t.uid, ...(s.member ? { memberId: s.member.id } : {}), ...(s.payment === 'transfer' ? { payment: 'transfer' } : {}), ...(s.discount ? { discount: bahtNumber(s.discount) } : {}), lines: s.cleaned.map((l) => ({ sku: l.sku, qty: l.qty })) });
   }
   if (sentSales.length) emit(events, 'sales', { sales: sentSales });
+  // สินค้าที่เพิ่งลดลงถึงจุดสั่งซื้อจากการขายครั้งนี้ (ข้ามจุดเพียงครั้งเดียว ไม่แจ้งซ้ำทุกบิล)
+  for (const [sku, qty] of Object.entries(wanted)) {
+    const p = products.get(sku), before = levelBefore[sku] || 0;
+    if (p && p.reorder > 0 && before > p.reorder && before - qty <= p.reorder) {
+      alert(events, db, 'alert.stock', `${p.name} เหลือ ${before - qty} ${p.unit} ถึงจุดสั่งซื้อ (${p.reorder}) แล้ว`, { sku, name: p.name, stock: before - qty, reorder: p.reorder });
+    }
+  }
   if (prepared.length) ops.push(auditOp(by, 'บันทึกการขายผ่าน API', `${prepared.length} รายการ รวม ${baht(prepared.reduce((n, s) => n + s.amount, 0))}`));
   return { sales: results };
 }
@@ -1772,6 +1929,7 @@ async function shopReport(db, env, month, inMonth) {
   return {
     sales: { count: sales.length, total: sum(inMonth, 'sale'), transfer: sum(inMonth, 'transfer') },
     purchases: sum(purchases, 'amount'),
+    profit: featureOn(db, 'profit') ? profitEstimate(products, net) : null,
     topProducts: Object.entries(net).map(([sku, n]) => ({ sku, name: nameOf.get(sku) || sku, sold: -n })).filter((p) => p.sold > 0).sort((a, b) => b.sold - a.sold).slice(0, 10),
     lowStock: products.filter((p) => p.active && p.reorder > 0 && (levels[p.sku] || 0) <= p.reorder).map((p) => ({ sku: p.sku, name: p.name, stock: levels[p.sku] || 0, reorder: p.reorder }))
   };
@@ -1785,7 +1943,11 @@ const HOOK_EVENTS = [
   { key: 'products', label: 'สินค้าและราคา', path: '/v1/products' },
   { key: 'stock', label: 'สต็อก (รับเข้า นับ ปรับยอด)', path: '/v1/stock' },
   { key: 'sales', label: 'การขาย', path: '/v1/sales' },
-  { key: 'sales.void', label: 'การยกเลิกการขาย', path: '/v1/sales/void' }
+  { key: 'sales.void', label: 'การยกเลิกการขาย', path: '/v1/sales/void' },
+  // แจ้งเตือน (ข้อความสำหรับคน): ส่งเมื่อเปิดฟีเจอร์ "แจ้งเตือนไปแอปอื่น" ใช้ต่อกับบอทแชตหรือระบบแจ้งเตือนได้ ไม่มีเส้นทางขาเข้าที่ตรงกัน
+  { key: 'alert.requisition', label: 'แจ้งเตือน: มีคำขอเบิกเงินใหม่', path: '/v1/alerts' },
+  { key: 'alert.refund', label: 'แจ้งเตือน: มีคำขอคืนหุ้นใหม่', path: '/v1/alerts' },
+  { key: 'alert.stock', label: 'แจ้งเตือน: สินค้าถึงจุดสั่งซื้อ', path: '/v1/alerts' }
 ];
 const HOOK_KEYS = HOOK_EVENTS.map((e) => e.key);
 const MAX_HOOKS = 10;
@@ -1848,6 +2010,8 @@ function outboxFor(db, events, source) {
 }
 
 const emit = (events, type, data) => { if (events) events.push({ type, data }); };
+/** แจ้งเตือนเป็นข้อความหนึ่งบรรทัดพร้อมข้อมูลประกอบ ส่งเฉพาะเมื่อเปิดฟีเจอร์แจ้งเตือน */
+const alert = (events, db, type, message, fields) => { if (featureOn(db, 'alerts')) emit(events, type, { alerts: [{ type, text: message, ...fields }] }); };
 
 /** หลังบันทึกสำเร็จ ส่งเหตุการณ์ที่เพิ่งเข้าคิวไปปลายทางทันที (หลังตอบผู้ใช้แล้ว) ถ้าส่งไม่สำเร็จ Cron จะลองใหม่ให้ */
 async function afterCommit(entry, env, ctx) {
@@ -2162,6 +2326,14 @@ const FEATURES = [
   { key: 'statement', label: 'ใบสรุปบัญชีสมาชิก', description: 'หน้าสรุปรายการและยอดคงเหลือของสมาชิกแต่ละคน พิมพ์ได้' },
   { key: 'denominations', label: 'นับเงินตามชนิดธนบัตรและเหรียญ', description: 'ตอนปิดยอดกรอกจำนวนแบงก์และเหรียญแต่ละชนิด ระบบรวมยอดและเก็บรายละเอียดไว้' },
   { key: 'yearEnd', label: 'เครื่องมือปลายปี', description: 'นำเข้ารายชื่อสมาชิก เลื่อนชั้นทั้งห้อง และปิดบัญชีสมาชิกที่จบการศึกษา' },
+  { key: 'requisitionClearing', label: 'เคลียร์เงินเบิก', description: 'หลังเบิกเงินไปใช้ ให้อีกคนบันทึกยอดใช้จริงและรับเงินทอนคืนเข้ากล่องเงินร้านค้า' },
+  { key: 'shareChart', label: 'สัดส่วนการถือหุ้น', description: 'ในรายงาน แสดงสัดส่วนหุ้นของสมาชิกแต่ละคนเป็นเปอร์เซ็นต์' },
+  { key: 'dayReport', label: 'สรุปประจำวัน (พิมพ์)', description: 'หน้าสรุปยอดขาย รายรับรายจ่าย เบิกเงิน และการปิดยอดของวันหนึ่ง พิมพ์ให้ครูหรือคณะกรรมการดูได้' },
+  { key: 'reorderList', label: 'รายการสินค้าที่ต้องสั่งซื้อ', description: 'รายการสินค้าที่ถึงจุดสั่งซื้อ พร้อมจำนวนที่แนะนำ พิมพ์ไปซื้อของได้' },
+  { key: 'profit', label: 'ต้นทุนและกำไรโดยประมาณ', description: 'ตั้งต้นทุนต่อหน่วยของสินค้า และดูกำไรโดยประมาณของร้านในรายงานรายเดือน' },
+  { key: 'discounts', label: 'ส่วนลดตอนขาย', description: 'ผู้มีสิทธิ์ให้ส่วนลดเป็นจำนวนเงินในบิลหน้าร้าน' },
+  { key: 'alerts', label: 'แจ้งเตือนไปแอปอื่น', description: 'ส่งข้อความแจ้งเตือนเมื่อมีคำขอรออนุมัติหรือสินค้าถึงจุดสั่งซื้อ ผ่านการเชื่อมต่อแอปอื่น (เลือกชนิดแจ้งเตือนที่การเชื่อมต่อนั้น)' },
+  { key: 'sessions', label: 'การเข้าใช้งานและออกจากระบบทุกเครื่อง', description: 'ดูเวลาเข้าใช้ล่าสุดของแต่ละคน และบังคับออกจากระบบทุกเครื่องหรือเฉพาะบางคน' },
   { key: 'autoUpdate', label: 'อัปเดต Apps Script อัตโนมัติ', description: 'ระบบอัปเดตโค้ด Apps Script ให้เองเมื่อมีรุ่นใหม่ (ต้องตั้งค่าบัญชี Google ก่อน ดูใน README)' },
   { key: 'memberLogin', label: 'สมาชิกเข้าดูข้อมูลตัวเอง', description: 'สมาชิกเข้าสู่ระบบเพื่อดูยอดและรายการของตัวเอง (ผู้ใช้ที่ทำงานได้ไม่ถูกกระทบ)' }
 ];
@@ -2229,6 +2401,10 @@ async function webInventory(data, ctx) {
   needShop();
   const out = await apiInventory({}, { ...ctx, url: new URL('https://x/?') });
   // คนขายเลือกสมาชิกใส่ในใบขายได้ จึงส่งเฉพาะชื่อและชั้น (ไม่มียอดเงิน)
+  if (featureOn(ctx.db, 'profit') && ctx.perms.has('shop.products')) {
+    const cost = new Map(productsOf(ctx.db).map((p) => [p.sku, p.cost]));
+    out.products = out.products.map((p) => ({ ...p, cost: bahtNumber(cost.get(p.sku) || 0) }));
+  }
   out.today = shiftToday(ctx.db, ctx.perms.has('cash.view'));
   out.members = ctx.perms.has('shop.sell') ? ctx.db.members.filter((m) => m.active).map((m) => ({ id: m.id, name: m.name, room: m.room })) : [];
   return out;
@@ -2237,7 +2413,8 @@ async function webInventory(data, ctx) {
 function webSell(data, ctx) {
   needShop();
   const lines = Array.isArray(data.lines) ? data.lines : [];
-  return apiSales({ sales: [{ lines, memberId: data.memberId || undefined, payment: data.payment }] }, { ...ctx, key: { id: 'web' }, by: { name: ctx.user.name } });
+  if (data.discount && !ctx.perms.has('shop.discount')) fail(NO_PERM);
+  return apiSales({ sales: [{ lines, memberId: data.memberId || undefined, payment: data.payment, discount: data.discount }] }, { ...ctx, key: { id: 'web' }, by: { name: ctx.user.name } });
 }
 
 function webStock(data, ctx) {

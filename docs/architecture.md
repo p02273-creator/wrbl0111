@@ -65,6 +65,9 @@ flowchart TB
 |---|---|---|
 | Everything below, once moved to SQLite | The SQLite database in the Durable Object (main) | Fast, works while Google is down, one writer at a time; the Sheet is the synchronised copy |
 | Members, money entries, daily closings | Sheet tabs `สมาชิก`, `รายการเงิน`, `ปิดยอดรายวัน` | The co-op can read and audit them in a spreadsheet |
+| Requisition clearing (spent, change returned) | Two extra columns of the requisition tab, filled by the clearing event | Same append-only history, nothing is rewritten |
+| Product cost per unit | Column `ต้นทุนต่อหน่วย` of the products tab | Used only for estimated profit and the reorder budget; never sent through the external API |
+| Sign-out cut-off, last sign-in | Script Properties / SQLite (`sessionEpoch`, and `lastLogin` and `signedOutAt` on each user) | Lets an admin end old sessions without changing any PIN |
 | Payment method of each sale (cash or transfer) | Column `ช่องทางชำระ` of the money tab | Lets transfers count as sales without adding drawer cash |
 | Colour theme | Browser `localStorage` (display only) | A personal screen setting, not data |
 | Products, stock movements | Sheet tabs `สินค้า`, `ความเคลื่อนไหวสต็อก` | Stock is never stored: it is the sum of the movements |
