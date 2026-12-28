@@ -47,7 +47,9 @@ Keep diagrams readable: short labels, one idea per diagram, English text with Th
 - `apps-script/Code.gs`: generic reader/writer for the Google Sheet (pasted by the owner into Apps Script). Bump `ADAPTER` when it gains an ability, and keep the
   Worker working with older versions.
 - `test/`: tests. `docs/`: documentation. `scripts/`: documentation tools, and `scripts/scan-e2e.mjs`, an optional check of the scanner in a real Chromium with a fake camera
-  (`npm i --no-save playwright bwip-js pngjs`, then `node scripts/scan-e2e.mjs`; not part of `npm test`). Run it after changing `scanner.js` or the scan screens. `_headers`: browser security headers. `wrangler.jsonc`: Cloudflare config.
+  (`npm i --no-save playwright bwip-js pngjs`, then `node scripts/scan-e2e.mjs`; not part of `npm test`). Run it after changing `scanner.js` or the scan screens.
+  `scripts/ui-e2e.mjs` drives the whole web app in jsdom against the real Worker and Apps Script code (`npm i --no-save jsdom@26`, then `node scripts/ui-e2e.mjs`; prints what each screen does and
+  `errors: []` at the end). Run it after changing `app.js` or screens. `test/secrets.test.js` fails if a token or key is ever committed. `_headers`: browser security headers. `wrangler.jsonc`: Cloudflare config.
 
 ## Style
 
