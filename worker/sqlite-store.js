@@ -180,6 +180,12 @@ export class SqlStore {
 
   static sigAt(def) { return def.sigCol !== undefined ? def.sigCol : def.head.length - 1; }
 
+  /** ลายเซ็นรุ่นเดิม (ก่อน adapter 6): ไม่ตัดช่องว่างท้ายแถว ใช้เฉพาะคอลัมน์ก่อนลายเซ็น */
+  async legacySig(prev, cells) {
+    const key = await crypto.subtle.importKey('raw', enc.encode(this.secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    return b64(await crypto.subtle.sign('HMAC', key, enc.encode(prev + '|' + cells.map(String).join('|'))));
+  }
+
   async verify(key) {
     const def = this.def(key);
     if (!def.chain) throw clientError('แผ่นนี้ไม่มีลายเซ็นต่อเนื่อง');
@@ -196,8 +202,11 @@ export class SqlStore {
       from = n;
     }
     for (let i = from; i < rows.length; i++) {
-      const sig = await this.sig(prev, rows[i].filter((_, c) => c !== at));
-      if (rows[i][at] !== sig) return { total: rows.length, ok: false, badRow: i + 2 };
+      let sig = await this.sig(prev, rows[i].filter((_, c) => c !== at));
+      if (rows[i][at] !== sig) {
+        sig = await this.legacySig(prev, rows[i].slice(0, at));
+        if (rows[i][at] !== sig) return { total: rows.length, ok: false, badRow: i + 2 };
+      }
       prev = sig;
     }
     return { total: rows.length, ok: true, badRow: 0 };
