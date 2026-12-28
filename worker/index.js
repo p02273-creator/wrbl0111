@@ -6,6 +6,7 @@
 
 import { schemaFor, schemaHash } from './schema.js';
 import * as link from './google-link.js';
+export { WrblDb } from './db-object.js';
 import { missingSettings, marker, deployedStatus, updateScript, GoogleError, REQUIRED as SCRIPT_SETTINGS, SCRIPT_ADAPTER } from './script-sync.js';
 
 const TZ = 'Asia/Bangkok';
@@ -141,6 +142,12 @@ const ACTIONS = {
   listDeliveries: { fn: listDeliveries, perm: 'users.manage' },
   retryDelivery: { fn: retryDelivery, perm: 'users.manage' },
   listFeatures: { fn: (data, { db, user }) => { adminOnly(user); return featuresReply(db); }, perm: 'users.manage' },
+  sqliteStatus: { fn: sqliteStatus, perm: 'users.manage' },
+  sqliteImport: { fn: (data, ctx) => sqliteCommand(ctx, 'sqlImport', 'ย้ายข้อมูลเข้า SQLite'), perm: 'users.manage' },
+  sqliteSync: { fn: (data, ctx) => sqliteCommand(ctx, 'sqlSync', 'ซิงค์ไป Google Sheets'), perm: 'users.manage' },
+  sqliteVerify: { fn: (data, ctx) => sqliteCommand(ctx, 'sqlVerify', 'ตรวจความตรงกัน'), perm: 'users.manage' },
+  sqliteRevert: { fn: (data, ctx) => sqliteCommand(ctx, 'sqlRevert', 'กลับไปใช้ Google Sheets'), perm: 'users.manage' },
+  sqliteSkip: { fn: (data, ctx) => sqliteCommand(ctx, 'sqlSkip', 'ข้ามรายการที่ติดค้าง'), perm: 'users.manage' },
   scriptStatus: { fn: scriptStatus, perm: 'users.manage' },
   googleConnect: { fn: googleConnect, feature: 'autoUpdate', perm: 'users.manage' },
   googleSaveSettings: { fn: googleSaveSettings, perm: 'users.manage', write: true },
@@ -187,6 +194,7 @@ export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil(runDue(env).catch((err) => console.error('scheduled failed: ' + (err && err.message))));
     ctx.waitUntil(autoUpdateScript(env).catch((err) => console.error('script update failed: ' + (err && err.message))));
+    if (env.DB) ctx.waitUntil(callStore(env, { op: 'sqlSync' }).catch((err) => console.error('sqlite sync failed: ' + (err && err.message))));
   }
 };
 
@@ -333,25 +341,38 @@ async function handle(req, env, ip, entry) {
 
 /* ---------- ติดต่อ Apps Script ---------- */
 
-async function store(env, body) {
-  let reply;
+/**
+ * ส่งคำสั่งไปที่ที่เก็บข้อมูล: ถ้าผูก Durable Object (env.DB) ไว้ ส่งไปที่ตัวกลางฐานข้อมูล ซึ่งจะตอบจาก SQLite หรือส่งต่อ Apps Script
+ * ถ้าไม่ได้ผูกไว้ ส่งตรงไป Apps Script เหมือนเดิม คืนคำตอบดิบ ({ ok, data } หรือ { ok: false, error })
+ */
+async function callStore(env, body) {
   try {
+    if (env.DB) {
+      const res = await env.DB.get(env.DB.idFromName('wrbl')).fetch('https://db.internal/', { method: 'POST', body: JSON.stringify(body) });
+      return JSON.parse(await res.text());
+    }
+    // ไม่มีตัวกลาง: คำสั่งถามรุ่นของสคริปต์จริงก็คือคำสั่ง info
+    const sent = body.op === 'scriptInfo' ? { ...body, op: 'info' } : body;
     const res = await fetch(env.APPS_SCRIPT_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ ...body, secret: env.API_SECRET })
+      body: JSON.stringify({ ...sent, secret: env.API_SECRET })
     });
     const text = await res.text();
     try {
-      reply = JSON.parse(text);
+      return JSON.parse(text);
     } catch {
       console.error('Apps Script reply is not JSON: status=' + res.status + ' type=' + res.headers.get('content-type') + ' redirected=' + res.redirected + ' html=' + /^\s*<(!doctype|html)/i.test(text));
       throw new Error('bad reply');
     }
   } catch (err) {
-    console.error('Apps Script call failed: ' + (env.APPS_SCRIPT_URL ? '' : 'APPS_SCRIPT_URL missing; ') + (env.API_SECRET ? '' : 'API_SECRET missing; ') + (err && err.message));
+    console.error('Store call failed: ' + (env.APPS_SCRIPT_URL ? '' : 'APPS_SCRIPT_URL missing; ') + (env.API_SECRET ? '' : 'API_SECRET missing; ') + (err && err.message));
     fail('เชื่อมต่อ Google Sheets ไม่ได้ กรุณากดอีกครั้ง ระบบจะไม่บันทึกซ้ำ');
   }
+}
+
+async function store(env, body) {
+  const reply = await callStore(env, body);
   if (reply.ok) return reply.data;
   if (reply.error === 'busy') fail('มีคนใช้งานพร้อมกันหลายคน กรุณาลองใหม่');
   console.error('Apps Script: ' + reply.error);
@@ -1970,6 +1991,31 @@ async function retryDelivery(data, { db, user, env }) {
   return { ok: r.ok, status: r.status, message: r.message, state: r.status === 0 ? r.message : r.status, outcome: r.ok ? SENT : WAITING };
 }
 
+/* ---------- ฐานข้อมูลหลัก SQLite และสำเนา Google Sheets ---------- */
+
+const SQLITE_ERRORS = {
+  already: 'ใช้ SQLite เป็นฐานข้อมูลหลักอยู่แล้ว',
+  'not-primary': 'ยังใช้ Google Sheets เป็นฐานข้อมูลหลักอยู่',
+  'script-unreachable': 'เชื่อมต่อ Apps Script ไม่ได้ ลองใหม่อีกครั้ง',
+  pending: 'ยังมีรายการรอส่งไป Google Sheets',
+  nothing: 'ไม่มีรายการที่ติดค้าง'
+};
+
+function sqliteStatus(data, { env, user }) {
+  adminOnly(user);
+  if (!env.DB) return { available: false };
+  return callStore(env, { op: 'sqlStatus' }).then((r) => ({ available: true, ...r.data }));
+}
+
+/** คำสั่งของผู้ดูแลต่อฐานข้อมูลหลัก ผลลัพธ์เป็นข้อความอ่านได้ ไม่ทำให้ระบบขัดข้องเมื่อไม่สำเร็จ */
+async function sqliteCommand({ env, user }, op, label) {
+  adminOnly(user);
+  if (!env.DB) fail('ยังไม่ได้ผูก Durable Object (DB) ใน Cloudflare ดูขั้นตอนใน README');
+  const reply = await callStore(env, { op });
+  if (!reply.ok) fail(`${label}ไม่สำเร็จ: ${reply.message || SQLITE_ERRORS[reply.error] || reply.error}`);
+  return { available: true, ...reply.data };
+}
+
 /* ---------- อัปเดตโค้ด Apps Script อัตโนมัติ ---------- */
 
 const LOCK_KEY = 'scriptsync';
@@ -2003,7 +2049,7 @@ async function runScriptSync(rawEnv, db, { force = false, by = 'system' } = {}) 
   try {
     const result = await updateScript(env, {
       force,
-      verify: async () => (await store(env, { op: 'info' })).adapter,
+      verify: async () => (await store(env, { op: 'scriptInfo' })).adapter, // ถามสคริปต์จริง ไม่ใช่ฐานข้อมูลหลัก
       wait: (ms) => new Promise((r) => setTimeout(r, env.SCRIPT_VERIFY_WAIT_MS !== undefined ? Number(env.SCRIPT_VERIFY_WAIT_MS) : ms))
     });
     if (result.status !== 'current') await logSystem(env, 'อัปเดต Apps Script', result.status === 'updated' ? 'สำเร็จ' : 'ย้อนกลับ', `${by}: เวอร์ชัน ${result.from} -> ${result.to}, adapter ${result.adapter}${result.message ? ', ' + result.message : ''}`);

@@ -4,5 +4,7 @@
   "compatibility_date": "2026-12-24",
   "assets": { "directory": ".", "binding": "ASSETS", "run_worker_first": ["/api", "/v1/*", "/oauth/*"] },
   "triggers": { "crons": ["*/5 * * * *"] },
+  "durable_objects": { "bindings": [{ "name": "DB", "class_name": "WrblDb" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["WrblDb"] }],
   "previews": {}
 }
