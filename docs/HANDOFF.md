@@ -72,7 +72,8 @@ box; check on the server; lock every write and make it repeat-safe; no secrets i
 
 ## 6. In progress when this was written: automatic Apps Script updates
 
-Goal: stop pasting `Code.gs` by hand. Design (branch `claude/script-auto-update`, **not merged, not finished**):
+Goal: stop pasting `Code.gs` by hand. Design (branch `claude/script-auto-update` is **pushed to GitHub as work in progress, no PR, not merged, not finished**;
+it currently holds only `scripts/gen-script-source.mjs`, the generated `worker/script-source.js`, `worker/script-sync.js`, and the `script:build` npm script):
 
 - `worker/script-source.js` is **generated** from `apps-script/Code.gs` (`npm run script:build`); a freshness test must be added (like `docs/reference.md`).
 - `worker/script-sync.js` (written, untested) calls the Google Apps Script API with the owner's OAuth refresh token: read deployment, replace only the `Code` file,
