@@ -69,6 +69,7 @@ const CATALOG = [
   { key: 'shop.stock', label: 'รับสินค้า นับสต็อก ปรับยอด', area: 'ร้านค้า' },
   { key: 'shop.products', label: 'เพิ่มและแก้สินค้า ราคา', area: 'ร้านค้า' },
   { key: 'report.view', label: 'ดูรายงานสรุปรายเดือน', area: 'รายงาน' },
+  { key: 'export.data', label: 'ส่งออกข้อมูลเป็นไฟล์ CSV (มีชื่อสมาชิก)', area: 'รายงาน' },
   { key: 'self.balance', label: 'ดูยอดเงินฝากและหุ้นของตัวเอง', area: 'บัญชีของตัวเอง' },
   { key: 'self.history', label: 'ดูรายการของตัวเอง', area: 'บัญชีของตัวเอง' },
   { key: 'self.pin', label: 'เปลี่ยน PIN ของตัวเอง', area: 'บัญชีของตัวเอง' },
@@ -101,6 +102,11 @@ const ACTIONS = {
   changePin: { fn: changePin, write: true, allow: (data, { user, perms }) => perms.has('self.pin') || Boolean(user.mustChange) },
   addTxn: { fn: addTxn, write: true, allow: (data, { perms }) => Object.hasOwn(TYPES, data.type) && perms.has('txn.' + data.type) },
   closeDay: { fn: closeDay, perm: 'day.close', write: true },
+  exportData: { fn: exportData, feature: 'export', perm: 'export.data' },
+  memberStatement: { fn: memberStatement, feature: 'statement', allow: (data, { user, perms }) => perms.has('members.history') || (Boolean(user.memberId) && String(data.id) === user.memberId && perms.has('self.history')) },
+  importMembers: { fn: importMembers, feature: 'yearEnd', perm: 'members.add', write: true },
+  promoteRooms: { fn: promoteRooms, feature: 'yearEnd', perm: 'members.edit', write: true },
+  closeGraduates: { fn: closeGraduates, feature: 'yearEnd', perm: 'members.edit', write: true },
   chartData: { fn: chartData, perm: 'report.view' },
   report: { fn: report, perm: 'report.view', needs: ['products'] },
   // สมาชิกดูประวัติของตัวเองได้เสมอ ของคนอื่นต้องมีสิทธิ์ดูสมาชิก
@@ -394,7 +400,7 @@ async function readDb(env, extra = {}) {
   })).filter((m) => m.id);
   const closings = raw.closings.map((r, i) => ({
     row: i + 2, date: String(r[0]), time: String(r[1]), expected: satang(r[2]), counted: satang(r[3]),
-    diff: satang(r[4]), note: String(r[5]), by: String(r[6]), closed: String(r[7]) === 'ปิดแล้ว', box: String(r[8] || '')
+    diff: satang(r[4]), note: String(r[5]), by: String(r[6]), closed: String(r[7]) === 'ปิดแล้ว', box: String(r[8] || ''), detail: String(r[9] || '')
   })).filter((c) => c.date);
   adapterVersion = Number(raw.adapter || 0);
   return { ...raw, adapter: adapterVersion, txns, members, closings, groups: Array.isArray(raw.groups) ? raw.groups : [], keys: ((raw.props || {}).keys || []).filter((k) => k && k.id),
@@ -853,19 +859,42 @@ async function voidTxn(data, ctx) {
   return out;
 }
 
+// ชนิดธนบัตรและเหรียญที่นับได้ (หน่วยบาท) ใช้ตอนเปิดฟีเจอร์นับตามชนิด
+const DENOMS = ['1000', '500', '100', '50', '20', '10', '5', '2', '1', '0.5', '0.25'];
+
+/** จำนวนแบงก์และเหรียญแต่ละชนิด รวมเป็นยอดนับได้ ต้องตรงกับยอดที่กรอก ไม่ตรงถือว่านับหรือกรอกผิด */
+function countedDetail(data, counted, db) {
+  if (data.denoms === undefined || data.denoms === null) return '';
+  needFeature(db, 'denominations');
+  const given = data.denoms && typeof data.denoms === 'object' ? data.denoms : fail('ข้อมูลการนับไม่ถูกต้อง');
+  let total = 0;
+  const parts = [];
+  for (const [key, value] of Object.entries(given)) {
+    if (!DENOMS.includes(key)) fail('ไม่รู้จักชนิดเงิน ' + key);
+    const n = Number(value);
+    if (!Number.isInteger(n) || n < 0 || n > 100000) fail(`จำนวน ${key} ไม่ถูกต้อง`);
+    if (!n) continue;
+    total += Math.round(Number(key) * 100) * n;
+    parts.push(`${key}×${n}`);
+  }
+  if (total !== counted) fail(`ยอดรวมของแบงก์และเหรียญ ${baht(total)} ไม่ตรงกับจำนวนที่นับ ${baht(counted)}`);
+  return parts.join(', ');
+}
+
 function closeDay(data, { db, user, ops }) {
   const box = checkBox(data.box);
   requireOpenDay(db, box);
   const counted = parseAmount(data.counted, true);
+  const detail = countedDetail(data, counted, db);
   const expected = cashIn(db.txns, box);
   const diff = counted - expected;
   const note = text(data.note, 100);
   if (diff !== 0) required(note, 'เงินไม่ตรง ' + baht(Math.abs(diff)) + ' กรุณานับอีกครั้ง หรือเขียนสาเหตุ');
   const at = now();
   ops.push(
-    { op: 'append', sheet: 'closings', rows: [[at.date, at.time, expected / 100, counted / 100, diff / 100, note, user.name, 'ปิดแล้ว', box]] },
+    { op: 'append', sheet: 'closings', rows: [[at.date, at.time, expected / 100, counted / 100, diff / 100, note, user.name, 'ปิดแล้ว', box, ...(adapterVersion >= 4 ? [detail] : [])]] },
     auditOp(user, 'ปิดยอด' + BOXES[box], 'ผลต่าง ' + (diff < 0 ? '-' : '') + baht(Math.abs(diff))));
-  return { date: at.date, time: at.time, expected, counted, diff, note, by: user.name, closed: true, box };
+  return { date: at.date, time: at.time, expected, counted, diff, note, by: user.name, closed: true, box, detail };
 }
 
 function reopenDay(data, { db, user, ops }) {
@@ -907,6 +936,120 @@ function updateMember(data, { db, user, ops }) {
     { op: 'set', sheet: 'members', row: m.row, col: 2, values: [name, room, active ? 'ใช้งาน' : 'ปิด'] },
     auditOp(user, 'แก้ไขสมาชิก', `${m.id}: ${m.name} ${m.room} > ${name} ${room}${active ? '' : ' (ปิด)'}`));
   return true;
+}
+
+/* ---------- ส่งออกข้อมูล (CSV) ---------- */
+
+const csvCell = (value) => {
+  let s = String(value ?? '');
+  if (/^[=+@]/.test(s) || /^-(?!\d)/.test(s)) s = "'" + s; // กันสูตรในโปรแกรมตารางที่ถูกฝังมาในชื่อหรือหมายเหตุ
+  return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+};
+const toCsv = (head, rows) => '﻿' + [head, ...rows].map((r) => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
+const EXPORT_TABLES = ['members', 'txns', 'closings'];
+
+function exportData(data, { db }) {
+  const table = String(data.table);
+  if (!EXPORT_TABLES.includes(table)) fail('กรุณาเลือกข้อมูลที่จะส่งออก');
+  const today = now().date;
+  let head, rows;
+  if (table === 'members') {
+    head = ['รหัส', 'ชื่อ', 'ชั้น', 'สถานะ', 'เงินฝาก', 'หุ้น', 'ยอดซื้อสินค้า'];
+    rows = db.members.map((m) => {
+      const own = db.txns.filter((t) => t.memberId === m.id);
+      return [m.id, m.name, m.room, m.active ? 'ใช้งาน' : 'ปิด', sum(own, 'savings') / 100, sum(own, 'shares') / 100, sum(own, 'sale') / 100];
+    });
+  } else if (table === 'txns') {
+    head = ['เลขที่', 'วันที่', 'เวลา', 'ประเภท', 'รหัสสมาชิก', 'ชื่อ', 'จำนวนเงิน', 'หมายเหตุ', 'ผู้บันทึก', 'ผลต่อเงินสด', 'ผลต่อเงินฝาก', 'ผลต่อหุ้น', 'ยกเลิกเลขที่', 'ช่องทางชำระ', 'รหัสรายการ (UUID)'];
+    rows = db.txns.map((t) => [t.no, t.date, t.time, t.label, t.memberId, t.name, t.amount / 100, t.note, t.by, t.cash / 100, t.savings / 100, t.shares / 100, t.voids, t.payment, t.uid]);
+  } else {
+    head = ['วันที่', 'เวลา', 'ยอดตามระบบ', 'นับได้จริง', 'ผลต่าง', 'หมายเหตุ', 'ผู้ปิดยอด', 'สถานะ', 'กล่องเงิน', 'รายละเอียดการนับ'];
+    rows = db.closings.map((c) => [c.date, c.time, c.expected / 100, c.counted / 100, c.diff / 100, c.note, c.by, c.closed ? 'ปิดแล้ว' : 'เปิดใหม่', BOXES[c.box] || '', c.detail]);
+  }
+  return { filename: `wrbl-${table}-${today}.csv`, csv: toCsv(head, rows), rows: rows.length };
+}
+
+/* ---------- ใบสรุปบัญชีสมาชิก ---------- */
+
+function memberStatement(data, { db }) {
+  const m = findMember(db, data.id);
+  const day = (v) => (v === undefined || v === '' ? '' : /^\d{4}-\d{2}-\d{2}$/.test(String(v)) ? String(v) : fail('วันที่ไม่ถูกต้อง'));
+  const from = day(data.from), to = day(data.to);
+  let savings = 0, shares = 0;
+  const opening = { savings: 0, shares: 0 };
+  const rows = [];
+  for (const t of db.txns.filter((x) => x.memberId === m.id)) {
+    if (from && t.date < from) { savings += t.savings; shares += t.shares; opening.savings = savings; opening.shares = shares; continue; }
+    if (to && t.date > to) continue;
+    savings += t.savings; shares += t.shares;
+    rows.push({ date: t.date, time: t.time, no: t.no, label: t.label, amount: t.amount, savings: t.savings, shares: t.shares, sale: t.sale, balanceSavings: savings, balanceShares: shares, note: t.note, cancelled: Boolean(t.voidedBy), voids: t.voids });
+  }
+  return {
+    member: { id: m.id, name: m.name, room: m.room, active: m.active }, from, to, issued: now().date, opening, closing: { savings, shares },
+    purchases: rows.reduce((n, r) => n + r.sale, 0), rows
+  };
+}
+
+/* ---------- เครื่องมือปลายปี ---------- */
+
+/** แยกบรรทัดแบบ "ชื่อ, ชั้น" (คั่นด้วยจุลภาคหรือแท็บ รองรับเครื่องหมายคำพูดแบบ CSV) ข้ามบรรทัดหัวตาราง */
+function parseMemberLines(csv) {
+  const lines = String(csv || '').replace(/^﻿/, '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length && /^(ชื่อ|name)\b/i.test(lines[0])) lines.shift();
+  return lines.map((line) => {
+    const cells = [];
+    let cur = '', quoted = false;
+    for (const ch of line) {
+      if (ch === '"') quoted = !quoted;
+      else if ((ch === ',' || ch === '\t') && !quoted) { cells.push(cur); cur = ''; } else cur += ch;
+    }
+    cells.push(cur);
+    return { name: cells[0], room: cells[1] || '' };
+  });
+}
+
+function importMembers(data, ctx) {
+  const members = parseMemberLines(data.csv);
+  if (!members.length) fail('ไม่พบรายชื่อ ใส่หนึ่งคนต่อบรรทัด เป็น ชื่อ, ชั้น');
+  return addMembers({ members }, ctx);
+}
+
+function promoteRooms(data, { db, user, ops }) {
+  const pairs = Array.isArray(data.moves) ? data.moves : [];
+  const map = new Map();
+  for (const p of pairs) {
+    const from = text(p && p.from, 20), to = text(p && p.to, 20);
+    if (!from || !to || from === to) continue;
+    if (map.has(from)) fail(`ชั้น "${from}" ถูกระบุซ้ำ`);
+    map.set(from, to);
+  }
+  if (!map.size) fail('ไม่มีชั้นที่ต้องเลื่อน');
+  // เลื่อนพร้อมกันทั้งหมดจากชั้นเดิมของแต่ละคน จึงสลับหรือเลื่อนต่อกันเป็นลำดับได้ เช่น ป.5 เป็น ป.6 และ ป.6 เป็น ม.1
+  let moved = 0;
+  for (const m of db.members.filter((x) => x.active && map.has(x.room))) {
+    ops.push({ op: 'set', sheet: 'members', row: m.row, col: 3, values: [map.get(m.room)] });
+    moved++;
+  }
+  if (!moved) fail('ไม่พบสมาชิกในชั้นที่เลือก');
+  ops.push(auditOp(user, 'เลื่อนชั้นสมาชิก', `${moved} คน: ${[...map].map(([a, b]) => `${a}>${b}`).join(', ')}`));
+  return { moved };
+}
+
+/** ปิดบัญชีสมาชิกทั้งห้อง เฉพาะคนที่เงินฝากและหุ้นเป็นศูนย์ คนที่ยังมียอดไม่ถูกปิดและรายงานกลับ */
+function closeGraduates(data, { db, user, ops }) {
+  const room = required(text(data.room, 20), 'กรุณาเลือกชั้น');
+  const inRoom = db.members.filter((m) => m.active && m.room === room);
+  if (!inRoom.length) fail('ไม่พบสมาชิกที่ใช้งานอยู่ในชั้นนี้');
+  const closed = [], skipped = [];
+  for (const m of inRoom) {
+    const own = db.txns.filter((t) => t.memberId === m.id);
+    const savings = sum(own, 'savings'), shares = sum(own, 'shares');
+    if (savings || shares) skipped.push({ id: m.id, name: m.name, savings, shares });
+    else { ops.push({ op: 'set', sheet: 'members', row: m.row, col: 4, values: ['ปิด'] }); closed.push(m.id); }
+  }
+  if (!closed.length) fail('ไม่มีใครปิดบัญชีได้ ทุกคนยังมีเงินฝากหรือหุ้น');
+  ops.push(auditOp(user, 'ปิดบัญชีสมาชิกที่จบ', `${room}: ปิด ${closed.length} คน ข้าม ${skipped.length} คน`));
+  return { closed: closed.length, skipped };
 }
 
 function memberHistory(data, { db, perms }) {
@@ -1968,6 +2111,10 @@ const FEATURES = [
   { key: 'api', label: 'API สำหรับระบบภายนอก', description: 'ให้โปรแกรมหรืออุปกรณ์ส่งข้อมูลเข้าระบบด้วยกุญแจ API' },
   { key: 'webhooks', label: 'ส่งข้อมูลไปแอปอื่น', description: 'ส่งการเปลี่ยนแปลงสินค้า สต็อก และการขายไปยังแอปอื่นโดยอัตโนมัติ (รูปแบบเดียวกับ API ขาเข้า)' },
   { key: 'requisition', label: 'เบิกเงิน', description: 'ขอเบิกเงินจากกล่องเงินร้านค้า ต้องมีอีกคนอนุมัติก่อนจ่าย' },
+  { key: 'export', label: 'ส่งออกข้อมูล (CSV)', description: 'ดาวน์โหลดสมาชิก รายการเงิน และการปิดยอดเป็นไฟล์ไว้สำรองหรือเปิดในโปรแกรมตาราง' },
+  { key: 'statement', label: 'ใบสรุปบัญชีสมาชิก', description: 'หน้าสรุปรายการและยอดคงเหลือของสมาชิกแต่ละคน พิมพ์ได้' },
+  { key: 'denominations', label: 'นับเงินตามชนิดธนบัตรและเหรียญ', description: 'ตอนปิดยอดกรอกจำนวนแบงก์และเหรียญแต่ละชนิด ระบบรวมยอดและเก็บรายละเอียดไว้' },
+  { key: 'yearEnd', label: 'เครื่องมือปลายปี', description: 'นำเข้ารายชื่อสมาชิก เลื่อนชั้นทั้งห้อง และปิดบัญชีสมาชิกที่จบการศึกษา' },
   { key: 'autoUpdate', label: 'อัปเดต Apps Script อัตโนมัติ', description: 'ระบบอัปเดตโค้ด Apps Script ให้เองเมื่อมีรุ่นใหม่ (ต้องตั้งค่าบัญชี Google ก่อน ดูใน README)' },
   { key: 'memberLogin', label: 'สมาชิกเข้าดูข้อมูลตัวเอง', description: 'สมาชิกเข้าสู่ระบบเพื่อดูยอดและรายการของตัวเอง (ผู้ใช้ที่ทำงานได้ไม่ถูกกระทบ)' }
 ];
