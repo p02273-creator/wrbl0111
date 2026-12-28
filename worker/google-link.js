@@ -59,5 +59,6 @@ export async function exchangeCode({ clientId, clientSecret, code, redirect }, f
   return body.refresh_token;
 }
 
-/** รหัส deployment อยู่ในที่อยู่ของเว็บแอป  https://script.google.com/macros/s/<รหัส>/exec */
-export const deploymentIdOf = (url) => (/\/macros\/s\/([\w-]+)\/exec/.exec(String(url || '')) || [])[1] || '';
+/** รหัส deployment อยู่ในที่อยู่ของเว็บแอป  https://script.google.com/macros/s/<รหัส>/exec  หรือแบบบัญชีโรงเรียน  https://script.google.com/a/macros/<โดเมน>/s/<รหัส>/exec */
+export const deploymentIdOf = (url) => (/\/macros\/(?:[^/]+\/)?s\/([\w-]+)\/exec/.exec(String(url || '')) || [])[1] || '';
+export const validDeploymentId = (value) => /^[\w-]{20,200}$/.test(String(value || ''));

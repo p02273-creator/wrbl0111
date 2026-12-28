@@ -499,7 +499,7 @@ never a secret), and a failed check rolls back to the previous version.
 
 **Connecting Google (once, from the website, no computer scripts):** the admin enters the Script ID and taps *Connect Google account*. The Worker returns a Google link with a signed,
 10-minute `state`; Google sends the admin back to `/oauth/google/callback`; the Worker checks the `state`, swaps the code for a refresh token, encrypts it (AES-GCM, key derived from `API_SECRET`)
-and stores it in Script Properties (`google:auth`). The deployment id is read from `APPS_SCRIPT_URL`. Disconnect deletes it.
+and stores it in Script Properties (`google:auth`). The deployment id is read from `APPS_SCRIPT_URL` (both the normal address and the school-domain form `/a/macros/<domain>/s/<id>/exec`); if it cannot be read the admin enters it once in the same screen. Disconnect deletes it.
 
 ## 15. Payment method, shift summary and charts
 
