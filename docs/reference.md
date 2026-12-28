@@ -10,7 +10,10 @@
 | `login` | anyone (not signed in) | - | - | - |
 | `createFirstAdmin` | anyone (not signed in) | - | - | - |
 | `logout` | any signed-in user | - | - | - |
-| `load` | any signed-in user | - | - | refunds |
+| `load` | any signed-in user | - | - | refunds, requisitions |
+| `requestRequisition` | permission `requisition.request` | requisition | yes | requisitions |
+| `cancelRequisition` | permission `requisition.request` | - | yes | requisitions |
+| `decideRequisition` | permission `requisition.approve` | requisition | yes | requisitions |
 | `requestRefund` | permission `txn.refundShare` | shares | yes | refunds |
 | `cancelRefund` | permission `txn.refundShare` | - | yes | refunds |
 | `decideRefund` | permission `refund.approve` | shares | yes | refunds |
@@ -54,7 +57,7 @@
 | `googleSaveSettings` | permission `users.manage` | - | yes | - |
 | `googleDisconnect` | permission `users.manage` | - | yes | - |
 | `syncScript` | permission `users.manage` | autoUpdate | - | - |
-| `setFeature` | permission `users.manage` | - | yes | refunds |
+| `setFeature` | permission `users.manage` | - | yes | refunds, requisitions |
 | `activityLog` | permission `log.view` | - | - | - |
 | `verifyLog` | permission `log.view` | - | - | - |
 
@@ -66,6 +69,8 @@
 | `txn.withdraw` | ถอนเงิน | บันทึกรายการ |
 | `txn.buyShare` | ซื้อหุ้น | บันทึกรายการ |
 | `txn.refundShare` | ขอคืนหุ้น (ต้องมีอีกคนอนุมัติ) | บันทึกรายการ |
+| `requisition.request` | ขอเบิกเงินจากกล่องเงินร้านค้า (ต้องมีอีกคนอนุมัติ) | บันทึกรายการ |
+| `requisition.approve` | อนุมัติหรือไม่อนุมัติการเบิกเงิน (ต้องไม่ใช่คนที่ขอเอง) | บันทึกรายการ |
 | `refund.approve` | อนุมัติหรือไม่อนุมัติการคืนหุ้น (ต้องไม่ใช่คนที่ขอเอง) | บันทึกรายการ |
 | `txn.income` | รายรับอื่น | บันทึกรายการ |
 | `txn.expense` | รายจ่าย | บันทึกรายการ |
@@ -101,6 +106,7 @@
 | `shop` | ร้านค้า | สินค้า สต็อก การขาย ทั้งหน้าเว็บและ API |
 | `api` | API สำหรับระบบภายนอก | ให้โปรแกรมหรืออุปกรณ์ส่งข้อมูลเข้าระบบด้วยกุญแจ API |
 | `webhooks` | ส่งข้อมูลไปแอปอื่น | ส่งการเปลี่ยนแปลงสินค้า สต็อก และการขายไปยังแอปอื่นโดยอัตโนมัติ (รูปแบบเดียวกับ API ขาเข้า) |
+| `requisition` | เบิกเงิน | ขอเบิกเงินจากกล่องเงินร้านค้า ต้องมีอีกคนอนุมัติก่อนจ่าย |
 | `autoUpdate` | อัปเดต Apps Script อัตโนมัติ | ระบบอัปเดตโค้ด Apps Script ให้เองเมื่อมีรุ่นใหม่ (ต้องตั้งค่าบัญชี Google ก่อน ดูใน README) |
 | `memberLogin` | สมาชิกเข้าดูข้อมูลตัวเอง | สมาชิกเข้าสู่ระบบเพื่อดูยอดและรายการของตัวเอง (ผู้ใช้ที่ทำงานได้ไม่ถูกกระทบ) |
 
@@ -114,6 +120,7 @@
 | `refundShare` | คืนหุ้น | shares | shares | needs a member, needs approval |
 | `income` | รายรับอื่น | shop | - | - |
 | `expense` | รายจ่าย | shop | - | - |
+| `requisition` | เบิกเงิน | shop | requisition | API/shop only |
 | `opening` | เงินสดตั้งต้น | shop | - | admin setup |
 | `openingShares` | เงินสดตั้งต้น (เงินหุ้น) | shares | shares | admin setup |
 | `sale` | ขายสินค้า | shop | - | API/shop only |
@@ -157,6 +164,7 @@
 | `audit` | ประวัติการใช้งาน | 5 | append-only, archived | วันที่ · เวลา · ผู้ใช้ · การกระทำ · รายละเอียด |
 | `products` | สินค้า | 10 | - | รหัสสินค้า · ชื่อสินค้า · ราคา · หน่วย · สถานะ · สร้างเมื่อ · แก้ไขล่าสุด · รหัสสินค้า (UUID) · จุดสั่งซื้อ · บาร์โค้ด |
 | `stock` | ความเคลื่อนไหวสต็อก | 10 | append-only | รหัสบันทึก (UUID) · วันที่ · เวลา · รหัสสินค้า · ประเภท · จำนวน · ราคาต่อหน่วย · อ้างอิง · ผู้บันทึก · หมายเหตุ |
+| `requisitions` | คำขอเบิกเงิน | 9 | append-only | รหัสคำขอ (UUID) · เหตุการณ์ · วันที่ · เวลา · จำนวนเงิน · ผู้ดำเนินการ · วัตถุประสงค์ · หมายเหตุ · รหัสรายการ (UUID) |
 | `refunds` | คำขอคืนหุ้น | 10 | append-only | รหัสคำขอ (UUID) · เหตุการณ์ · วันที่ · เวลา · รหัสสมาชิก · ชื่อสมาชิก · จำนวนเงิน · ผู้ดำเนินการ · หมายเหตุ · รหัสรายการ (UUID) |
 | `outbox` | คิวส่งข้อมูลออก | 12 | - | รหัสการส่ง (UUID) · วันที่ · เวลา · รหัสการเชื่อมต่อ · ชื่อการเชื่อมต่อ · ประเภท · เนื้อหา (JSON) · สถานะ · ครั้งที่ส่ง · ส่งครั้งต่อไป · ผลล่าสุด · ที่มา |
 | `activity` | บันทึกทุกคำขอ | 13 | hash chain, auto-created | รหัสบันทึก (UUID) · วันที่ · เวลา · ผู้ใช้ · ประเภทบัญชี · ที่อยู่ IP · การกระทำ · ผลลัพธ์ · รายละเอียด · รหัสคำขอ · รหัสรายการ (UUID) · ลายเซ็นต่อเนื่อง · รายละเอียดอ่านง่าย |

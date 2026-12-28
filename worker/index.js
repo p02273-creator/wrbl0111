@@ -23,6 +23,8 @@ const TYPES = {
   refundShare: { label: 'คืนหุ้น', member: true, cash: -1, savings: 0, shares: -1, box: 'shares', approval: true, feature: 'shares' },
   income: { label: 'รายรับอื่น', member: false, cash: 1, savings: 0, shares: 0, note: true },
   expense: { label: 'รายจ่าย', member: false, cash: -1, savings: 0, shares: 0, note: true },
+  // เบิกเงินจากกล่องเงินร้านค้า สร้างได้ทางการอนุมัติคำขอเท่านั้น (ต้องมีอีกคนอนุมัติ)
+  requisition: { label: 'เบิกเงิน', member: false, cash: -1, savings: 0, shares: 0, internal: true, feature: 'requisition' },
   opening: { label: 'เงินสดตั้งต้น', member: false, cash: 1, savings: 0, shares: 0, admin: true },
   openingShares: { label: 'เงินสดตั้งต้น (เงินหุ้น)', member: false, cash: 1, savings: 0, shares: 0, admin: true, box: 'shares', feature: 'shares' },
   // สร้างได้ทาง API ขายสินค้าเท่านั้น (มีรายการสินค้าและสต็อกกำกับ) หน้าเว็บบันทึกเองไม่ได้
@@ -45,6 +47,8 @@ const CATALOG = [
   { key: 'txn.withdraw', label: 'ถอนเงิน', area: 'บันทึกรายการ' },
   { key: 'txn.buyShare', label: 'ซื้อหุ้น', area: 'บันทึกรายการ' },
   { key: 'txn.refundShare', label: 'ขอคืนหุ้น (ต้องมีอีกคนอนุมัติ)', area: 'บันทึกรายการ' },
+  { key: 'requisition.request', label: 'ขอเบิกเงินจากกล่องเงินร้านค้า (ต้องมีอีกคนอนุมัติ)', area: 'บันทึกรายการ' },
+  { key: 'requisition.approve', label: 'อนุมัติหรือไม่อนุมัติการเบิกเงิน (ต้องไม่ใช่คนที่ขอเอง)', area: 'บันทึกรายการ' },
   { key: 'refund.approve', label: 'อนุมัติหรือไม่อนุมัติการคืนหุ้น (ต้องไม่ใช่คนที่ขอเอง)', area: 'บันทึกรายการ' },
   { key: 'txn.income', label: 'รายรับอื่น', area: 'บันทึกรายการ' },
   { key: 'txn.expense', label: 'รายจ่าย', area: 'บันทึกรายการ' },
@@ -87,7 +91,10 @@ const ACTIONS = {
   login: { fn: login, open: true },
   createFirstAdmin: { fn: createFirstAdmin, open: true },
   logout: { fn: logout, self: true },
-  load: { fn: load, self: true, needs: ['refunds'] },
+  load: { fn: load, self: true, needs: ['refunds', 'requisitions'] },
+  requestRequisition: { fn: requestRequisition, feature: 'requisition', perm: 'requisition.request', write: true, needs: ['requisitions'] },
+  cancelRequisition: { fn: cancelRequisition, perm: 'requisition.request', write: true, needs: ['requisitions'] },
+  decideRequisition: { fn: decideRequisition, feature: 'requisition', perm: 'requisition.approve', write: true, needs: ['requisitions'] },
   requestRefund: { fn: requestRefund, feature: 'shares', perm: 'txn.refundShare', write: true, needs: ['refunds'] },
   cancelRefund: { fn: cancelRefund, perm: 'txn.refundShare', write: true, needs: ['refunds'] },
   decideRefund: { fn: decideRefund, feature: 'shares', perm: 'refund.approve', write: true, needs: ['refunds'] },
@@ -133,7 +140,7 @@ const ACTIONS = {
   googleSaveSettings: { fn: googleSaveSettings, perm: 'users.manage', write: true },
   googleDisconnect: { fn: googleDisconnect, perm: 'users.manage', write: true },
   syncScript: { fn: syncScript, feature: 'autoUpdate', perm: 'users.manage' },
-  setFeature: { fn: setFeature, perm: 'users.manage', write: true, needs: ['refunds'] },
+  setFeature: { fn: setFeature, perm: 'users.manage', write: true, needs: ['refunds', 'requisitions'] },
   activityLog: { fn: activityLog, perm: 'log.view' },
   verifyLog: { fn: verifyLog, perm: 'log.view' }
 };
@@ -761,6 +768,7 @@ function load(data, { db, user, perms }) {
     closed: { shop: closedOf('shop'), shares: closedOf('shares') },
     closings: seesClosings ? [...db.closings].reverse().slice(0, 15) : [],
     refunds: perms.has('txn.refundShare') || perms.has('refund.approve') ? visibleRefunds(db, user, perms) : [],
+    requisitions: perms.has('requisition.request') || perms.has('requisition.approve') ? visibleRequisitions(db, user, perms) : [],
     features: Object.fromEntries(FEATURES.map((f) => [f.key, featureOn(db, f.key)]))
   };
 }
@@ -958,6 +966,7 @@ function chartData(data, { db }) {
     if (t.base === TYPES.sale.label) { inc = t.sale; cat = TYPES.sale.label; }
     else if (t.base === TYPES.income.label) { inc = t.cash; cat = TYPES.income.label; }
     else if (t.base === TYPES.expense.label) { exp = -t.cash; cat = String(origin.note || '').startsWith('ซื้อสินค้า') ? 'ซื้อสินค้าเข้า' : 'รายจ่ายอื่น'; }
+    else if (t.base === TYPES.requisition.label) { exp = -t.cash; cat = TYPES.requisition.label; }
     else continue;
     bump(income, key(t.date), inc);
     bump(expense, key(t.date), exp);
@@ -993,7 +1002,7 @@ async function report(data, { db, env }) {
     month, cashBefore: sum(before, 'cash'), cashAfter: sum(upTo, 'cash'), totals,
     boxes: Object.fromEntries(Object.keys(BOXES).map((b) => [b, { label: BOXES[b], before: cashIn(before, b), after: cashIn(upTo, b) }])),
     transfer: sum(inMonth, 'transfer'),
-    net: cashOf.income + cashOf.expense + sum(inMonth, 'sale'), savings: sum(upTo, 'savings'), shares: sum(upTo, 'shares'),
+    net: cashOf.income + cashOf.expense + cashOf.requisition + sum(inMonth, 'sale'), savings: sum(upTo, 'savings'), shares: sum(upTo, 'shares'),
     count: inMonth.length,
     closings: db.closings.filter((c) => c.date.slice(0, 7) === month && c.closed),
     shop: await shopReport(db, env, month, inMonth)
@@ -1003,7 +1012,7 @@ async function report(data, { db, env }) {
 
 /* ---------- คำขอคืนหุ้น (ต้องมีอีกคนอนุมัติ) ---------- */
 
-const NEEDS = { refunds: { sheet: 'refunds', limit: 1000 }, products: { sheet: 'products', limit: 1000 } };
+const NEEDS = { refunds: { sheet: 'refunds', limit: 1000 }, requisitions: { sheet: 'requisitions', limit: 1000 }, products: { sheet: 'products', limit: 1000 } };
 const REFUND_PENDING = 'รออนุมัติ';
 const REFUND_END = { 'อนุมัติ': 'อนุมัติแล้ว', 'ไม่อนุมัติ': 'ไม่อนุมัติ', 'ยกเลิกคำขอ': 'ยกเลิกแล้ว' };
 
@@ -1080,6 +1089,80 @@ function decideRefund(data, ctx) {
   checkBalances(db.txns, member.id, t, 'shares');
   const out = writeTxn(t, ctx);
   ops.push(refundRow(r.id, 'อนุมัติ', member, r.amount, user.name, note, t.uid), auditOp(user, 'อนุมัติคืนหุ้น', `${member.id} ${baht(r.amount)} / ขอโดย ${r.requestedBy}`));
+  return { ...out, request: { id: r.id, status: 'อนุมัติแล้ว' } };
+}
+
+/* ---------- คำขอเบิกเงิน (ต้องมีอีกคนอนุมัติ) ---------- */
+
+/** สถานะของคำขอ = เหตุการณ์ล่าสุด เหมือนคำขอคืนหุ้น แผ่นนี้เพิ่มแถวได้อย่างเดียว */
+function requisitionsOf(db) {
+  const rows = ((db.extra || {}).requisitions || { rows: [] }).rows;
+  const byId = new Map();
+  for (const { cells: c } of rows) {
+    const id = String(c[0]), event = String(c[1]);
+    if (event === 'ขอเบิกเงิน') {
+      byId.set(id, { id, date: String(c[2]), time: String(c[3]), amount: satang(c[4]), requestedBy: String(c[5]), purpose: String(c[6]), note: String(c[7]),
+        status: REFUND_PENDING, decidedBy: '', decisionNote: '', txnUid: '' });
+    } else if (byId.has(id) && REFUND_END[event]) {
+      Object.assign(byId.get(id), { status: REFUND_END[event], decidedBy: String(c[5]), decisionNote: String(c[7]), txnUid: String(c[8] || '') });
+    }
+  }
+  return [...byId.values()];
+}
+
+/** ผู้อนุมัติเห็นทุกคำขอ คนอื่นเห็นเฉพาะที่ตัวเองขอ รายการรออนุมัติขึ้นก่อน */
+function visibleRequisitions(db, user, perms) {
+  const list = requisitionsOf(db).filter((r) => perms.has('requisition.approve') || r.requestedBy === user.name);
+  return [...list.filter((r) => r.status === REFUND_PENDING), ...list.filter((r) => r.status !== REFUND_PENDING).reverse().slice(0, 30)];
+}
+
+function requisitionRow(id, event, amount, by, purpose, note, txnUid) {
+  const at = now();
+  return { op: 'append', sheet: 'requisitions', rows: [[id, event, at.date, at.time, amount / 100, by, purpose, note, txnUid]] };
+}
+
+function requestRequisition(data, { db, user, ops }) {
+  const amount = parseAmount(data.amount);
+  const purpose = required(text(data.purpose, 100), 'กรุณาเขียนว่าเบิกไปทำอะไร');
+  // เงินที่ยังไม่ได้จ่ายแต่มีคำขอรออยู่ นับเป็นเงินที่ถูกจองไว้ กันขอเกินเงินที่มี
+  const reserved = sum(requisitionsOf(db).filter((r) => r.status === REFUND_PENDING), 'amount');
+  const available = cashIn(db.txns, 'shop') - reserved;
+  if (amount > available) fail(`เงินในกล่องเงินร้านค้าไม่พอ ขอได้ไม่เกิน ${baht(Math.max(0, available))}${reserved ? ` (มีคำขอรออนุมัติอยู่ ${baht(reserved)})` : ''}`);
+  const id = crypto.randomUUID();
+  ops.push(requisitionRow(id, 'ขอเบิกเงิน', amount, user.name, purpose, '', ''), auditOp(user, 'ขอเบิกเงิน', `${baht(amount)} / ${purpose}`));
+  return { id, amount, purpose, requestedBy: user.name, status: REFUND_PENDING };
+}
+
+function cancelRequisition(data, { db, user, ops }) {
+  const r = requisitionsOf(db).find((x) => x.id === String(data.id)) || fail('ไม่พบคำขอนี้');
+  if (r.status !== REFUND_PENDING) fail(`คำขอนี้${r.status}ไปแล้ว`);
+  if (r.requestedBy !== user.name) fail('ยกเลิกได้เฉพาะคำขอที่ตัวเองขอ');
+  ops.push(requisitionRow(r.id, 'ยกเลิกคำขอ', r.amount, user.name, r.purpose, text(data.note, 100), ''), auditOp(user, 'ยกเลิกคำขอเบิกเงิน', `${baht(r.amount)} / ${r.purpose}`));
+  return { id: r.id, status: 'ยกเลิกแล้ว' };
+}
+
+function decideRequisition(data, ctx) {
+  const { db, user, ops } = ctx;
+  const r = requisitionsOf(db).find((x) => x.id === String(data.id)) || fail('ไม่พบคำขอนี้');
+  if (r.status !== REFUND_PENDING) fail(`คำขอนี้${r.status}ไปแล้ว`);
+  // คนขอกับคนอนุมัติต้องเป็นคนละคน ไม่ยกเว้นผู้ดูแลระบบ
+  if (r.requestedBy === user.name) fail('ผู้อนุมัติต้องไม่ใช่คนเดียวกับผู้ขอ กรุณาให้อีกคนทำ');
+  const note = text(data.note, 100);
+  if (data.decision === 'reject') {
+    required(note, 'กรุณาเขียนเหตุผลที่ไม่อนุมัติ');
+    ops.push(requisitionRow(r.id, 'ไม่อนุมัติ', r.amount, user.name, r.purpose, note, ''), auditOp(user, 'ไม่อนุมัติเบิกเงิน', `${baht(r.amount)} / ${note}`));
+    return { id: r.id, status: 'ไม่อนุมัติ' };
+  }
+  if (data.decision !== 'approve') fail('กรุณาเลือกอนุมัติหรือไม่อนุมัติ');
+  requireOpenDay(db, 'shop');
+  const t = {
+    label: TYPES.requisition.label, memberId: '', name: '', amount: r.amount, note: text(`${r.purpose} / ขอโดย ${r.requestedBy} อนุมัติโดย ${user.name}`, 100),
+    cash: -r.amount, savings: 0, shares: 0, voids: '', voidedBy: '', box: 'shop'
+  };
+  // ตรวจเงินในกล่องอีกครั้งตอนอนุมัติ เพราะอาจเปลี่ยนไปหลังจากขอ
+  checkBalances(db.txns, '', t, 'shop');
+  const out = writeTxn(t, ctx);
+  ops.push(requisitionRow(r.id, 'อนุมัติ', r.amount, user.name, r.purpose, note, t.uid), auditOp(user, 'อนุมัติเบิกเงิน', `${baht(r.amount)} / ${r.purpose} / ขอโดย ${r.requestedBy}`));
   return { ...out, request: { id: r.id, status: 'อนุมัติแล้ว' } };
 }
 
@@ -1884,6 +1967,7 @@ const FEATURES = [
   { key: 'shop', label: 'ร้านค้า', description: 'สินค้า สต็อก การขาย ทั้งหน้าเว็บและ API' },
   { key: 'api', label: 'API สำหรับระบบภายนอก', description: 'ให้โปรแกรมหรืออุปกรณ์ส่งข้อมูลเข้าระบบด้วยกุญแจ API' },
   { key: 'webhooks', label: 'ส่งข้อมูลไปแอปอื่น', description: 'ส่งการเปลี่ยนแปลงสินค้า สต็อก และการขายไปยังแอปอื่นโดยอัตโนมัติ (รูปแบบเดียวกับ API ขาเข้า)' },
+  { key: 'requisition', label: 'เบิกเงิน', description: 'ขอเบิกเงินจากกล่องเงินร้านค้า ต้องมีอีกคนอนุมัติก่อนจ่าย' },
   { key: 'autoUpdate', label: 'อัปเดต Apps Script อัตโนมัติ', description: 'ระบบอัปเดตโค้ด Apps Script ให้เองเมื่อมีรุ่นใหม่ (ต้องตั้งค่าบัญชี Google ก่อน ดูใน README)' },
   { key: 'memberLogin', label: 'สมาชิกเข้าดูข้อมูลตัวเอง', description: 'สมาชิกเข้าสู่ระบบเพื่อดูยอดและรายการของตัวเอง (ผู้ใช้ที่ทำงานได้ไม่ถูกกระทบ)' }
 ];
@@ -1909,6 +1993,7 @@ function setFeature(data, { db, user, ops }) {
       if (cashIn(db.txns, 'shares') !== 0) fail('เงินในกล่องเงินหุ้นยังไม่เป็นศูนย์ ต้องจัดการให้เหลือศูนย์ก่อนจึงจะปิดได้');
       if (refundsOf(db).some((r) => r.status === REFUND_PENDING)) fail('ยังมีคำขอคืนหุ้นรออนุมัติ ต้องจัดการให้เสร็จก่อนจึงจะปิดได้');
     }
+    if (feature.key === 'requisition' && requisitionsOf(db).some((r) => r.status === REFUND_PENDING)) fail('ยังมีคำขอเบิกเงินรออนุมัติ ต้องจัดการให้เสร็จก่อนจึงจะปิดได้');
   }
   ops.push({ op: 'setProp', key: 'feature:' + feature.key, value: JSON.stringify({ key: feature.key, enabled, by: user.name, at: now().date }) },
     auditOp(user, enabled ? 'เปิดฟีเจอร์' : 'ปิดฟีเจอร์', feature.label));
