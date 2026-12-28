@@ -501,3 +501,40 @@ never a secret), and a failed check rolls back to the previous version.
 10-minute `state`; Google sends the admin back to `/oauth/google/callback`; the Worker checks the `state`, swaps the code for a refresh token, encrypts it (AES-GCM, key derived from `API_SECRET`)
 and stores it in Script Properties (`google:auth`). The deployment id is read from `APPS_SCRIPT_URL`. Disconnect deletes it.
 
+## 15. Payment method, shift summary and charts
+
+A sale is paid by **cash** or by **transfer / PromptPay** (web screen, and `payment` in `POST /v1/sales`: `"cash"` default or `"transfer"`).
+A transfer is a full sale (stock, sales totals and the member's purchases count it) but it does **not** add cash to the shop box, so the day still closes on the real drawer count.
+Cancelling a sale copies its payment method into the reversing entry. The sale row's column **ช่องทางชำระ** holds the method.
+
+<!-- diagram:payment-and-shift -->
+<!-- diagram:payment-and-shift -->
+![payment and shift](img/flows-payment-and-shift.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
+```mermaid
+%% name: payment-and-shift
+flowchart TD
+  A["Seller confirms a sale"] --> B{"Payment?"}
+  B -- "cash" --> C["Sale row: amount = total,<br/>cash effect = total"]
+  B -- "transfer / PromptPay" --> D["Sale row: amount = total,<br/>cash effect = 0"]
+  C --> E["Stock moves, same save"]
+  D --> E
+  E --> F["Shift summary (today):<br/>bills, total, cash, transfer"]
+  E --> G["Drawer total in the shop box<br/>= cash sales only"]
+  G --> H["Close day: counted cash<br/>vs the drawer total"]
+```
+
+</details>
+<!-- /diagram -->
+<!-- /diagram -->
+
+The sales-today card at the top of the Shop screen shows today's bills, total, cash and transfer; the drawer total is shown only to people with `cash.view`.
+
+**Charts** (Reports tab, *Graph*; permission `report.view`; action `chartData`): the server adds up income (sales including transfers, plus other income) and expense
+(buying stock, other expenses) per day, or per month for *this year* and *all*. Cancelled entries are taken off their original type. Deposits, withdrawals, shares and opening cash are not
+income or expense. The screen draws a line chart and category bars itself (no chart library, so the strict security policy is untouched).
+
+**Colour themes**: five palettes (teal, ocean, plum, amber, graphite) chosen in Account menu; stored only in that device's browser, no server data.
+
