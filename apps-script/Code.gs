@@ -451,6 +451,13 @@ function chainSig_(prev, cells) {
   return Utilities.base64Encode(Utilities.computeHmacSha256Signature(text, props_().getProperty('apiSecret')));
 }
 
+// ลายเซ็นรุ่นเดิม (ก่อน adapter 6): ไม่ตัดช่องว่างท้ายแถว และใช้เฉพาะคอลัมน์ก่อนลายเซ็น (ตอนนั้นลายเซ็นอยู่คอลัมน์สุดท้ายของแผ่น)
+// แถวเก่าที่ช่องสุดท้ายว่าง (เช่นรหัสรายการ) จึงได้ลายเซ็นต่างจากวิธีใหม่ ตรวจต้องรับทั้งสองแบบ
+function legacySig_(prev, cells) {
+  var text = prev + '|' + cells.map(String).join('|');
+  return Utilities.base64Encode(Utilities.computeHmacSha256Signature(text, props_().getProperty('apiSecret')));
+}
+
 function activityRows_() {
   var sheet = sheet_('activity');
   var last = sheet.getLastRow();
@@ -480,7 +487,10 @@ function verify_(key) {
   for (var i = 0; i < rows.length; i++) {
     var cells = rows[i].filter(function (_, c) { return c !== at; });
     var sig = chainSig_(prev, cells);
-    if (rows[i][at] !== sig) return { total: rows.length, ok: false, badRow: i + 2 };
+    if (rows[i][at] !== sig) {
+      sig = legacySig_(prev, rows[i].slice(0, at));
+      if (rows[i][at] !== sig) return { total: rows.length, ok: false, badRow: i + 2 };
+    }
     prev = sig;
   }
   return { total: rows.length, ok: true, badRow: 0 };

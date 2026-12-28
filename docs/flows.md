@@ -418,6 +418,8 @@ flowchart TD
 </details>
 <!-- /diagram -->
 
+Two signature formats are accepted. Entries written before adapter 6 were signed keeping empty trailing cells and counting only the columns before the signature column; newer entries ignore empty trailing cells and sign every column except the signature. The check tries both for each entry, so old entries verify without being touched, while any real edit, deletion or reordering is still found.
+
 PINs, tokens and secrets are never written to the log.
 
 ## 13. Barcode scanning with the phone camera
