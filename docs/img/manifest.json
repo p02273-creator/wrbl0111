@@ -1,9 +1,9 @@
 {
-  "architecture/big-picture": "ac8aa230bdd0ef19",
+  "architecture/big-picture": "3a7cdd4a78fd85be",
   "architecture/layers-of-protection": "8908fd54bc2ba47d",
   "architecture/data-model-money": "dfded3a252172fbb",
   "architecture/data-model-shop": "d0c8022e4b49ff21",
-  "architecture/deployment": "7dc6bb1c00679832",
+  "architecture/deployment": "6ea8b053aac60fab",
   "flows/every-web-request": "035ff388c0762172",
   "flows/signing-in": "2b0a803fedcc36df",
   "flows/who-may-do-what": "e2c34d4e27137008",
@@ -18,5 +18,6 @@
   "flows/delivery-and-retry": "2b01b3068282e3ba",
   "flows/schema-updates": "5497a098eab32406",
   "flows/request-log": "1eb99ef72d297ca9",
-  "flows/scan-and-sell": "43d8ebdcca6014e0"
+  "flows/scan-and-sell": "43d8ebdcca6014e0",
+  "flows/script-auto-update": "0fedb1124175795b"
 }

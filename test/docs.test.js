@@ -34,7 +34,7 @@ test('every external API route and every outgoing event is described in the flow
 });
 
 test('every feature switch is explained in the flows or architecture', () => {
-  const words = { savings: 'savings', shares: 'shares', shop: 'shop', api: 'API', webhooks: 'outgoing', memberLogin: 'member login' };
+  const words = { savings: 'savings', shares: 'shares', shop: 'shop', api: 'API', webhooks: 'outgoing', memberLogin: 'member login', autoUpdate: 'autoUpdate' };
   for (const f of features()) assert.ok(both.includes(words[f.key] || f.key), `feature "${f.key}" is not covered in the docs (add it to the diagrams, and to the words list in test/docs.test.js if needed)`);
 });
 

@@ -48,6 +48,10 @@
 | `listDeliveries` | permission `users.manage` | - | - | - |
 | `retryDelivery` | permission `users.manage` | - | - | - |
 | `listFeatures` | permission `users.manage` | - | - | - |
+| `scriptStatus` | permission `users.manage` | - | - | - |
+| `googleConnect` | permission `users.manage` | autoUpdate | - | - |
+| `googleDisconnect` | permission `users.manage` | - | yes | - |
+| `syncScript` | permission `users.manage` | autoUpdate | - | - |
 | `setFeature` | permission `users.manage` | - | yes | refunds |
 | `activityLog` | permission `log.view` | - | - | - |
 | `verifyLog` | permission `log.view` | - | - | - |
@@ -95,6 +99,7 @@
 | `shop` | ร้านค้า | สินค้า สต็อก การขาย ทั้งหน้าเว็บและ API |
 | `api` | API สำหรับระบบภายนอก | ให้โปรแกรมหรืออุปกรณ์ส่งข้อมูลเข้าระบบด้วยกุญแจ API |
 | `webhooks` | ส่งข้อมูลไปแอปอื่น | ส่งการเปลี่ยนแปลงสินค้า สต็อก และการขายไปยังแอปอื่นโดยอัตโนมัติ (รูปแบบเดียวกับ API ขาเข้า) |
+| `autoUpdate` | อัปเดต Apps Script อัตโนมัติ | ระบบอัปเดตโค้ด Apps Script ให้เองเมื่อมีรุ่นใหม่ (ต้องตั้งค่าบัญชี Google ก่อน ดูใน README) |
 | `memberLogin` | สมาชิกเข้าดูข้อมูลตัวเอง | สมาชิกเข้าสู่ระบบเพื่อดูยอดและรายการของตัวเอง (ผู้ใช้ที่ทำงานได้ไม่ถูกกระทบ) |
 
 ## Transaction types

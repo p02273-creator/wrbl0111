@@ -32,7 +32,7 @@ flowchart TB
     ENTRY --> RULES
     RULES --> SIDE
   end
-  subgraph GAS["Google Apps Script web app (adapter v6)"]
+  subgraph GAS["Google Apps Script web app (adapter v7)"]
     ADAPTER["Generic adapter<br/>read, commit, query,<br/>migrate, verify, info"]
     PROPS[("Script Properties<br/>users, groups, API keys,<br/>connections, features, schema")]
     CACHE[("Script cache<br/>lockouts, replay guard,<br/>sign-outs")]
@@ -62,7 +62,7 @@ flowchart TB
 | Request log (every call) | Sheet tab `บันทึกทุกคำขอ` | Hash-chained so edits or deleted rows are detected |
 | Old audit log | Sheet tab `ประวัติการใช้งาน` (archived, no longer written) | Kept for history only |
 | Balances view | Sheet tab `ยอดคงเหลือ` (formulas) | Convenience for people reading the Sheet |
-| Users, groups, API keys, connections, feature switches, schema | Apps Script **Script Properties** (`user:`, `group:`, `key:`, `hook:`, `feature:`, `schema:`) | Not in the repo and not in a Sheet tab that gets shared |
+| Users, groups, API keys, connections, feature switches, schema | Apps Script **Script Properties** (`user:`, `group:`, `key:`, `hook:`, `feature:`, `schema:`, `google:` = encrypted Google token) | Not in the repo and not in a Sheet tab that gets shared |
 | Login lockout counters, repeated-request memory, sign-outs | Apps Script **cache** (expires by itself) | Short-lived by nature |
 | Browser session | Signed token in `sessionStorage` (6 hours) | Nothing stored on the server except sign-outs |
 | Camera pictures (barcode scanning) | Nowhere: decoded on the phone, only the barcode number is used | The camera never leaves the browser |
@@ -160,7 +160,8 @@ Only the key fields are drawn here; every column of every tab is listed in [`ref
 flowchart TB
   DEV["Branch on GitHub<br/>(PR reviewed by the owner)"] -->|"merge to main"| MAIN["main"]
   MAIN -->|"Cloudflare Workers Builds"| LIVE["Worker wrbl0111<br/>+ static site + cron"]
-  PASTE["Owner pastes apps-script/Code.gs<br/>and deploys a new web app version<br/>(access: Anyone)"] --> GAS2["Apps Script web app"]
+  LIVE -->|"auto update: Google Apps Script API<br/>(new version of Code, same deployment)"| GAS2["Apps Script web app"]
+  PASTE["Or by hand: owner pastes apps-script/Code.gs<br/>and deploys a new version"] -.-> GAS2
   LIVE -->|"API_SECRET"| GAS2
   GAS2 --> SHEET2[("Google Sheet")]
 ```
@@ -169,7 +170,7 @@ flowchart TB
 <!-- /diagram -->
 
 - The Worker builds from `main`. Nothing goes to `main` without the owner's approval.
-- The Apps Script is pasted by hand. The Worker reads the script's **adapter version** (`info`) and only uses features the script supports, so updating the
+- The Apps Script updates itself when the `autoUpdate` feature is on and Google is connected (two Cloudflare secrets plus the Connect button in the website) (flow 14 in [`flows.md`](flows.md)); otherwise it is pasted by hand. The Worker reads the script's **adapter version** (`info`) and only uses features the script supports, so updating the
   Worker first or the script first never breaks saving.
 - Sheet tabs and new columns are created by the Worker itself from `worker/schema.js` (the script only enforces safety rules).
 
