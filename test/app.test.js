@@ -1576,7 +1576,7 @@ const setFeature = (key, enabled, token) => api('setFeature', { key, enabled }, 
 test('only an admin can switch features, everything starts on, and the choice is stored and logged', async () => {
   const { admin, staff } = await start();
   const list = (await ok('listFeatures', {}, admin)).features;
-  assert.deepEqual(list.map((f) => [f.key, f.enabled]), [['savings', true], ['shares', true], ['shop', true], ['api', true], ['webhooks', true], ['autoUpdate', true], ['memberLogin', true]]);
+  assert.deepEqual(list.map((f) => [f.key, f.enabled]), [['savings', true], ['shares', true], ['shop', true], ['api', true], ['webhooks', true], ['requisition', true], ['autoUpdate', true], ['memberLogin', true]]);
   assert.ok(list.every((f) => f.label && f.description));
   assert.equal((await api('listFeatures', {}, staff)).ok, false);
   assert.equal((await setFeature('shop', false, staff)).ok, false);
@@ -2471,3 +2471,75 @@ test('today\'s entries tell the POS screen how a sale was paid', async () => {
   const list = (await ok('load', {}, admin)).todayTxns.filter((t) => t.label === 'ขายสินค้า');
   assert.deepEqual(list.map((t) => t.payment).sort(), ['เงินสด', 'โอน/พร้อมเพย์']);
 });
+
+/* ---------- เบิกเงิน ---------- */
+
+test('a money requisition needs a different approver, reserves the cash while waiting, and pays out of the shop box only when approved', async () => {
+  const { admin, staff } = await start();
+  await ok('addTxn', { type: 'opening', amount: '1000' }, admin);
+  const asker = await userWith(admin, 'asker', ['requisition.request', 'txn.viewToday']);
+  const boss = await userWith(admin, 'boss', ['requisition.approve']);
+  const both = await userWith(admin, 'both', ['requisition.request', 'requisition.approve']);
+  assert.equal((await api('requestRequisition', { amount: '300', purpose: 'ซื้อของ' }, staff)).ok, false);
+  assert.equal((await api('requestRequisition', { amount: '300', purpose: '' }, asker.token)).ok, false);
+  assert.equal((await api('requestRequisition', { amount: '0', purpose: 'x' }, asker.token)).ok, false);
+  const first = await ok('requestRequisition', { amount: '800', purpose: 'ซื้อวัตถุดิบ' }, asker.token);
+  assert.equal(first.status, 'รออนุมัติ');
+  // เงินที่ขอไว้แล้วถูกจอง ขอเพิ่มเกินที่เหลือไม่ได้
+  const over = await api('requestRequisition', { amount: '300', purpose: 'อีกอย่าง' }, asker.token);
+  assert.equal(over.ok, false);
+  assert.match(over.error, /ไม่เกิน 200/);
+  assert.equal((await ok('load', {}, admin)).cash.shop, 100000);
+  // ผู้ขอเห็นเฉพาะของตัวเอง ผู้อนุมัติเห็นทั้งหมด
+  const mine = (await ok('load', {}, asker.token)).requisitions;
+  assert.deepEqual(mine.map((r) => [r.purpose, r.status, r.requestedBy]), [['ซื้อวัตถุดิบ', 'รออนุมัติ', 'asker']]);
+  const own = await ok('requestRequisition', { amount: '100', purpose: 'ของ both' }, both.token);
+  assert.equal((await ok('load', {}, boss.token)).requisitions.length, 2);
+  assert.equal((await ok('load', {}, asker.token)).requisitions.length, 1);
+  // ห้ามอนุมัติของตัวเอง แม้มีสิทธิ์อนุมัติ และคนไม่มีสิทธิ์อนุมัติไม่ได้
+  assert.match((await api('decideRequisition', { id: own.id, decision: 'approve' }, both.token)).error, /ไม่ใช่คนเดียวกับผู้ขอ/);
+  assert.equal((await api('decideRequisition', { id: first.id, decision: 'approve' }, asker.token)).ok, false);
+  // ผู้อนุมัติอนุมัติ: เงินออกจากกล่องร้านค้า มีรายการเงินหนึ่งรายการ
+  const paid = await ok('decideRequisition', { id: first.id, decision: 'approve' }, boss.token);
+  assert.equal(paid.label, 'เบิกเงิน');
+  assert.equal(paid.cash, -80000);
+  assert.match(paid.note, /ขอโดย asker อนุมัติโดย boss/);
+  assert.equal((await ok('load', {}, admin)).cash.shop, 20000);
+  assert.equal((await api('decideRequisition', { id: first.id, decision: 'approve' }, boss.token)).ok, false);
+  assert.equal((await ok('load', {}, asker.token)).requisitions[0].status, 'อนุมัติแล้ว');
+  // ไม่อนุมัติต้องมีเหตุผล ยกเลิกได้เฉพาะของตัวเอง
+  assert.equal((await api('decideRequisition', { id: own.id, decision: 'reject' }, boss.token)).ok, false);
+  assert.equal((await ok('decideRequisition', { id: own.id, decision: 'reject', note: 'ยังไม่จำเป็น' }, boss.token)).status, 'ไม่อนุมัติ');
+  const again = await ok('requestRequisition', { amount: '50', purpose: 'ค่าถุง' }, asker.token);
+  assert.equal((await api('cancelRequisition', { id: again.id }, boss.token)).ok, false);
+  assert.equal((await ok('cancelRequisition', { id: again.id }, asker.token)).status, 'ยกเลิกแล้ว');
+  // บันทึกเหตุการณ์ต่อท้ายอย่างเดียว
+  const events = google.rows('คำขอเบิกเงิน').map((r) => [r[1], r[5]]);
+  assert.deepEqual(events, [['ขอเบิกเงิน', 'asker'], ['ขอเบิกเงิน', 'both'], ['อนุมัติ', 'boss'], ['ไม่อนุมัติ', 'boss'], ['ขอเบิกเงิน', 'asker'], ['ยกเลิกคำขอ', 'asker']]);
+  // ยกเลิกรายการเบิก (กลับยอด) ใช้ได้ตามปกติ และรายงานนับเป็นรายจ่าย
+  const month = (await ok('load', {}, admin)).today.slice(0, 7);
+  const report = await ok('report', { month }, admin);
+  assert.equal(report.totals.find((t) => t.key === 'requisition').cash, -80000);
+  assert.equal((await ok('chartData', { range: 'today' }, admin)).categories.find((c) => c.label === 'เบิกเงิน').expense, 80000);
+  await ok('voidTxn', { no: paid.no, reason: 'ผิดคน' }, admin);
+  assert.equal((await ok('load', {}, admin)).cash.shop, 100000);
+});
+
+test('a requisition cannot be paid after the day is closed or when the cash has gone, and the feature switch respects waiting requests', async () => {
+  const { admin } = await start();
+  await ok('addTxn', { type: 'opening', amount: '500' }, admin);
+  const asker = await userWith(admin, 'asker2', ['requisition.request']);
+  const boss = await userWith(admin, 'boss2', ['requisition.approve']);
+  const req = await ok('requestRequisition', { amount: '200', purpose: 'ค่าน้ำ' }, asker.token);
+  assert.equal((await api('setFeature', { key: 'requisition', enabled: false }, admin)).ok, false);
+  await ok('closeDay', { box: 'shop', counted: '500' }, admin);
+  assert.match((await api('decideRequisition', { id: req.id, decision: 'approve' }, boss.token)).error, /ปิดยอด/);
+  await ok('reopenDay', { box: 'shop' }, admin);
+  // เงินหมดไปก่อนอนุมัติ: อนุมัติไม่ได้
+  await ok('addTxn', { type: 'expense', amount: '400', note: 'ค่าเช่า' }, admin);
+  assert.match((await api('decideRequisition', { id: req.id, decision: 'approve' }, boss.token)).error, /ไม่พอ/);
+  await ok('decideRequisition', { id: req.id, decision: 'reject', note: 'เงินไม่พอ' }, boss.token);
+  assert.equal((await ok('setFeature', { key: 'requisition', enabled: false }, admin)).features.find((f) => f.key === 'requisition').enabled, false);
+  assert.equal((await api('requestRequisition', { amount: '10', purpose: 'x' }, asker.token)).ok, false);
+});
+

@@ -21,9 +21,11 @@ await api('saveProducts', { products: [{ sku: 'PEN', name: 'ปากกา', pr
 await api('saveStock', { items: [{ sku: 'PEN', kind: 'receive', qty: 10 }, { sku: 'BK1', kind: 'receive', qty: 4 }] }, admin);
 await api('addTxn', { type: 'buyShare', amount: '100', memberId: 'M001' }, admin);
 await api('saveUser', { name: 'clerk', pin: '264813' }, admin);
-await api('setPermissions', { name: 'clerk', groupId: '', perms: ['txn.refundShare'] }, admin);
+await api('setPermissions', { name: 'clerk', groupId: '', perms: ['txn.refundShare', 'requisition.request'] }, admin);
+await api('addTxn', { type: 'opening', amount: '500' }, admin);
 const clerk = (await api('login', { name: 'clerk', pin: '264813' })).data.token;
 await api('requestRefund', { memberId: 'M001', amount: '30', note: 'ลาออก' }, clerk);
+await api('requestRequisition', { amount: '20', purpose: 'ซื้อถุง' }, clerk);
 const dom = new JSDOM(fs.readFileSync(R + 'index.html', 'utf8').replace(/<script src[^>]*><\/script>/g, '').replace(/<link[^>]*>/g, ''), { runScripts: 'outside-only', pretendToBeVisual: true, url: 'http://x/' });
 const w = dom.window; const errors = [];
 w.addEventListener('error', (e) => errors.push(e.message));
@@ -58,6 +60,19 @@ submit(q('dialog form')); await sleep(400);
 console.log('own request ->', refundRow()?.textContent.replace(/\s+/g, ' '));
 refundRow().click(); await sleep(20);
 console.log('cannot approve own:', dlg().textContent.includes('ต้องให้คนอื่นอนุมัติ'), !btn('อนุมัติ จ่ายเงินหุ้น'));
+dlg().removeAttribute('open');
+// เบิกเงิน: อนุมัติคำขอของ clerk และขอเองแล้วเห็นว่าอนุมัติเองไม่ได้
+console.log('badge now:', q('nav .badge')?.textContent, '| requisition list:', [...qa('main section')].find((x) => x.querySelector('h2')?.textContent === 'เบิกเงิน')?.textContent.replace(/\s+/g, ' '));
+await click('ซื้อถุง', 30);
+console.log('requisition dialog:', dlg().textContent.replace(/\s+/g, ' ').slice(0, 120));
+await click('อนุมัติ จ่ายเงิน', 400);
+console.log('requisition approved ->', dlg().querySelector('h2').textContent, '|', q('.cash .boxes').textContent.replace(/\s+/g, ' '));
+dlg().removeAttribute('open');
+await click('ขอเบิกเงิน', 30);
+set(q('#req-amount'), '40'); set(q('#req-purpose'), 'ค่าน้ำแข็ง'); submit(q('dialog form')); await sleep(400);
+console.log('own requisition listed:', [...qa('main section')].find((x) => x.querySelector('h2')?.textContent === 'เบิกเงิน')?.textContent.replace(/\s+/g, ' '));
+await click('ค่าน้ำแข็ง', 30);
+console.log('cannot approve own requisition:', dlg().textContent.includes('ต้องให้คนอื่นอนุมัติ'), !btn('อนุมัติ จ่ายเงิน'));
 dlg().removeAttribute('open');
 // ร้านค้า
 await nav('ร้านค้า', 500);
