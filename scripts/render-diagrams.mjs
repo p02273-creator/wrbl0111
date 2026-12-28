@@ -1,7 +1,7 @@
 // วาดแผนภาพ Mermaid ใน docs/*.md เป็นรูป PNG (docs/img) แล้วใส่รูปไว้เหนือโค้ดแผนภาพในเอกสาร
 // เหตุผล: เว็บ GitHub วาด Mermaid ให้เอง แต่แอป GitHub บนมือถือแสดงเป็นโค้ดดิบ รูป PNG แสดงได้ทุกที่
 //
-// ใช้: npm run docs:images   (ต้องมี Chromium และแพ็กเกจ playwright กับ mermaid ดูวิธีใน CLAUDE.md)
+// ใช้: npm run docs:images   (ต้องมี Chromium และแพ็กเกจ playwright กับ mermaid ติดตั้งด้วย npm i --no-save playwright@1 mermaid@11)
 // เขียนแผนภาพใหม่: ใส่บรรทัดแรกในบล็อก  %% name: ชื่อ-สั้น-ๆ  แล้วรันคำสั่งนี้ มันสร้างรูป ห่อบล็อกด้วย <details> และอัปเดต docs/img/manifest.json
 // test/docs.test.js ตรวจว่าแผนภาพทุกอันมีรูปที่ตรงกับโค้ดปัจจุบัน (เทียบค่าแฮช) ถ้าแก้แผนภาพแล้วลืมรันคำสั่งนี้ test จะไม่ผ่าน
 import { readFileSync, writeFileSync, readdirSync, mkdirSync, rmSync, existsSync } from 'node:fs';

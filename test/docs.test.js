@@ -1,4 +1,4 @@
-// เอกสารสถาปัตยกรรมและผังงานต้องตามโค้ดทัน: ถ้าเพิ่มหรือเปลี่ยนส่วนที่ระบุ ต้องอัปเดตเอกสารด้วย (ดู CLAUDE.md)
+// เอกสารสถาปัตยกรรมและผังงานต้องตามโค้ดทัน: ถ้าเพิ่มหรือเปลี่ยนส่วนที่ระบุ ต้องอัปเดตเอกสารด้วย 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
@@ -53,10 +53,7 @@ test('diagrams are well formed: fences are balanced and every block starts with 
   }
 });
 
-test('the rules for keeping the docs current exist and the README points to the docs', () => {
-  assert.ok(existsSync(new URL('../CLAUDE.md', import.meta.url)));
-  assert.match(read('CLAUDE.md'), /npm run docs/);
-  assert.match(read('CLAUDE.md'), /docs\/architecture\.md/);
+test('the README points to the docs and the PR template asks about them', () => {
   assert.match(read('README.md'), /docs\/architecture\.md/);
   assert.match(read('.github/pull_request_template.md'), /docs/i);
 });

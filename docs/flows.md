@@ -3,7 +3,7 @@
 How the main things work, step by step. See [`architecture.md`](architecture.md) for the parts and [`reference.md`](reference.md) for the exact lists
 (actions, permissions, routes, sheets). Diagrams render on GitHub (Mermaid).
 
-> **Keep this file current.** When behaviour changes, change the matching diagram in the same pull request (see [`CLAUDE.md`](../CLAUDE.md)).
+> **Keep this file current.** When behaviour changes, change the matching diagram in the same pull request.
 
 1. [Every web request](#1-every-web-request) · 2. [Signing in](#2-signing-in) · 3. [Who may do what](#3-who-may-do-what) · 4. [Recording a money entry](#4-recording-a-money-entry) ·
 5. [Closing the day](#5-closing-the-day-one-box-at-a-time) · 6. [Share refund approval](#6-share-refund-approval) · 7. [A shop sale](#7-a-shop-sale-web-or-api) ·
