@@ -2463,3 +2463,11 @@ test('a school-account web app address gives the deployment id, and when it cann
     assert.ok(world.calls.some((c) => c.url.includes('/deployments/' + 'D'.repeat(25))));
   } finally { world.restore(); }
 });
+
+test('today\'s entries tell the POS screen how a sale was paid', async () => {
+  const { admin } = await shop();
+  await ok('sellItems', { lines: [{ sku: 'PEN', qty: 1 }], payment: 'transfer' }, admin);
+  await ok('sellItems', { lines: [{ sku: 'PEN', qty: 1 }] }, admin);
+  const list = (await ok('load', {}, admin)).todayTxns.filter((t) => t.label === 'ขายสินค้า');
+  assert.deepEqual(list.map((t) => t.payment).sort(), ['เงินสด', 'โอน/พร้อมเพย์']);
+});
