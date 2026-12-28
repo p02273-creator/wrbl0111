@@ -422,7 +422,7 @@ PINs, tokens and secrets are never written to the log.
 
 ## 13. Barcode scanning with the phone camera
 
-For sellers (`shop.sell`): Shop tab, then **Scan**. Each product can have a barcode (set in the Products screen, or by scanning it into the form).
+For sellers (`shop.sell`): Shop tab, then **ขาย (POS)**, then the camera box. Each product can have a barcode (set in the Products screen, or by scanning it into the form).
 A scanner that acts as a keyboard (USB or Bluetooth) can type into the box on the same page.
 
 <!-- diagram:scan-and-sell -->
@@ -433,7 +433,7 @@ A scanner that acts as a keyboard (USB or Bluetooth) can type into the box on th
 ```mermaid
 %% name: scan-and-sell
 flowchart TD
-  A["Seller opens Shop, then Scan,<br/>and taps Open camera"] --> B["Browser asks for the camera<br/>(first time only)"]
+  A["Seller opens Shop, then POS,<br/>opens the camera box and taps Open camera"] --> B["Browser asks for the camera<br/>(first time only)"]
   B --> C{"Camera allowed?"}
   C -- "no" --> X["Show a clear Thai message<br/>(allow it in browser settings)"]
   C -- "yes" --> D{"Browser has its own<br/>barcode detector?<br/>(Chrome on Android)"}
@@ -537,4 +537,39 @@ The sales-today card at the top of the Shop screen shows today's bills, total, c
 income or expense. The screen draws a line chart and category bars itself (no chart library, so the strict security policy is untouched).
 
 **Colour themes**: five palettes (teal, ocean, plum, amber, graphite) chosen in Account menu; stored only in that device's browser, no server data.
+
+## 16. POS screen
+
+Shop tab, **ขาย (POS)** (permission `shop.sell`) is the one place for selling at the counter. It replaces the old separate tap-to-sell and scan screens.
+
+<!-- diagram:pos-screen -->
+<!-- diagram:pos-screen -->
+![pos screen](img/flows-pos-screen.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
+```mermaid
+%% name: pos-screen
+flowchart TD
+  A["Open Shop, then POS<br/>(sales-today card on top)"] --> B["Add items: tap a product,<br/>type a name or SKU,<br/>scan with the camera,<br/>or shoot a USB scanner"]
+  B --> C["Cart: change quantities,<br/>optional member"]
+  C --> D{"Park this bill<br/>for later?"}
+  D -- "yes" --> E["Saved on this device only<br/>(cleared at sign-out)"]
+  E --> F["Resume from Parked bills"]
+  F --> C
+  D -- "no" --> G{"Payment"}
+  G -- "cash" --> H["Quick cash buttons,<br/>change shown on screen"]
+  G -- "transfer / PromptPay" --> I["No drawer cash"]
+  H --> J["Server prices the sale,<br/>moves stock, one atomic save"]
+  I --> J
+  J --> K["Receipt: copy or print"]
+  K --> L["Today's sales list:<br/>tap a sale to view or cancel it"]
+```
+
+</details>
+<!-- /diagram -->
+<!-- /diagram -->
+
+Prices, stock and totals are always decided by the server; the received amount and change are only a convenience on the screen. A parked bill stores just SKUs, quantities and the member code in the
+browser (`localStorage`) and is deleted at sign-out. Cancelling a sale needs `txn.void`, as before.
 

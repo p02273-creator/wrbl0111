@@ -29,6 +29,7 @@ const w = dom.window; const errors = [];
 w.addEventListener('error', (e) => errors.push(e.message));
 w.HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
 w.HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); };
+w.WRBLScan = { beep() {}, start: async () => { throw new Error('ไม่มีกล้องในการทดสอบนี้'); } }; // ตัวอ่านบาร์โค้ดจริงคือ scanner.js ทดสอบแยกใน scan-e2e
 w.scrollTo = () => {}; w.crypto.randomUUID = randomUUID;
 w.WRBL = { schoolName: 'สหกรณ์โรงเรียน', send: async (b) => (await worker.fetch(new Request('https://s/api', { method: 'POST', headers: { 'CF-Connecting-IP': '2.2.2.2' }, body: JSON.stringify(b) }), env)).json() };
 const d = w.document, q = (s) => d.querySelector(s), qa = (s) => [...d.querySelectorAll(s)];
@@ -60,31 +61,42 @@ console.log('cannot approve own:', dlg().textContent.includes('ต้องใ�
 dlg().removeAttribute('open');
 // ร้านค้า
 await nav('ร้านค้า', 500);
+console.log('shop modes:', qa('.seg button').map((x) => x.textContent).join(' | '));
 console.log('shop tiles:', qa('.tile').map((b) => b.textContent.replace(/\s+/g, ' ')).join(' | '));
 qa('.tile')[0].click(); await sleep(20); qa('.tile')[0].click(); await sleep(20);
-console.log('cart total:', q('main .big').textContent, '| tile stock now:', qa('.tile')[0].textContent.replace(/\s+/g, ' '));
+console.log('cart total:', q('main .pos-cart .big').textContent, '| tile stock now:', qa('.tile')[0].textContent.replace(/\s+/g, ' '));
 console.log('seller member choices:', qa('#cart-member option').map((o) => o.textContent).join(' | '));
 set(q('#cart-member'), 'M001');
-await click('ดูสรุปก่อนขาย', 30);
-console.log('confirm sale:', dlg().textContent.replace(/\s+/g, ' ').slice(0, 70));
-submit(q('dialog form')); await sleep(500);
-console.log('receipt lines:', dlg().textContent.replace(/\s+/g, ' ').slice(0, 110));
+// ค้นหาและยิงบาร์โค้ด/รหัสสินค้าด้วยแป้นพิมพ์
+set(q('#pos-search'), 'สมุด');
+console.log('search filters tiles:', qa('.tile').map((b) => b.textContent.replace(/\s+/g, ' ')).join(' | '));
+set(q('#pos-search'), 'BK1'); q('#pos-search').dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); await sleep(20);
+console.log('after Enter on sku, cart lines:', qa('.pos-cart li.row').map((r) => r.textContent.replace(/\s+/g, ' ')).join(' | '), '| search cleared:', q('#pos-search').value === '');
+// พักบิลแล้วดึงกลับ
+await click('พักบิล', 30);
+console.log('held bills:', [...qa('main h2')].map((h2) => h2.textContent).filter((t) => t.includes('พัก')).join(' | '), '| cart empty:', !q('.pos-cart'));
+await click('ดึงกลับ', 30);
+console.log('resumed cart total:', q('main .pos-cart .big').textContent);
+// จ่ายเงินสดด้วยปุ่มลัด: ทอน
+await click('500', 20);
+console.log('quick cash change:', q('.change').textContent);
+const sell = [...qa('main button')].find((b) => b.textContent.includes('รับเงินและบันทึกการขาย'));
+sell.click(); await sleep(500);
+console.log('receipt lines:', dlg().textContent.replace(/\s+/g, ' ').slice(0, 130));
 console.log('sold ->', dlg().querySelector('h2').textContent, '|', q('.cash .boxes').textContent.replace(/\s+/g, ' '));
-dlg().removeAttribute('open');
-// ช่องทางชำระ: เงินทอน, โอน, และสรุปปิดกะ
+dlg().removeAttribute('open'); await sleep(200);
+// ช่องทางชำระ: ไม่พอ, โอน, และสรุปปิดกะ
 console.log('shift card:', q('.shift')?.textContent.replace(/\s+/g, ' '));
 qa('.tile')[1].click(); await sleep(20);
-await click('ดูสรุปก่อนขาย', 30);
 set(q('#received'), '10');
-console.log('short cash message:', q('dialog [role=status]').textContent);
-set(q('#received'), '1000');
-console.log('change message:', q('dialog [role=status]').textContent);
+console.log('short cash message:', q('.change').textContent);
 await click('โอน/พร้อมเพย์', 20);
-console.log('cash box hidden on transfer:', q('#received').closest('div').hidden);
-submit(q('dialog form')); await sleep(500);
+console.log('cash box hidden on transfer:', q('#received').closest('.cashbox').hidden);
+[...qa('main button')].find((b) => b.textContent.includes('รับเงินและบันทึกการขาย')).click(); await sleep(500);
 console.log('transfer receipt:', dlg().textContent.replace(/\s+/g, ' ').slice(0, 130));
 dlg().removeAttribute('open'); await sleep(300);
 console.log('shift card after transfer:', q('.shift')?.textContent.replace(/\s+/g, ' '));
+console.log('today sales list:', qa('main section').find((x) => x.querySelector('h2')?.textContent === 'การขายวันนี้')?.textContent.replace(/\s+/g, ' '));
 await click('สต็อก', 100); console.log('stock list:', qa('main li.row, main li button.row').map((r) => r.textContent.replace(/\s+/g, ' ')).join(' | '));
 await click('ปากกา', 30);
 set(q('#stock-kind'), 'receive'); set(q('#stock-qty'), '5'); submit(q('dialog form')); await sleep(500);

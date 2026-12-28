@@ -50,7 +50,7 @@ const srv = http.createServer(async (q, r) => {
   r.writeHead(200, { 'Content-Type': types[path.extname(f)] || 'application/octet-stream', ...hdrs }); r.end(fs.readFileSync(f));
 }).listen(0);
 const port = srv.address().port;
-const browser = await chromium.launch({ args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', `--use-file-for-fake-video-capture=${CAM}`, '--autoplay-policy=no-user-gesture-required'] });
+const browser = await chromium.launch({ ...(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {}), args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', `--use-file-for-fake-video-capture=${CAM}`, '--autoplay-policy=no-user-gesture-required'] });
 const ctx = await browser.newContext({ viewport: { width: 400, height: 860 }, deviceScaleFactor: 2, permissions: ['camera'], locale: 'th-TH' });
 const page = await ctx.newPage();
 const problems = [];
@@ -61,7 +61,7 @@ await page.goto(`http://localhost:${port}/`);
 await page.fill('#login-name', 'ครู'); await page.fill('#login-pin', '482913'); await page.click('form .primary');
 await page.waitForSelector('nav button');
 await page.locator('nav button', { hasText: 'ร้านค้า' }).click();
-await page.locator('.seg button', { hasText: 'สแกน' }).click();
+await page.locator('details.cam summary').click();
 console.log('scan page:', (await page.locator('.scan-box').innerText()).replace(/\s+/g, ' ').slice(0, 120));
 await page.screenshot({ path: '../scan1-before.png' });
 await page.getByRole('button', { name: 'เปิดกล้อง' }).click();
@@ -82,8 +82,7 @@ console.log('cart now:', (await page.locator('main section:has(h2:has-text("ต�
 await page.getByRole('button', { name: 'ปิดกล้อง' }).click();
 console.log('camera tracks stopped:', await page.evaluate(() => { const v = document.querySelector('.scan-video'); return !v.srcObject; }));
 // ขายจริง
-await page.getByRole('button', { name: 'ดูสรุปก่อนขาย' }).click();
-await page.locator('dialog form .primary').click();
+await page.getByRole('button', { name: 'รับเงินและบันทึกการขาย' }).click();
 await page.waitForSelector('dialog h2:has-text("ขายแล้ว")');
 console.log('sold:', (await page.locator('dialog h2').innerText()), '| stock now:', (await must(call('inventory', {}, admin))).products.map((p) => `${p.sku}:${p.stock}`).join(' '));
 await page.locator('dialog >> text=ปิด').click();

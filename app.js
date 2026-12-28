@@ -234,7 +234,7 @@
   }
 
   function render() {
-    if (!(tab === 'shop' && shopMode === 'scan')) stopScan();
+    if (!(tab === 'shop' && shopMode === 'pos')) stopScan();
     if (!isStaff()) return renderMember();
     const tabs = visibleTabs();
     if (!tabs.some(([key]) => key === tab) && tabs.length) tab = tabs[0][0];
@@ -372,7 +372,7 @@
 
   function receiptLines(t) {
     return [
-      t.name && `สมาชิก: ${t.name} (${t.memberId})`, t.note && `หมายเหตุ: ${t.note}`,
+      t.name && `สมาชิก: ${t.name} (${t.memberId})`, t.payment && t.payment !== 'เงินสด' && `ชำระ: ${t.payment}`, t.note && `หมายเหตุ: ${t.note}`,
       t.voids && `ยกเลิกรายการเลขที่ ${t.voids}`, t.voidedBy && `ถูกยกเลิกด้วยเลขที่ ${t.voidedBy}`,
       t.memberId && t.savingsAfter !== undefined && `คงเหลือ: เงินฝาก ${baht(t.savingsAfter)} หุ้น ${baht(t.sharesAfter)}`,
       `${thaiDate(t.date)} เวลา ${t.time} น.`, t.by && `ผู้บันทึก: ${t.by}`, t.uid && `รหัสอ้างอิง: ${t.uid}`
@@ -789,7 +789,7 @@
       (can('self.pin') || state.user.mustChange) && h('button', { onclick: () => showChangePin(false) }, 'เปลี่ยน PIN'),
       h('button', { onclick: async () => {
         call('logout').catch(() => {});
-        stopScan(); saveToken(''); state = null; draft = emptyDraft(); tab = 'record'; nagged = false; cart = []; shop = null; cartMember = '';
+        stopScan(); saveHeld([]); saveToken(''); state = null; draft = emptyDraft(); tab = 'record'; nagged = false; cart = []; shop = null; cartMember = '';
         $('dialog').close();
         showLogin();
       } }, 'ออกจากระบบ'));
@@ -1133,10 +1133,10 @@
   const shopChanged = () => { shop = null; render(); };
 
   function shopView() {
-    const modes = [['sell', 'ขาย', can('shop.sell')], ['scan', 'สแกน', can('shop.sell')], ['stock', 'สต็อก', true], ['products', 'สินค้า', true]].filter((m) => m[2]);
+    const modes = [['pos', 'ขาย (POS)', can('shop.sell')], ['stock', 'สต็อก', true], ['products', 'สินค้า', true]].filter((m) => m[2]);
     if (!modes.some((m) => m[0] === shopMode)) shopMode = modes[0][0];
     const body = h('div', {}, skeleton(5));
-    const draw = () => body.replaceChildren(...(shop.today && (shopMode === 'sell' || shopMode === 'scan') ? [shiftCard(shop.today)] : []), ...{ sell: sellPanel, scan: scanPanel, stock: stockPanel, products: productsPanel }[shopMode]());
+    const draw = () => body.replaceChildren(...(shop.today && shopMode === 'pos' ? [shiftCard(shop.today)] : []), ...{ pos: posPanel, stock: stockPanel, products: productsPanel }[shopMode]());
     if (shop) draw();
     else loadShop().then(draw).catch((err) => body.replaceChildren(retryBox(err.message, shopChanged)));
     return [h('div', { className: 'seg', role: 'group', 'aria-label': 'เมนูร้านค้า' }, modes.map(([key, label]) => h('button', {
@@ -1152,28 +1152,6 @@
       t.drawer !== null && h('p', { className: 'hint' }, `เงินในลิ้นชักตามระบบ (ร้านค้า) ${baht(t.drawer)} รวมเงินตั้งต้นและรายการอื่นของกล่องนี้ ยอดโอนไม่อยู่ในลิ้นชัก`));
   }
 
-  // ตะกร้าและปุ่มขาย ใช้ร่วมกันทั้งหน้าแตะเลือกสินค้าและหน้าสแกน redraw คือวิธีวาดตะกร้าใหม่หลังเปลี่ยนจำนวน
-  function cartView(bySku, redraw) {
-    const lines = cart.filter((l) => bySku.has(l.sku));
-    const total = lines.reduce((n, l) => n + priceOf(bySku.get(l.sku)) * l.qty, 0);
-    const members = shop.members || [];
-    const who = h('select', { id: 'cart-member', onchange: () => { cartMember = who.value; } }, h('option', { value: '' }, 'ไม่ระบุสมาชิก'),
-      members.map((m) => h('option', { value: m.id }, `${m.name} ${m.room}`)));
-    who.value = cartMember;
-    if (!lines.length) return [];
-    return [h('section', {}, h('h2', {}, 'ตะกร้า'),
-      h('ul', { className: 'list' }, lines.map((l) => {
-        const p = bySku.get(l.sku);
-        return h('li', { className: 'row' }, h('span', {}, h('b', {}, p.name), h('small', {}, `${baht(priceOf(p))} × ${l.qty}`)),
-          h('span', { className: 'qty' }, h('button', { type: 'button', 'aria-label': 'ลด', onclick: () => { addToCart(l.sku, -1); redraw(); } }, '−'), h('b', {}, String(l.qty)),
-            h('button', { type: 'button', 'aria-label': 'เพิ่ม', disabled: p.stock - l.qty <= 0, onclick: () => { addToCart(l.sku, 1); redraw(); } }, '+')));
-      })),
-      h('p', { className: 'big' }, baht(total)),
-      members.length > 0 && field('สมาชิก (ไม่ใส่ก็ได้)', who),
-      h('button', { className: 'primary', onclick: () => confirmSale(lines, bySku, total) }, 'ดูสรุปก่อนขาย'),
-      h('button', { className: 'link danger', onclick: () => { cart = []; redraw(); } }, 'ล้างตะกร้า'))];
-  }
-
   function addToCart(sku, by) {
     const line = cart.find((l) => l.sku === sku);
     if (line) line.qty += by; else cart.push({ sku, qty: by });
@@ -1182,16 +1160,160 @@
 
   const inCart = (sku) => (cart.find((l) => l.sku === sku) || { qty: 0 }).qty;
 
-  function sellPanel() {
-    const bySku = new Map(shop.products.map((p) => [p.sku, p]));
-    const sellable = shop.products.filter((p) => p.active);
-    return [
-      sellable.length ? h('div', { className: 'tiles' }, sellable.map((p) => h('button', {
-        type: 'button', className: 'tile', disabled: p.stock - inCart(p.sku) <= 0, onclick: () => { addToCart(p.sku, 1); render(); }
-      }, h('b', {}, p.name), h('span', {}, baht(priceOf(p))), h('small', {}, p.stock - inCart(p.sku) <= 0 ? 'หมด' : `เหลือ ${p.stock - inCart(p.sku)}`))))
-        : emptyState('ยังไม่มีสินค้าที่ขายได้ เพิ่มสินค้าที่เมนู "สินค้า"'),
-      ...cartView(bySku, render)
-    ];
+  /* ---------- POS: หน้าขายหน้าร้าน ---------- */
+
+  let posQuery = '';
+  let payMethod = 'cash';
+  let posReceived = '';
+  const HELD_KEY = 'wrbl-held-bills';
+  // บิลที่พักไว้เก็บเฉพาะในเครื่องนี้ (รหัสสินค้ากับจำนวน) ไม่ส่งไปที่เซิร์ฟเวอร์ และล้างตอนออกจากระบบ
+  const readHeld = () => { try { const v = JSON.parse(localStorage.getItem(HELD_KEY) || '[]'); return Array.isArray(v) ? v.filter((b) => b && Array.isArray(b.lines)).slice(0, 20) : []; } catch { return []; } };
+  const saveHeld = (list) => { try { localStorage.setItem(HELD_KEY, JSON.stringify(list)); } catch { /* ใช้ได้จนกว่าจะปิดหน้า */ } };
+  const QUICK_CASH = [20, 50, 100, 500, 1000];
+
+  function posPanel() {
+    scanUI = scanUI || buildScanUI();
+    const products = shop.products;
+    const bySku = new Map(products.map((p) => [p.sku, p]));
+    const byCode = new Map(products.map((p) => [p.sku, p]));
+    for (const p of products) if (p.barcode) byCode.set(p.barcode, p);
+    const gridBox = h('div'), cartBox = h('div'), heldBox = h('div');
+    const left = (p) => p.stock - inCart(p.sku);
+    const drawGrid = () => {
+      const q = posQuery.trim().toLowerCase();
+      const list = products.filter((p) => p.active && (!q || p.name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q) || (p.barcode || '').includes(q)));
+      gridBox.replaceChildren(list.length ? h('div', { className: 'tiles' }, list.map((p) => h('button', {
+        type: 'button', className: 'tile', disabled: left(p) <= 0, onclick: () => { addToCart(p.sku, 1); redrawAll(); }
+      }, h('b', {}, p.name), h('span', {}, baht(priceOf(p))), h('small', {}, left(p) <= 0 ? 'หมด' : `เหลือ ${left(p)}`))))
+        : emptyState(products.some((p) => p.active) ? 'ไม่พบสินค้าที่ค้นหา' : 'ยังไม่มีสินค้าที่ขายได้ เพิ่มสินค้าที่เมนู "สินค้า"'));
+    };
+    const redrawAll = () => { drawGrid(); cartBox.replaceChildren(...posCart(bySku, redrawAll)); heldBox.replaceChildren(...heldView(bySku, redrawAll)); };
+    scanUI.ctx = { byCode, draw: redrawAll };
+    const search = h('input', { id: 'pos-search', type: 'search', inputMode: 'search', autocomplete: 'off', enterKeyHint: 'done', placeholder: 'ยิงบาร์โค้ด หรือพิมพ์ชื่อ/รหัสสินค้า', value: posQuery,
+      oninput: () => { posQuery = search.value; drawGrid(); },
+      onkeydown: (e) => {
+        if (e.key !== 'Enter') return;
+        e.preventDefault();
+        const code = search.value.trim();
+        if (!code) return;
+        const q = code.toLowerCase();
+        const matches = products.filter((p) => p.active && (p.name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q)));
+        const p = byCode.get(code) || (matches.length === 1 ? matches[0] : null);
+        if (!p) { toast('ไม่พบสินค้า หรือมีหลายรายการ แตะเลือกจากรายการด้านล่าง'); WRBLScan.beep(false); return; }
+        if (!p.active || left(p) <= 0) { toast(`${p.name} ${p.active ? 'หมดสต็อกแล้ว' : 'ปิดการขายแล้ว'}`); WRBLScan.beep(false); return; }
+        addToCart(p.sku, 1);
+        posQuery = ''; search.value = '';
+        WRBLScan.beep(true);
+        redrawAll();
+      } });
+    redrawAll();
+    return [field('ค้นหาสินค้า หรือสแกนบาร์โค้ด', search),
+      h('details', { className: 'cam' }, h('summary', {}, 'เปิดกล้องสแกนบาร์โค้ด'), scanUI.box),
+      gridBox, cartBox, heldBox, todaySales()];
+  }
+
+  function posCart(bySku, redraw) {
+    const lines = cart.filter((l) => bySku.has(l.sku));
+    const total = lines.reduce((n, l) => n + priceOf(bySku.get(l.sku)) * l.qty, 0);
+    if (!lines.length) return [h('p', { className: 'hint' }, 'ยังไม่มีสินค้าในตะกร้า แตะสินค้าด้านบน หรือสแกนบาร์โค้ด')];
+    const members = shop.members || [];
+    const who = h('select', { id: 'cart-member', onchange: () => { cartMember = who.value; } }, h('option', { value: '' }, 'ไม่ระบุสมาชิก'),
+      members.map((m) => h('option', { value: m.id }, `${m.name} ${m.room}`)));
+    who.value = cartMember;
+    const received = h('input', { id: 'received', inputMode: 'decimal', autocomplete: 'off', placeholder: 'รับเงินมา (ไม่ใส่ = พอดี)', value: posReceived });
+    const change = h('p', { className: 'change', role: 'status' });
+    const cashBox = h('div', { className: 'cashbox' });
+    const refreshChange = () => {
+      cashBox.hidden = payMethod !== 'cash';
+      const v = validAmount(received.value) ? toSatang(received.value) : null;
+      change.textContent = !received.value.trim() ? '' : v === null ? 'ใส่เป็นตัวเลข' : v >= total ? 'เงินทอน ' + baht(v - total) : 'ยังขาด ' + baht(total - v);
+      change.className = 'change' + (v !== null && v < total ? ' error' : '');
+    };
+    const setReceived = (value) => { received.value = value; posReceived = value; refreshChange(); };
+    received.addEventListener('input', () => { posReceived = received.value; refreshChange(); });
+    const quick = h('div', { className: 'quick' }, h('button', { type: 'button', onclick: () => setReceived((total / 100).toString()) }, 'พอดี'),
+      QUICK_CASH.map((n) => h('button', { type: 'button', onclick: () => setReceived(String(n)) }, String(n))));
+    cashBox.append(quick, received, change);
+    const choices = [['cash', 'เงินสด'], ['transfer', 'โอน/พร้อมเพย์']].map(([key, label]) => h('button', {
+      type: 'button', 'aria-pressed': String(key === payMethod), onclick: () => { payMethod = key; choices.forEach((b, i) => b.setAttribute('aria-pressed', String(['cash', 'transfer'][i] === payMethod))); refreshChange(); }
+    }, label));
+    refreshChange();
+    const error = h('p', { className: 'error', role: 'alert' });
+    return [h('section', { className: 'pos-cart' }, h('h2', {}, 'ตะกร้า'),
+      h('ul', { className: 'list' }, lines.map((l) => {
+        const p = bySku.get(l.sku);
+        return h('li', { className: 'row' }, h('span', {}, h('b', {}, p.name), h('small', {}, `${baht(priceOf(p))} × ${l.qty} = ${baht(priceOf(p) * l.qty)}`)),
+          h('span', { className: 'qty' }, h('button', { type: 'button', 'aria-label': 'ลด', onclick: () => { addToCart(l.sku, -1); redraw(); } }, '−'), h('b', {}, String(l.qty)),
+            h('button', { type: 'button', 'aria-label': 'เพิ่ม', disabled: p.stock - l.qty <= 0, onclick: () => { addToCart(l.sku, 1); redraw(); } }, '+')));
+      })),
+      h('p', { className: 'big' }, baht(total)),
+      members.length > 0 && field('สมาชิก (ไม่ใส่ก็ได้)', who),
+      h('div', { className: 'seg', role: 'group', 'aria-label': 'ช่องทางชำระเงิน' }, choices), cashBox, error,
+      h('button', { className: 'primary', onclick: (e) => busy(e.currentTarget, error, () => posCheckout(lines, bySku, total, payMethod === 'cash' && validAmount(received.value) ? toSatang(received.value) : null)) }, 'รับเงินและบันทึกการขาย'),
+      h('div', { className: 'pair' }, h('button', { type: 'button', onclick: () => holdBill(redraw) }, 'พักบิล'), h('button', { type: 'button', className: 'danger', onclick: () => { cart = []; cartMember = ''; posReceived = ''; redraw(); } }, 'ล้างตะกร้า')))];
+  }
+
+  async function posCheckout(lines, bySku, total, given) {
+    if (given !== null && given < total) throw new Error('รับเงินมาไม่พอ ขาดอีก ' + baht(total - given));
+    const bought = lines.map((l) => `${bySku.get(l.sku).name} × ${l.qty}`);
+    const buyer = (shop.members || []).find((m) => m.id === cartMember);
+    const method = payMethod;
+    const made = (await call('sellItems', { lines: lines.map((l) => ({ sku: l.sku, qty: l.qty })), memberId: cartMember || undefined, payment: method })).sales[0];
+    const how = method === 'transfer' ? 'ชำระ: โอน/พร้อมเพย์' : given !== null ? `ชำระ: เงินสด รับมา ${baht(given)} ทอน ${baht(given - total)}` : 'ชำระ: เงินสด';
+    cart = []; cartMember = ''; posReceived = ''; shop = null;
+    showSold(made, bought, buyer, how);
+    await reload();
+  }
+
+  // ใบเสร็จหลังขาย: คัดลอกหรือพิมพ์ได้ (ปุ่มพิมพ์ใช้เครื่องพิมพ์ของเบราว์เซอร์ เหมาะกับเครื่องพิมพ์ใบเสร็จที่ต่อกับโทรศัพท์หรือคอมพิวเตอร์)
+  function showSold(made, bought, buyer, how) {
+    const amount = baht(Math.round(made.amount * 100));
+    const receipt = [config.schoolName, `เลขที่ ${made.no}`, ...bought, `รวม ${amount}`, how, buyer && `สมาชิก: ${buyer.name} (${buyer.id})`].filter(Boolean);
+    openDialog(`ขายแล้ว เลขที่ ${made.no}`, h('p', { className: 'big' }, amount),
+      h('ul', { className: 'list' }, bought.map((line) => h('li', { className: 'row' }, h('span', {}, line)))),
+      h('p', {}, how), buyer && h('p', {}, `สมาชิก: ${buyer.name}`), h('p', { className: 'hint' }, 'รหัสอ้างอิง: ' + made.uid), copyButton(receipt.join('\n')),
+      !config.send && h('button', { type: 'button', className: 'noprint', onclick: () => print() }, 'พิมพ์ใบเสร็จ'));
+  }
+
+  function holdBill(redraw) {
+    if (!cart.length) return;
+    const list = readHeld();
+    if (list.length >= 20) { toast('พักบิลได้ไม่เกิน 20 บิล'); return; }
+    const at = new Date().toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' });
+    list.push({ id: crypto.randomUUID(), at, lines: cart.map((l) => ({ sku: l.sku, qty: l.qty })), member: cartMember });
+    saveHeld(list);
+    cart = []; cartMember = ''; posReceived = '';
+    toast('พักบิลแล้ว');
+    redraw();
+  }
+
+  function heldView(bySku, redraw) {
+    const list = readHeld();
+    if (!list.length) return [];
+    return [h('section', {}, h('h2', {}, `บิลที่พักไว้ (${list.length})`),
+      h('ul', { className: 'list' }, list.map((b) => {
+        const lines = b.lines.filter((l) => bySku.has(l.sku));
+        const total = lines.reduce((n, l) => n + priceOf(bySku.get(l.sku)) * l.qty, 0);
+        return h('li', { className: 'row' }, h('span', {}, h('b', {}, baht(total)), h('small', {}, `พักเมื่อ ${b.at} · ${lines.reduce((n, l) => n + l.qty, 0)} ชิ้น`)),
+          h('span', { className: 'qty' },
+            h('button', { type: 'button', onclick: () => {
+              if (cart.length) { toast('พักหรือล้างตะกร้าปัจจุบันก่อน'); return; }
+              cart = lines.map((l) => ({ ...l })); cartMember = b.member || '';
+              saveHeld(readHeld().filter((x) => x.id !== b.id));
+              redraw();
+            } }, 'ดึงกลับ'),
+            h('button', { type: 'button', className: 'danger', 'aria-label': 'ลบบิลที่พัก', onclick: () => { saveHeld(readHeld().filter((x) => x.id !== b.id)); redraw(); } }, 'ลบ')));
+      })))];
+  }
+
+  // รายการขายของวันนี้ แตะดูรายละเอียดหรือยกเลิก (ถ้ามีสิทธิ์) ใช้ข้อมูลชุดเดียวกับหน้าบันทึก
+  function todaySales() {
+    const sales = (state.todayTxns || []).filter((t) => t.label === 'ขายสินค้า' || (t.voids && t.base === 'ขายสินค้า'));
+    if (!sales.length) return null;
+    return h('section', {}, h('h2', {}, 'การขายวันนี้'),
+      h('ul', { className: 'list' }, sales.slice(0, 15).map((t) => h('li', {}, h('button', { className: 'row', onclick: () => showTxn(t) },
+        h('span', { className: t.voidedBy ? 'void' : '' }, h('b', {}, t.voids ? `ยกเลิก ${t.voids}` : t.no), h('small', {}, `${t.time}${t.payment === 'โอน/พร้อมเพย์' ? ' · โอน' : ''}`)),
+        h('span', {}, h('b', {}, t.voids ? '−' + money(t.amount) : money(t.amount))))))));
   }
 
   /* ---------- สแกนบาร์โค้ดด้วยกล้อง ---------- */
@@ -1262,21 +1384,6 @@
     return { box, video, view, status, button, torch, input, handle: null, ctx: null };
   }
 
-  function scanPanel() {
-    scanUI = scanUI || buildScanUI();
-    const bySku = new Map(shop.products.map((p) => [p.sku, p]));
-    // สแกนด้วยบาร์โค้ด หรือรหัสสินค้า (sku) ก็ได้
-    const byCode = new Map(shop.products.map((p) => [p.sku, p]));
-    for (const p of shop.products) if (p.barcode) byCode.set(p.barcode, p);
-    const cartBox = h('div');
-    const draw = () => cartBox.replaceChildren(...cartView(bySku, draw));
-    scanUI.ctx = { byCode, draw };
-    draw();
-    const withBarcode = shop.products.filter((p) => p.barcode).length;
-    return [scanUI.box, cartBox,
-      withBarcode === 0 && h('p', { className: 'hint' }, 'ยังไม่มีสินค้าที่ตั้งบาร์โค้ด ตั้งได้ที่เมนู "สินค้า" (ช่องบาร์โค้ด หรือกดสแกนเพื่อกรอก) หรือสแกนรหัสสินค้า (sku) ก็ได้')];
-  }
-
   // สแกนครั้งเดียวในกล่องข้อความ ใช้กรอกบาร์โค้ดตอนตั้งสินค้า
   function showScanDialog(onCode, onCancel) {
     const video = h('video', { className: 'scan-video', playsInline: true, muted: true });
@@ -1288,41 +1395,6 @@
     WRBLScan.start(video, (code) => { WRBLScan.beep(true); stop(); $('dialog').close(); onCode(code); }).then((started) => {
       if (closed) started.stop(); else { handle = started; status.textContent = 'ถือโทรศัพท์ให้บาร์โค้ดอยู่ในกรอบ'; }
     }).catch((err) => { status.textContent = err.message; status.className = 'scan-status error'; });
-  }
-
-  function confirmSale(lines, bySku, total) {
-    let pay = 'cash';
-    const received = h('input', { id: 'received', inputMode: 'decimal', autocomplete: 'off', placeholder: '0' });
-    const change = h('p', { className: 'hint', role: 'status' });
-    const cashBox = h('div', {}, field('รับเงินมา (บาท) คิดเงินทอนให้', received), change);
-    const refresh = () => {
-      cashBox.hidden = pay !== 'cash';
-      const v = validAmount(received.value) ? toSatang(received.value) : null;
-      change.textContent = !received.value.trim() ? '' : v === null ? 'ใส่เป็นตัวเลข' : v >= total ? 'เงินทอน ' + baht(v - total) : 'ยังขาด ' + baht(total - v);
-    };
-    received.addEventListener('input', refresh);
-    const choices = [['cash', 'เงินสด'], ['transfer', 'โอน/พร้อมเพย์']].map(([key, label]) => h('button', {
-      type: 'button', 'aria-pressed': String(key === pay), onclick: () => { pay = key; for (const b of choices) b.setAttribute('aria-pressed', String(b === choices[key === 'cash' ? 0 : 1])); refresh(); }
-    }, label));
-    openDialogWith({ back: 'กลับไปแก้ไข' }, 'ขายสินค้า', h('p', { className: 'big' }, baht(total)),
-      h('div', { className: 'seg', role: 'group', 'aria-label': 'ช่องทางชำระเงิน' }, choices), cashBox,
-      h('ul', { className: 'list' }, lines.map((l) => h('li', { className: 'row' }, h('span', {}, bySku.get(l.sku).name), h('span', {}, `× ${l.qty}`)))),
-      cartMember && h('p', {}, state.members.find((m) => m.id === cartMember)?.name),
-      h('p', { className: 'hint' }, 'ราคาคิดจากราคาในระบบ เงินสดเข้ากล่องเงินร้านค้า ส่วนยอดโอนบันทึกเป็นยอดขายแต่ไม่นับเป็นเงินสดในลิ้นชัก'),
-      form([], 'บันทึกการขาย', async () => {
-        const bought = lines.map((l) => `${bySku.get(l.sku).name} × ${l.qty}`);
-        const buyer = (shop.members || []).find((m) => m.id === cartMember);
-        const given = pay === 'cash' && validAmount(received.value) ? toSatang(received.value) : null;
-        if (given !== null && given < total) throw new Error('รับเงินมาไม่พอ ขาดอีก ' + baht(total - given));
-        const made = (await call('sellItems', { lines: lines.map((l) => ({ sku: l.sku, qty: l.qty })), memberId: cartMember || undefined, payment: pay })).sales[0];
-        const how = pay === 'transfer' ? 'ชำระ: โอน/พร้อมเพย์' : given !== null ? `ชำระ: เงินสด รับมา ${baht(given)} ทอน ${baht(given - total)}` : 'ชำระ: เงินสด';
-        cart = []; cartMember = ''; shop = null;
-        const receipt = [config.schoolName, `เลขที่ ${made.no}`, ...bought, `รวม ${baht(Math.round(made.amount * 100))}`, how, buyer && `สมาชิก: ${buyer.name} (${buyer.id})`].filter(Boolean);
-        openDialog(`ขายแล้ว เลขที่ ${made.no}`, h('p', { className: 'big' }, baht(Math.round(made.amount * 100))),
-          h('ul', { className: 'list' }, bought.map((line) => h('li', { className: 'row' }, h('span', {}, line)))),
-          h('p', {}, how), buyer && h('p', {}, `สมาชิก: ${buyer.name}`), h('p', { className: 'hint' }, 'รหัสอ้างอิง: ' + made.uid), copyButton(receipt.join('\n')));
-        await reload();
-      }));
   }
 
   function stockPanel() {
