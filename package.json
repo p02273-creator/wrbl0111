@@ -5,6 +5,7 @@
     "test": "node --test",
     "docs": "node scripts/gen-docs.mjs",
     "docs:check": "node scripts/check-diagrams.mjs",
-    "docs:images": "node scripts/render-diagrams.mjs"
+    "docs:images": "node scripts/render-diagrams.mjs",
+    "script:build": "node scripts/gen-script-source.mjs"
   }
 }
