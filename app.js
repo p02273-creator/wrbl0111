@@ -581,6 +581,7 @@
           : null,
         h('div', { className: 'pair' },
           can('members.add') && h('button', { onclick: showAddMembers }, '+ เพิ่มสมาชิก'),
+          on('yearEnd') && (can('members.add') || can('members.edit')) && h('button', { onclick: showYearEnd }, 'เครื่องมือปลายปี'),
           h('button', { onclick: showGroups }, `กลุ่มสิทธิ์ (${groups.length})`)),
         error,
         state.members.length ? field('ค้นหา', search) : emptyState('ยังไม่มีสมาชิก', can('members.add') && 'เพิ่มสมาชิกคนแรก', showAddMembers), list),
@@ -621,6 +622,7 @@
     openDialog(`${m.name} ${m.room}`,
       h('div', { className: 'pair' }, on('savings') && h('p', {}, 'เงินฝาก', h('br'), h('b', {}, baht(m.savings))), on('shares') && h('p', {}, 'หุ้น', h('br'), h('b', {}, baht(m.shares)))),
       on('shop') && h('p', {}, 'ยอดซื้อสินค้าจากร้านทั้งหมด ', h('b', {}, baht(m.purchases || 0))),
+      on('statement') && can('members.history') && h('button', { onclick: () => showStatement(m) }, 'ใบสรุปบัญชี (พิมพ์ได้)'),
       can('members.edit') && h('details', {}, h('summary', {}, 'แก้ไขข้อมูล'),
         form([field('ชื่อ', name), field('ชั้น', room), field('สถานะ', status)], 'บันทึก', async () => {
           await call('updateMember', { id: m.id, name: name.value, room: room.value, active: status.value === 'on' });
@@ -645,6 +647,93 @@
     } catch (err) { history.replaceChildren(h('p', { className: 'error' }, err.message)); }
   }
 
+  /* ---------- ใบสรุปบัญชีสมาชิก ---------- */
+
+  async function showStatement(m) {
+    const from = h('input', { id: 'st-from', type: 'date', max: state.today });
+    const to = h('input', { id: 'st-to', type: 'date', max: state.today });
+    const out = h('div', {}, skeleton(4));
+    const load = async () => {
+      out.replaceChildren(skeleton(4));
+      try {
+        const s = await call('memberStatement', { id: m.id, from: from.value, to: to.value });
+        const row = (r) => h('li', { className: 'row' }, h('span', { className: r.cancelled ? 'void' : '' }, h('b', {}, r.label), h('small', {}, `${thaiDate(r.date)} · ${r.no}`)),
+          h('span', {}, on('savings') && h('small', {}, `ฝาก ${signed(r.savings)} คงเหลือ ${money(r.balanceSavings)}`), on('shares') && h('small', {}, `หุ้น ${signed(r.shares)} คงเหลือ ${money(r.balanceShares)}`)));
+        out.replaceChildren(
+          h('div', { className: 'statement' }, h('p', {}, config.schoolName), h('p', {}, h('b', {}, `${s.member.name} ${s.member.room} (${s.member.id})`)),
+            h('p', { className: 'hint' }, `ออกเมื่อ ${thaiDate(s.issued)}${s.from ? ' · ตั้งแต่ ' + thaiDate(s.from) : ''}${s.to ? ' · ถึง ' + thaiDate(s.to) : ''}`),
+            Boolean(s.from || s.opening.savings || s.opening.shares) && h('p', {}, `ยอดยกมา: เงินฝาก ${baht(s.opening.savings)} · หุ้น ${baht(s.opening.shares)}`),
+            s.rows.length ? h('ul', { className: 'list' }, s.rows.map(row)) : h('p', { className: 'hint' }, 'ไม่มีรายการในช่วงนี้'),
+            h('p', {}, h('b', {}, `ยอดคงเหลือ: เงินฝาก ${baht(s.closing.savings)} · หุ้น ${baht(s.closing.shares)}`)),
+            on('shop') && h('p', {}, `ซื้อสินค้าจากร้านในช่วงนี้ ${baht(s.purchases)}`)),
+          !config.send && h('button', { className: 'noprint', onclick: () => print() }, 'พิมพ์ใบสรุป'));
+      } catch (err) { out.replaceChildren(retryBox(err.message, load)); }
+    };
+    openDialogWith({ back: 'ปิด' }, `ใบสรุปบัญชี ${m.name}`,
+      h('div', { className: 'pair noprint' }, field('ตั้งแต่', from), field('ถึง', to)), h('button', { className: 'noprint', onclick: load }, 'แสดง'), out);
+    await load();
+  }
+
+  /* ---------- ส่งออกข้อมูล (CSV) ---------- */
+
+  function downloadText(filename, textValue) {
+    const url = URL.createObjectURL(new Blob([textValue], { type: 'text/csv;charset=utf-8' }));
+    const a = h('a', { href: url, download: filename });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function showExport() {
+    const error = h('p', { className: 'error', role: 'alert' });
+    const items = [['members', 'สมาชิก (รหัส ชื่อ ชั้น ยอดคงเหลือ)'], ['txns', 'รายการเงินทั้งหมด'], ['closings', 'การปิดยอดรายวัน']];
+    openDialog('ส่งออกข้อมูล (CSV)',
+      h('p', { className: 'hint' }, 'ไฟล์มีชื่อสมาชิก เก็บไว้ในที่ปลอดภัย และอย่าส่งต่อให้คนที่ไม่เกี่ยวข้อง เปิดได้ด้วยโปรแกรมตารางทั่วไป'),
+      h('ul', { className: 'list' }, items.map(([table, label]) => h('li', {}, h('button', { className: 'row', onclick: (e) => busy(e.currentTarget, error, async () => {
+        const r = await call('exportData', { table });
+        downloadText(r.filename, r.csv);
+        toast(`ดาวน์โหลดแล้ว ${r.rows} แถว`);
+      }) }, h('span', {}, label), h('span', { 'aria-hidden': 'true' }, '↓'))))), error);
+  }
+
+  /* ---------- เครื่องมือปลายปี ---------- */
+
+  function showYearEnd() {
+    const error = h('p', { className: 'error', role: 'alert' });
+    const rooms = [...new Set(state.members.filter((m) => m.active).map((m) => m.room).filter(Boolean))].sort();
+    const list = h('textarea', { id: 'import-list', placeholder: 'ชื่อ, ชั้น\nสมชาย ใจดี, ป.5/1' });
+    const file = h('input', { id: 'import-file', type: 'file', accept: '.csv,.txt,text/csv,text/plain', onchange: async () => { if (file.files[0]) list.value = await file.files[0].text(); } });
+    const targets = rooms.map((room) => [room, h('input', { 'aria-label': `ชั้นใหม่ของ ${room}`, maxLength: 20, autocomplete: 'off', placeholder: 'ไม่เลื่อน' })]);
+    const gradRoom = h('select', { id: 'grad-room' }, rooms.map((r) => h('option', { value: r }, `${r} (${state.members.filter((m) => m.active && m.room === r).length} คน)`)));
+    openDialog('เครื่องมือปลายปี',
+      can('members.add') && h('details', {}, h('summary', {}, 'นำเข้ารายชื่อสมาชิก'),
+        h('p', { className: 'hint' }, 'วางรายชื่อ หรือเลือกไฟล์ .csv หนึ่งคนต่อบรรทัด เป็น ชื่อ, ชั้น'),
+        form([field('รายชื่อ', list), field('หรือเลือกไฟล์', file)], 'นำเข้า', async () => {
+          const count = await call('importMembers', { csv: list.value });
+          $('dialog').close(); toast(`นำเข้าแล้ว ${count} คน`); await reload();
+        })),
+      can('members.edit') && h('details', {}, h('summary', {}, 'เลื่อนชั้นทั้งห้อง'),
+        h('p', { className: 'hint' }, 'ใส่ชั้นใหม่ของแต่ละชั้น เว้นว่างถ้าไม่เลื่อน ระบบเลื่อนทุกห้องพร้อมกัน จึงเลื่อนต่อกันได้ เช่น ป.5 เป็น ป.6 และ ป.6 เป็น ม.1'),
+        rooms.length ? form(targets.map(([room, el]) => field(room, el)), 'เลื่อนชั้น', async () => {
+          const moves = targets.map(([from, el]) => ({ from, to: el.value.trim() })).filter((x) => x.to);
+          if (!moves.length) throw new Error('ใส่ชั้นใหม่อย่างน้อยหนึ่งชั้น');
+          const r = await call('promoteRooms', { moves });
+          $('dialog').close(); toast(`เลื่อนชั้นแล้ว ${r.moved} คน`); await reload();
+        }) : h('p', { className: 'hint' }, 'ยังไม่มีสมาชิกที่ระบุชั้น')),
+      can('members.edit') && h('details', {}, h('summary', {}, 'ปิดบัญชีสมาชิกที่จบ'),
+        h('p', { className: 'hint' }, 'ปิดเฉพาะคนที่เงินฝากและหุ้นเป็นศูนย์ คนที่ยังมียอดจะถูกข้ามและแสดงรายชื่อให้ถอนหรือคืนหุ้นก่อน'),
+        rooms.length ? form([field('ชั้นที่จบ', gradRoom)], 'ปิดบัญชีทั้งห้อง', async () => {
+          const r = await call('closeGraduates', { room: gradRoom.value });
+          $('dialog').close();
+          await reload();
+          openDialog('ผลการปิดบัญชี', h('p', {}, `ปิดแล้ว ${r.closed} คน`),
+            r.skipped.length > 0 && h('div', {}, h('p', { className: 'error' }, `ข้าม ${r.skipped.length} คน เพราะยังมียอดอยู่`),
+              h('ul', { className: 'list' }, r.skipped.map((x) => h('li', { className: 'row' }, h('span', {}, `${x.name} (${x.id})`), h('span', {}, `ฝาก ${money(x.savings)} · หุ้น ${money(x.shares)}`))))));
+        }, 'destructive') : h('p', { className: 'hint' }, 'ยังไม่มีสมาชิกที่ระบุชั้น')),
+      error);
+  }
+
   /* ---------- ปิดยอด ---------- */
 
   function closedNotice(box) {
@@ -657,6 +746,8 @@
   }
 
   // นับและปิดยอดทีละกล่อง กล่องหนึ่งไม่ตรง ไม่กระทบอีกกล่อง
+  const DENOMS = ['1000', '500', '100', '50', '20', '10', '5', '2', '1', '0.5', '0.25'];
+
   function closeBox(box) {
     if (state.closed[box]) return closedNotice(box);
     if (!can('day.close')) return null;
@@ -673,8 +764,16 @@
       result.className = diff ? 'error' : 'total';
       result.textContent = !valid ? '' : diff ? `เงิน${diff > 0 ? 'เกิน' : 'ขาด'} ${baht(Math.abs(diff))}` : 'เงินตรงพอดี';
     }
+    // นับตามชนิดแบงก์และเหรียญ: ใส่จำนวนแต่ละชนิด ระบบรวมเป็นยอดนับได้ให้ และส่งรายละเอียดไปเก็บ
+    const denomInputs = DENOMS.map((d) => [d, h('input', { id: `denom-${box}-${d}`, inputMode: 'numeric', autocomplete: 'off', placeholder: '0', 'aria-label': `จำนวน ${d} บาท` })]);
+    let usingDenoms = false;
+    const sumDenoms = () => denomInputs.reduce((n, [d, el]) => n + Math.round(Number(d) * 100) * (Number(el.value) || 0), 0);
+    const onDenom = () => { counted.value = String(sumDenoms() / 100); usingDenoms = denomInputs.some(([, el]) => el.value.trim()); compare(); };
+    for (const [, el] of denomInputs) el.addEventListener('input', onDenom);
+    const denomBox = on('denominations') && h('details', {}, h('summary', {}, 'นับตามชนิดแบงก์และเหรียญ (ระบบรวมยอดให้)'),
+      h('div', { className: 'denoms' }, denomInputs.map(([d, el]) => h('label', {}, `${d} บาท`, el))));
     return h('section', {}, h('h2', {}, `นับ${BOXES[box]}ก่อนเลิกงาน`),
-      form([field(`${BOXES[box]}ที่นับได้จริง (บาท)`, counted), result, noteField], `ปิดยอด${BOXES[box]}`, async () => {
+      form([field(`${BOXES[box]}ที่นับได้จริง (บาท)`, counted), denomBox, result, noteField], `ปิดยอด${BOXES[box]}`, async () => {
         if (!validAmount(counted.value)) throw new Error('กรุณาใส่จำนวนเงินที่นับได้ เป็นตัวเลข');
         const diff = toSatang(counted.value) - expected();
         if (diff && !note.value.trim()) throw new Error('เงินไม่ตรง กรุณาเขียนสาเหตุก่อนปิดยอด');
@@ -682,7 +781,7 @@
           h('p', {}, diff ? `เงิน${diff > 0 ? 'เกิน' : 'ขาด'} ${baht(Math.abs(diff))}` : 'เงินตรงกับระบบ'),
           h('p', { className: 'hint' }, `หลังปิดยอดจะบันทึกรายการของ${BOXES[box]}เพิ่มไม่ได้ จนกว่าจะเปิดวันอีกครั้ง`),
           form([], 'ยืนยันปิดยอด', async () => {
-            await call('closeDay', { box, counted: counted.value, note: note.value });
+            await call('closeDay', { box, counted: counted.value, note: note.value, ...(usingDenoms ? { denoms: Object.fromEntries(denomInputs.filter(([, el]) => el.value.trim()).map(([d, el]) => [d, Number(el.value)])) } : {}) });
             $('dialog').close();
             toast('ปิดยอดแล้ว');
             await reload();
@@ -700,7 +799,7 @@
   function closingList(list) {
     if (!list.length) return h('p', { className: 'hint' }, 'ยังไม่มีการปิดยอด');
     return h('ul', { className: 'list' }, list.map((c) => h('li', { className: 'row' },
-      h('span', {}, h('b', {}, thaiDate(c.date) + ' ' + (BOXES[c.box] || 'ทุกกล่อง')), h('small', {}, [c.by, c.closed ? '' : 'เปิดใหม่ภายหลัง', c.note].filter(Boolean).join(' · '))),
+      h('span', {}, h('b', {}, thaiDate(c.date) + ' ' + (BOXES[c.box] || 'ทุกกล่อง')), h('small', {}, [c.by, c.closed ? '' : 'เปิดใหม่ภายหลัง', c.note, c.detail && 'นับ ' + c.detail].filter(Boolean).join(' · '))),
       h('span', {}, money(c.counted), h('small', { className: c.diff ? 'error' : '' }, c.diff ? signed(c.diff) : 'ตรง')))));
   }
 
@@ -827,6 +926,7 @@
   function adminView() {
     const items = [
       can('log.view') && ['บันทึกการใช้งาน', 'ดูว่าใครทำอะไร และตรวจว่าบันทึกถูกแก้หรือไม่', showLog],
+      can('export.data') && on('export') && ['ส่งออกข้อมูล (CSV)', 'ดาวน์โหลดสมาชิก รายการเงิน และการปิดยอดไว้สำรอง', () => showExport()],
       isAdmin() && on('api') && ['กุญแจ API', 'ให้โปรแกรมหรืออุปกรณ์ส่งข้อมูลเข้าระบบ', () => showApiKeys()],
       isAdmin() && on('webhooks') && ['เชื่อมต่อแอปอื่น', 'ส่งการเปลี่ยนแปลงสินค้า สต็อก และการขายไปแอปอื่น', () => showHooks()],
       isAdmin() && on('autoUpdate') && ['อัปเดต Apps Script', 'ตรวจและอัปเดตสคริปต์ให้อัตโนมัติ', () => showScriptUpdate()],
