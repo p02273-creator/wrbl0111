@@ -17,6 +17,7 @@
 | `changePin` | `self.pin`, or any user who must still set a first PIN | - | yes | - |
 | `addTxn` | `txn.<type>` for the transaction type chosen (e.g. `txn.deposit`) | - | yes | - |
 | `closeDay` | permission `day.close` | - | yes | - |
+| `chartData` | permission `report.view` | - | - | - |
 | `report` | permission `report.view` | - | - | products |
 | `memberHistory` | `members.history`, or the member's own history with `self.history` | - | - | - |
 | `voidTxn` | permission `txn.void` | - | yes | - |
@@ -150,7 +151,7 @@
 | Key | Tab name | Columns | Rules | Column headings |
 |---|---|---|---|---|
 | `members` | สมาชิก | 5 | - | รหัส · ชื่อ · ชั้น · สถานะ · วันที่สมัคร |
-| `txns` | รายการเงิน | 15 | append-only | เลขที่ · วันที่ · เวลา · ประเภท · รหัสสมาชิก · ชื่อ · จำนวนเงิน · หมายเหตุ · ผู้บันทึก · ผลต่อเงินสด · ผลต่อเงินฝาก · ผลต่อหุ้น · ยกเลิกเลขที่ · รหัสคำขอ · รหัสรายการ (UUID) |
+| `txns` | รายการเงิน | 16 | append-only | เลขที่ · วันที่ · เวลา · ประเภท · รหัสสมาชิก · ชื่อ · จำนวนเงิน · หมายเหตุ · ผู้บันทึก · ผลต่อเงินสด · ผลต่อเงินฝาก · ผลต่อหุ้น · ยกเลิกเลขที่ · รหัสคำขอ · รหัสรายการ (UUID) · ช่องทางชำระ |
 | `closings` | ปิดยอดรายวัน | 9 | - | วันที่ · เวลา · ยอดตามระบบ · นับได้จริง · ผลต่าง · หมายเหตุ · ผู้ปิดยอด · สถานะ · กล่องเงิน |
 | `audit` | ประวัติการใช้งาน | 5 | append-only, archived | วันที่ · เวลา · ผู้ใช้ · การกระทำ · รายละเอียด |
 | `products` | สินค้า | 10 | - | รหัสสินค้า · ชื่อสินค้า · ราคา · หน่วย · สถานะ · สร้างเมื่อ · แก้ไขล่าสุด · รหัสสินค้า (UUID) · จุดสั่งซื้อ · บาร์โค้ด |
