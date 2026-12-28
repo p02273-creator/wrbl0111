@@ -5,6 +5,7 @@
  */
 
 import { schemaFor, schemaHash } from './schema.js';
+import { missingSettings, marker, deployedStatus, updateScript, GoogleError, REQUIRED as SCRIPT_SETTINGS, SCRIPT_ADAPTER } from './script-sync.js';
 
 const TZ = 'Asia/Bangkok';
 const SESSION_SECONDS = 6 * 60 * 60;
@@ -121,6 +122,8 @@ const ACTIONS = {
   listDeliveries: { fn: listDeliveries, perm: 'users.manage' },
   retryDelivery: { fn: retryDelivery, perm: 'users.manage' },
   listFeatures: { fn: (data, { db, user }) => { adminOnly(user); return featuresReply(db); }, perm: 'users.manage' },
+  scriptStatus: { fn: scriptStatus, perm: 'users.manage' },
+  syncScript: { fn: syncScript, feature: 'autoUpdate', perm: 'users.manage' },
   setFeature: { fn: setFeature, perm: 'users.manage', write: true, needs: ['refunds'] },
   activityLog: { fn: activityLog, perm: 'log.view' },
   verifyLog: { fn: verifyLog, perm: 'log.view' }
@@ -160,6 +163,7 @@ export default {
   // Cron Trigger (ทุก 5 นาที): ส่งข้อมูลออกที่ค้างหรือส่งไม่สำเร็จซ้ำ
   async scheduled(event, env, ctx) {
     ctx.waitUntil(runDue(env).catch((err) => console.error('scheduled failed: ' + (err && err.message))));
+    ctx.waitUntil(autoUpdateScript(env).catch((err) => console.error('script update failed: ' + (err && err.message))));
   }
 };
 
@@ -346,7 +350,7 @@ async function readDb(env, extra = {}) {
       schemaSent = want;
     } catch { /* สคริปต์รุ่นเก่า ไม่มีคำสั่งนี้ ข้ามไป */ }
   }
-  let raw = await store(env, { op: 'read', props: { keys: 'key:', features: 'feature:', hooks: 'hook:' }, ...extra });
+  let raw = await store(env, { op: 'read', props: { keys: 'key:', features: 'feature:', hooks: 'hook:', lock: 'scriptsync' }, ...extra });
   // Apps Script ยังไม่ได้แผนผังแผ่นงานล่าสุด (เพิ่มแผ่นหรือคอลัมน์ใหม่ใน worker/schema.js) ส่งให้สร้างให้ แล้วอ่านใหม่
   // ผลการนับรหัสผิดและการตรวจคำขอซ้ำใช้ของการอ่านครั้งแรก เพื่อไม่ให้นับซ้ำ
   const wanted = await schemaHash(raw.adapter);
@@ -354,7 +358,7 @@ async function readDb(env, extra = {}) {
     const done = await store(env, { op: 'migrate', hash: wanted, sheets: schemaFor(raw.adapter) });
     if (done.warnings && done.warnings.length) console.error('schema warnings: ' + done.warnings.join(' | '));
     const { attempts, requestKey, revokedKey, ...rest } = extra;
-    const again = await store(env, { op: 'read', props: { keys: 'key:', features: 'feature:', hooks: 'hook:' }, ...rest });
+    const again = await store(env, { op: 'read', props: { keys: 'key:', features: 'feature:', hooks: 'hook:', lock: 'scriptsync' }, ...rest });
     raw = { ...again, locked: raw.locked, done: raw.done, revoked: raw.revoked };
   }
   const txns = raw.txns.filter((r) => r[0]).map((r) => ({
@@ -378,6 +382,7 @@ async function readDb(env, extra = {}) {
   adapterVersion = Number(raw.adapter || 0);
   return { ...raw, adapter: adapterVersion, txns, members, closings, groups: Array.isArray(raw.groups) ? raw.groups : [], keys: ((raw.props || {}).keys || []).filter((k) => k && k.id),
     hooks: ((raw.props || {}).hooks || []).filter((h) => h && h.id),
+    scriptLock: ((raw.props || {}).lock || [])[0] || null,
     features: new Map(((raw.props || {}).features || []).filter((f) => f && f.key).map((f) => [f.key, f.enabled !== false])) };
 }
 
@@ -1651,6 +1656,70 @@ async function retryDelivery(data, { db, user, env }) {
   return { ok: r.ok, status: r.status, message: r.message, state: r.status === 0 ? r.message : r.status, outcome: r.ok ? SENT : WAITING };
 }
 
+/* ---------- อัปเดตโค้ด Apps Script อัตโนมัติ ---------- */
+
+const LOCK_KEY = 'scriptsync';
+const LOCK_STALE_MS = 5 * 60 * 1000;
+let lastScriptCheck = 0;
+
+const lockBusy = (db) => Boolean(db.scriptLock && Date.now() - Number(db.scriptLock.at || 0) < LOCK_STALE_MS);
+
+/** บันทึกเหตุการณ์ของระบบเองลงบันทึกทุกคำขอ (ผู้ใช้ = system) */
+async function logSystem(env, action, outcome, detail) {
+  await writeLog(env, { id: crypto.randomUUID(), ip: '', action, user: 'system', role: 'system', outcome, detail: text(detail, 300), note: '', reason: '', requestId: '', txnUid: '' });
+}
+
+const googleMessage = (err) => (err instanceof GoogleError ? err.message : 'อัปเดตไม่สำเร็จ: ' + ((err && (err.userMessage || err.message)) || 'ไม่ทราบสาเหตุ'));
+
+/** อัปเดตสคริปต์หนึ่งรอบ มีกุญแจกันทำซ้อน คืนผลเป็นข้อความที่เจ้าของอ่านได้ ไม่โยนข้อผิดพลาดของ Google ออกไป */
+async function runScriptSync(env, db, { force = false, by = 'system' } = {}) {
+  const missing = missingSettings(env);
+  if (missing.length) return { status: 'not-configured', missing };
+  if (lockBusy(db)) return { status: 'busy', message: 'กำลังอัปเดตอยู่ รอสักครู่แล้วดูสถานะอีกครั้ง' };
+  await store(env, { op: 'commit', ops: [{ op: 'setProp', key: LOCK_KEY, value: JSON.stringify({ at: Date.now(), by }) }] });
+  try {
+    const result = await updateScript(env, {
+      force,
+      verify: async () => (await store(env, { op: 'info' })).adapter,
+      wait: (ms) => new Promise((r) => setTimeout(r, env.SCRIPT_VERIFY_WAIT_MS !== undefined ? Number(env.SCRIPT_VERIFY_WAIT_MS) : ms))
+    });
+    if (result.status !== 'current') await logSystem(env, 'อัปเดต Apps Script', result.status === 'updated' ? 'สำเร็จ' : 'ย้อนกลับ', `${by}: เวอร์ชัน ${result.from} -> ${result.to}, adapter ${result.adapter}${result.message ? ', ' + result.message : ''}`);
+    return result;
+  } catch (err) {
+    const message = googleMessage(err);
+    await logSystem(env, 'อัปเดต Apps Script', 'ล้มเหลว', `${by}: ${message}`);
+    return { status: 'error', message };
+  } finally {
+    await store(env, { op: 'commit', ops: [{ op: 'delProp', key: LOCK_KEY }] }).catch(() => {});
+  }
+}
+
+async function scriptStatus(data, { env, db, user }) {
+  adminOnly(user);
+  const missing = missingSettings(env);
+  const base = { enabled: featureOn(db, 'autoUpdate'), configured: !missing.length, missing, required: SCRIPT_SETTINGS, latest: { adapter: SCRIPT_ADAPTER, marker: marker() }, running: Number(db.adapter) || 0, busy: lockBusy(db) };
+  if (missing.length) return base;
+  try { return { ...base, deployed: await deployedStatus(env) }; } catch (err) { return { ...base, error: googleMessage(err) }; }
+}
+
+async function syncScript(data, { env, db, user }) {
+  adminOnly(user);
+  const result = await runScriptSync(env, db, { force: data.force === true, by: user.name });
+  if (result.status === 'error') fail(result.message);
+  return result;
+}
+
+/** เรียกจาก Cron: ตรวจทุก SCRIPT_CHECK_MINUTES นาที (ค่าเริ่มต้น 30) แล้วอัปเดตถ้ายังไม่ใช่รุ่นล่าสุด */
+async function autoUpdateScript(env) {
+  if (!env.APPS_SCRIPT_URL || !env.API_SECRET || missingSettings(env).length) return 'skip';
+  const every = (env.SCRIPT_CHECK_MINUTES !== undefined ? Number(env.SCRIPT_CHECK_MINUTES) : 30) * 60000;
+  if (Date.now() - lastScriptCheck < every) return 'throttled';
+  lastScriptCheck = Date.now();
+  const db = await readDb(env, {});
+  if (!featureOn(db, 'autoUpdate')) return 'off';
+  return (await runScriptSync(env, db, { by: 'system' })).status;
+}
+
 /* ---------- เปิด/ปิดฟีเจอร์ (ผู้ดูแลระบบ) ---------- */
 
 // ฟีเจอร์ที่ผู้ดูแลระบบเปิดปิดได้ ค่าเริ่มต้นเปิดทั้งหมด ปิดแล้วทั้งหน้าเว็บ API และคำสั่งฝั่งเซิร์ฟเวอร์ใช้ไม่ได้ ข้อมูลเดิมยังอยู่ครบ
@@ -1660,6 +1729,7 @@ const FEATURES = [
   { key: 'shop', label: 'ร้านค้า', description: 'สินค้า สต็อก การขาย ทั้งหน้าเว็บและ API' },
   { key: 'api', label: 'API สำหรับระบบภายนอก', description: 'ให้โปรแกรมหรืออุปกรณ์ส่งข้อมูลเข้าระบบด้วยกุญแจ API' },
   { key: 'webhooks', label: 'ส่งข้อมูลไปแอปอื่น', description: 'ส่งการเปลี่ยนแปลงสินค้า สต็อก และการขายไปยังแอปอื่นโดยอัตโนมัติ (รูปแบบเดียวกับ API ขาเข้า)' },
+  { key: 'autoUpdate', label: 'อัปเดต Apps Script อัตโนมัติ', description: 'ระบบอัปเดตโค้ด Apps Script ให้เองเมื่อมีรุ่นใหม่ (ต้องตั้งค่าบัญชี Google ก่อน ดูใน README)' },
   { key: 'memberLogin', label: 'สมาชิกเข้าดูข้อมูลตัวเอง', description: 'สมาชิกเข้าสู่ระบบเพื่อดูยอดและรายการของตัวเอง (ผู้ใช้ที่ทำงานได้ไม่ถูกกระทบ)' }
 ];
 const MEMBER_LOGIN_OFF = 'ขณะนี้ปิดไม่ให้สมาชิกเข้าดูข้อมูล กรุณาสอบถามผู้ดูแลระบบ';

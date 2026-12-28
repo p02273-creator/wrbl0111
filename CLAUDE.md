@@ -27,6 +27,7 @@ Keep diagrams readable: short labels, one idea per diagram, English text with Th
 - `npm run docs` regenerates `docs/reference.md`.
 - `npm run docs:check` validates the diagrams.
 - `npm run docs:images` redraws the diagram pictures.
+- `npm run script:build` rebuilds `worker/script-source.js` from `apps-script/Code.gs`. Run it after every edit of `Code.gs` (a test fails if you forget). The Worker uses that copy to update Apps Script automatically.
 
 ## Rules of the system (do not break)
 

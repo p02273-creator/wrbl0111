@@ -32,7 +32,7 @@ flowchart TB
     ENTRY --> RULES
     RULES --> SIDE
   end
-  subgraph GAS["Google Apps Script web app (adapter v6)"]
+  subgraph GAS["Google Apps Script web app (adapter v7)"]
     ADAPTER["Generic adapter<br/>read, commit, query,<br/>migrate, verify, info"]
     PROPS[("Script Properties<br/>users, groups, API keys,<br/>connections, features, schema")]
     CACHE[("Script cache<br/>lockouts, replay guard,<br/>sign-outs")]
@@ -160,7 +160,8 @@ Only the key fields are drawn here; every column of every tab is listed in [`ref
 flowchart TB
   DEV["Branch on GitHub<br/>(PR reviewed by the owner)"] -->|"merge to main"| MAIN["main"]
   MAIN -->|"Cloudflare Workers Builds"| LIVE["Worker wrbl0111<br/>+ static site + cron"]
-  PASTE["Owner pastes apps-script/Code.gs<br/>and deploys a new web app version<br/>(access: Anyone)"] --> GAS2["Apps Script web app"]
+  LIVE -->|"auto update: Google Apps Script API<br/>(new version of Code, same deployment)"| GAS2["Apps Script web app"]
+  PASTE["Or by hand: owner pastes apps-script/Code.gs<br/>and deploys a new version"] -.-> GAS2
   LIVE -->|"API_SECRET"| GAS2
   GAS2 --> SHEET2[("Google Sheet")]
 ```
@@ -169,7 +170,7 @@ flowchart TB
 <!-- /diagram -->
 
 - The Worker builds from `main`. Nothing goes to `main` without the owner's approval.
-- The Apps Script is pasted by hand. The Worker reads the script's **adapter version** (`info`) and only uses features the script supports, so updating the
+- The Apps Script updates itself when the `autoUpdate` feature is on and the five Google settings exist in Cloudflare (flow 14 in [`flows.md`](flows.md)); otherwise it is pasted by hand. The Worker reads the script's **adapter version** (`info`) and only uses features the script supports, so updating the
   Worker first or the script first never breaks saving.
 - Sheet tabs and new columns are created by the Worker itself from `worker/schema.js` (the script only enforces safety rules).
 

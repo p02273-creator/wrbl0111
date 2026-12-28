@@ -459,3 +459,41 @@ The camera needs HTTPS and the browser's permission. The camera box is kept betw
 leaves the page, signs out, or hides the app. The server accepts a product barcode (unique, 3 to 40 letters or digits, kept as text so leading zeros survive) and the
 external API accepts `{"barcode": "...", "qty": 1}` in a sale line instead of `sku`.
 
+## 14. Automatic Apps Script update
+
+Feature switch `autoUpdate`. The Worker carries a copy of `apps-script/Code.gs` (`worker/script-source.js`, built by `npm run script:build`). Every 30 minutes (cron) and
+whenever an admin taps **Update now**, it compares the deployment's version description with the code it carries and, if different, updates the script through the Google Apps Script API.
+It needs five Cloudflare secrets (see the README); without them the feature does nothing.
+
+<!-- diagram:script-auto-update -->
+<!-- diagram:script-auto-update -->
+![script auto update](img/flows-script-auto-update.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
+```mermaid
+%% name: script-auto-update
+flowchart TD
+  A["Cron every 5 min, or admin taps<br/>Update now"] --> B{"Feature on and<br/>5 Google settings present?"}
+  B -- "no" --> Z["Do nothing"]
+  B -- "yes" --> C{"Another update running?<br/>(lock younger than 5 min)"}
+  C -- "yes" --> Z
+  C -- "no" --> D["Take the lock"]
+  D --> E["Ask Google for a short access token<br/>(refresh token never leaves Cloudflare)"]
+  E --> F{"Deployment already has<br/>this code's marker?"}
+  F -- "yes" --> R["Release lock: current"]
+  F -- "no" --> G["Replace only the Code file,<br/>keep appsscript.json"]
+  G --> H["Save a new version<br/>(description = marker)"]
+  H --> I["Point the same deployment at it<br/>(web address unchanged)"]
+  I --> J{"Script answers with the<br/>expected adapter number?"}
+  J -- "yes" --> K["Log: updated, release lock"]
+  J -- "no" --> L["Point the deployment back<br/>to the old version, log, release lock"]
+```
+
+</details>
+<!-- /diagram -->
+<!-- /diagram -->
+
+Safe by design: a HEAD deployment or a project without a `Code` file is refused before anything is written, every attempt is written to the request log (user `system`,
+never a secret), and a failed check rolls back to the previous version.
+
