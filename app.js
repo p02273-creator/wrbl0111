@@ -679,6 +679,7 @@
       can('log.view') && h('button', { onclick: showLog }, 'บันทึกการใช้งาน'),
       state.user.role === 'admin' && on('api') && h('button', { onclick: () => showApiKeys() }, 'กุญแจ API'),
       state.user.role === 'admin' && on('webhooks') && h('button', { onclick: () => showHooks() }, 'เชื่อมต่อแอปอื่น'),
+      state.user.role === 'admin' && on('autoUpdate') && h('button', { onclick: () => showScriptUpdate() }, 'อัปเดต Apps Script'),
       state.user.role === 'admin' && h('button', { onclick: () => showFeatures() }, 'เปิด-ปิดฟีเจอร์'),
       (can('self.pin') || state.user.mustChange) && h('button', { onclick: () => showChangePin(false) }, 'เปลี่ยน PIN'),
       h('button', { onclick: async () => {
@@ -780,6 +781,39 @@
           }) }, f.enabled ? 'เปิดอยู่' : 'ปิดอยู่')))),
         error);
     } catch (err) { body.replaceChildren(retryBox(err.message, showFeatures)); }
+  }
+
+  /* ---------- อัปเดต Apps Script อัตโนมัติ (เฉพาะผู้ดูแลระบบ) ---------- */
+
+  async function showScriptUpdate() {
+    const body = h('div', {}, skeleton(4));
+    openDialogWith({ back: 'กลับ', onBack: showAccount }, 'อัปเดต Apps Script', body);
+    try {
+      const st = await call('scriptStatus');
+      const error = h('p', { className: 'error', role: 'alert' });
+      if (!st.configured) {
+        body.replaceChildren(
+          h('p', {}, 'ยังไม่ได้ตั้งค่าบัญชี Google สำหรับอัปเดตอัตโนมัติ ระบบจึงยังไม่แตะ Apps Script เลย (ยังวางโค้ดด้วยมือได้เหมือนเดิม)'),
+          h('p', { className: 'hint' }, 'ตั้งค่าใน Cloudflare (Settings > Variables and Secrets) ตามขั้นตอนใน README ที่ยังขาด:'),
+          h('ul', {}, st.missing.map((k) => h('li', {}, h('code', {}, k)))));
+        return;
+      }
+      const d = st.deployed;
+      const state2 = st.error ? st.error : d && d.upToDate ? 'เป็นรุ่นล่าสุดแล้ว' : 'มีรุ่นใหม่ที่ยังไม่ได้อัปเดต';
+      const result = h('p', { role: 'status' });
+      body.replaceChildren(
+        h('p', {}, h('b', {}, state2)),
+        h('p', { className: 'hint' }, `รุ่นสคริปต์ที่ใช้อยู่: ${st.running || '-'} · รุ่นล่าสุดของระบบ: ${st.latest.adapter}${d && d.version ? ' · เวอร์ชัน deployment: ' + d.version : ''}`),
+        h('p', { className: 'hint' }, 'ระบบตรวจและอัปเดตให้เองทุกประมาณ 30 นาที ปุ่มนี้ใช้เมื่ออยากให้ทำทันที ถ้าสคริปต์ใหม่ใช้ไม่ได้ ระบบย้อนกลับเวอร์ชันเดิมให้เอง'),
+        h('button', { className: 'primary', onclick: (e) => busy(e.currentTarget, error, async () => {
+          const r = await call('syncScript');
+          result.textContent = r.status === 'updated' ? `อัปเดตแล้ว (เวอร์ชัน ${r.from} เป็น ${r.to})`
+            : r.status === 'current' ? 'เป็นรุ่นล่าสุดอยู่แล้ว ไม่ต้องทำอะไร'
+            : r.status === 'rolled-back' ? 'สคริปต์ใหม่ใช้ไม่ได้ จึงย้อนกลับเป็นเวอร์ชันเดิมแล้ว: ' + (r.message || '')
+            : r.message || 'ทำไม่สำเร็จ';
+        }) }, 'อัปเดตตอนนี้'),
+        result, error);
+    } catch (err) { body.replaceChildren(retryBox(err.message, showScriptUpdate)); }
   }
 
   /* ---------- กุญแจ API สำหรับโปรแกรมหรืออุปกรณ์ภายนอก (เฉพาะผู้ดูแลระบบ) ---------- */
