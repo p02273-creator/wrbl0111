@@ -18,7 +18,8 @@
   "flows/delivery-and-retry": "2b01b3068282e3ba",
   "flows/schema-updates": "5497a098eab32406",
   "flows/request-log": "1eb99ef72d297ca9",
-  "flows/scan-and-sell": "43d8ebdcca6014e0",
+  "flows/scan-and-sell": "05a15cef31ded8f5",
   "flows/script-auto-update": "0fedb1124175795b",
-  "flows/payment-and-shift": "b6bffcf300c69858"
+  "flows/payment-and-shift": "b6bffcf300c69858",
+  "flows/pos-screen": "87280114001f4477"
 }

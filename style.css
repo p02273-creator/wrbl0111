@@ -166,6 +166,15 @@ nav button { position: relative; }
 .cat .track { display: block; height: 10px; border-radius: 5px; background: var(--field); overflow: hidden; }
 .cat .track > span { display: block; height: 100%; }
 
+/* POS */
+.cam > summary { cursor: pointer; min-height: 48px; display: flex; align-items: center; font-weight: 600; color: var(--link); }
+.quick { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.quick button { flex: 1 1 28%; min-height: 48px; }
+.cashbox { display: grid; gap: 8px; }
+.change { min-height: 1.6em; font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.pos-cart { display: grid; gap: 12px; }
+.pair { display: flex; gap: 8px; } .pair > * { flex: 1; }
+
 @media print {
   body:has(dialog[open]) header, body:has(dialog[open]) main, body:has(dialog[open]) nav { display: none !important; }
   dialog { position: static; width: 100%; max-height: none; overflow: visible; }

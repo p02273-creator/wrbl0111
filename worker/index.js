@@ -714,7 +714,7 @@ function requireOpenDay(db, box = 'shop') {
 function publicTxn(t) {
   return {
     uid: t.uid, no: t.no, date: t.date, time: t.time, label: t.label, memberId: t.memberId, name: t.name, amount: t.amount,
-    note: t.note, by: t.by, cash: t.cash, box: t.box, voids: t.voids, voidedBy: t.voidedBy
+    note: t.note, by: t.by, cash: t.cash, box: t.box, voids: t.voids, voidedBy: t.voidedBy, payment: t.payment || '', base: t.base
   };
 }
 
