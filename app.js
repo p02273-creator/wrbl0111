@@ -791,11 +791,26 @@
     try {
       const st = await call('scriptStatus');
       const error = h('p', { className: 'error', role: 'alert' });
-      if (!st.configured) {
+      const redirect = location.origin + '/oauth/google/callback';
+      if (st.needsClient) {
         body.replaceChildren(
-          h('p', {}, 'ยังไม่ได้ตั้งค่าบัญชี Google สำหรับอัปเดตอัตโนมัติ ระบบจึงยังไม่แตะ Apps Script เลย (ยังวางโค้ดด้วยมือได้เหมือนเดิม)'),
-          h('p', { className: 'hint' }, 'ตั้งค่าใน Cloudflare (Settings > Variables and Secrets) ตามขั้นตอนใน README ที่ยังขาด:'),
-          h('ul', {}, st.missing.map((k) => h('li', {}, h('code', {}, k)))));
+          h('p', {}, 'ยังไม่ได้ตั้งค่าอัปเดตอัตโนมัติ ระบบจึงไม่แตะ Apps Script เลย (ยังวางโค้ดด้วยมือได้เหมือนเดิม)'),
+          h('p', { className: 'hint' }, 'ขั้นแรก ทำในเบราว์เซอร์ ไม่ต้องใช้คอมพิวเตอร์พิเศษ ตามขั้นตอนใน README: สร้าง OAuth client ชนิด Web application ที่ Google Cloud ใส่ที่อยู่ด้านล่างเป็น Authorized redirect URI แล้วเพิ่มสองค่าใน Cloudflare (Settings > Variables and Secrets):'),
+          h('ul', {}, ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'].map((k) => h('li', {}, h('code', {}, k)))),
+          h('p', {}, h('code', {}, redirect)));
+        return;
+      }
+      if (!st.connected) {
+        const script = h('input', { type: 'text', placeholder: 'Script ID (Apps Script > Project Settings > IDs)', autocomplete: 'off', 'aria-label': 'Script ID' });
+        body.replaceChildren(
+          h('p', {}, 'ขั้นต่อไป: เชื่อมบัญชี Google ที่เป็นเจ้าของ Apps Script กดปุ่ม แล้วกดอนุญาตที่หน้า Google เสร็จแล้วระบบพากลับมาเอง'),
+          h('label', {}, 'Script ID', script),
+          h('p', { className: 'hint' }, 'ที่อยู่ที่ต้องใส่เป็น Authorized redirect URI: ' + redirect),
+          h('button', { className: 'primary', onclick: (e) => busy(e.currentTarget, error, async () => {
+            const r = await call('googleConnect', { scriptId: script.value, origin: location.origin });
+            location.href = r.url;
+          }) }, 'เชื่อมบัญชี Google'),
+          error);
         return;
       }
       const d = st.deployed;
@@ -803,7 +818,7 @@
       const result = h('p', { role: 'status' });
       body.replaceChildren(
         h('p', {}, h('b', {}, state2)),
-        h('p', { className: 'hint' }, `รุ่นสคริปต์ที่ใช้อยู่: ${st.running || '-'} · รุ่นล่าสุดของระบบ: ${st.latest.adapter}${d && d.version ? ' · เวอร์ชัน deployment: ' + d.version : ''}`),
+        h('p', { className: 'hint' }, `รุ่นสคริปต์ที่ใช้อยู่: ${st.running || '-'} · รุ่นล่าสุดของระบบ: ${st.latest.adapter}${d && d.version ? ' · เวอร์ชัน deployment: ' + d.version : ''}${st.connectedBy ? ' · เชื่อมโดย ' + st.connectedBy : ''}`),
         h('p', { className: 'hint' }, 'ระบบตรวจและอัปเดตให้เองทุกประมาณ 30 นาที ปุ่มนี้ใช้เมื่ออยากให้ทำทันที ถ้าสคริปต์ใหม่ใช้ไม่ได้ ระบบย้อนกลับเวอร์ชันเดิมให้เอง'),
         h('button', { className: 'primary', onclick: (e) => busy(e.currentTarget, error, async () => {
           const r = await call('syncScript');
@@ -812,6 +827,12 @@
             : r.status === 'rolled-back' ? 'สคริปต์ใหม่ใช้ไม่ได้ จึงย้อนกลับเป็นเวอร์ชันเดิมแล้ว: ' + (r.message || '')
             : r.message || 'ทำไม่สำเร็จ';
         }) }, 'อัปเดตตอนนี้'),
+        h('button', { type: 'button', onclick: (e) => busy(e.currentTarget, error, async () => {
+          if (!confirm('ยกเลิกการเชื่อมบัญชี Google? ระบบจะหยุดอัปเดตอัตโนมัติจนกว่าจะเชื่อมใหม่')) return;
+          await call('googleDisconnect');
+          toast('ยกเลิกการเชื่อมแล้ว');
+          showScriptUpdate();
+        }) }, 'ยกเลิกการเชื่อมบัญชี Google'),
         result, error);
     } catch (err) { body.replaceChildren(retryBox(err.message, showScriptUpdate)); }
   }
