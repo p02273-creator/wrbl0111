@@ -68,7 +68,7 @@ export async function deployedStatus(env, fetchFn = globalThis.fetch) {
  * อัปเดตโค้ดและชี้ deployment ไปเวอร์ชันใหม่ verify() คืนเลขรุ่น (ADAPTER) ที่สคริปต์ที่ใช้อยู่ตอบมา
  * คืน { status: 'current' | 'updated' | 'rolled-back', ... } หรือโยน GoogleError
  */
-export async function updateScript(env, { fetchFn = globalThis.fetch, verify, force = false, wait = (ms) => new Promise((r) => setTimeout(r, ms)), tries = 4 } = {}) {
+export async function updateScript(env, { fetchFn = globalThis.fetch, verify, force = false, wait = (ms) => new Promise((r) => setTimeout(r, ms)), tries = 7 } = {}) {
   const token = await accessToken(env, fetchFn);
   const dep = await api(fetchFn, token, 'GET', deploymentPath(env), 'อ่าน deployment');
   const config = dep.deploymentConfig || {};
@@ -92,7 +92,7 @@ export async function updateScript(env, { fetchFn = globalThis.fetch, verify, fo
   let seen = null, failure = '';
   for (let i = 0; i < tries; i++) {
     try { seen = Number(await verify()); failure = ''; if (seen === SCRIPT_ADAPTER) break; } catch (err) { failure = (err && err.message) || 'ตรวจไม่ได้'; }
-    if (i < tries - 1) await wait(2000);
+    if (i < tries - 1) await wait(4000);
   }
   if (seen === SCRIPT_ADAPTER) return { status: 'updated', from: previous.version, to: version.versionNumber, adapter: seen };
   await point(previous.version, previous.description);
