@@ -166,6 +166,10 @@ nav button { position: relative; }
 .cat .track { display: block; height: 10px; border-radius: 5px; background: var(--field); overflow: hidden; }
 .cat .track > span { display: block; height: 100%; }
 
+/* นับเงินตามชนิด และใบสรุปบัญชี */
+.denoms { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
+.statement { display: grid; gap: 8px; }
+
 /* POS */
 .cam > summary { cursor: pointer; min-height: 48px; display: flex; align-items: center; font-weight: 600; color: var(--link); }
 .quick { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }

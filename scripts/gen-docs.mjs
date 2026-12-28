@@ -23,6 +23,7 @@ const CUSTOM_RULES = {
   changePin: '`self.pin`, or any user who must still set a first PIN',
   addTxn: '`txn.<type>` for the transaction type chosen (e.g. `txn.deposit`)',
   memberHistory: '`members.history`, or the member\'s own history with `self.history`',
+  memberStatement: '`members.history`, or the member\'s own statement with `self.history`',
   inventory: 'any `shop.*` permission'
 };
 
