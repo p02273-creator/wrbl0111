@@ -679,7 +679,7 @@ Admin tab, *ฐานข้อมูลหลัก (SQLite)*. A Cloudflare **Du
 flowchart TD
   A["Before the move:<br/>the object forwards everything<br/>to Apps Script and the Sheet"] --> B["Admin taps Move to SQLite"]
   B --> C["Pause writes for a few seconds<br/>and copy every sheet, user, group,<br/>key and switch into SQLite"]
-  C --> D{"Row counts equal and<br/>request-log signatures valid?"}
+  C --> D{"Row counts equal and the Sheet itself<br/>says the request log is intact?"}
   D -- "no" --> X["Cancel, nothing changes,<br/>Sheet stays the main database"]
   D -- "yes" --> E["SQLite is the main database"]
   E --> F["Every read and write is answered<br/>by SQLite (works if Google is down)"]
@@ -695,7 +695,7 @@ flowchart TD
 <!-- /diagram -->
 <!-- /diagram -->
 
-Rules: the copy goes one way (SQLite to Sheet); edits made by hand in the Sheet are not read back and can be overwritten, and a hand edit of the request-log tab breaks the move (the check refuses it). The queue keeps its order, so
+Rules: the copy goes one way (SQLite to Sheet); edits made by hand in the Sheet are not read back and can be overwritten, and a hand edit of the request-log tab breaks the move: the Sheet's own check (the one behind *Activity log*) must pass, and the refusal names the first bad row. If the Sheet says the log is intact but SQLite recomputes different signatures, the old part is accepted as checked and only new entries are verified from the move onwards. The queue keeps its order, so
 the chained request-log signatures come out identical in both places. If the Sheet refuses an item, the queue stops, the screen shows the error, and an admin can retry, or skip that item and then run *verify*.
 Counts per sheet can be compared with *Check against Google Sheets*. Sessions, PINs and permissions carry over because users and keys are copied with the data and `API_SECRET` is unchanged.
 
