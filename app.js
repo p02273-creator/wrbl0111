@@ -222,6 +222,7 @@
   }
 
   function render() {
+    if (!(tab === 'shop' && shopMode === 'scan')) stopScan();
     if (!isStaff()) return renderMember();
     const tabs = visibleTabs();
     if (!tabs.some(([key]) => key === tab) && tabs.length) tab = tabs[0][0];
@@ -682,7 +683,7 @@
       (can('self.pin') || state.user.mustChange) && h('button', { onclick: () => showChangePin(false) }, 'เปลี่ยน PIN'),
       h('button', { onclick: async () => {
         call('logout').catch(() => {});
-        saveToken(''); state = null; draft = emptyDraft(); tab = 'record'; nagged = false; cart = []; shop = null; cartMember = '';
+        stopScan(); saveToken(''); state = null; draft = emptyDraft(); tab = 'record'; nagged = false; cart = []; shop = null; cartMember = '';
         $('dialog').close();
         showLogin();
       } }, 'ออกจากระบบ'));
@@ -960,10 +961,10 @@
   const shopChanged = () => { shop = null; render(); };
 
   function shopView() {
-    const modes = [['sell', 'ขาย', can('shop.sell')], ['stock', 'สต็อก', true], ['products', 'สินค้า', true]].filter((m) => m[2]);
+    const modes = [['sell', 'ขาย', can('shop.sell')], ['scan', 'สแกน', can('shop.sell')], ['stock', 'สต็อก', true], ['products', 'สินค้า', true]].filter((m) => m[2]);
     if (!modes.some((m) => m[0] === shopMode)) shopMode = modes[0][0];
     const body = h('div', {}, skeleton(5));
-    const draw = () => body.replaceChildren(...{ sell: sellPanel, stock: stockPanel, products: productsPanel }[shopMode]());
+    const draw = () => body.replaceChildren(...{ sell: sellPanel, scan: scanPanel, stock: stockPanel, products: productsPanel }[shopMode]());
     if (shop) draw();
     else loadShop().then(draw).catch((err) => body.replaceChildren(retryBox(err.message, shopChanged)));
     return [h('div', { className: 'seg', role: 'group', 'aria-label': 'เมนูร้านค้า' }, modes.map(([key, label]) => h('button', {
@@ -971,40 +972,142 @@
     }, label))), body];
   }
 
-  function sellPanel() {
-    const bySku = new Map(shop.products.map((p) => [p.sku, p]));
-    const inCart = (sku) => (cart.find((l) => l.sku === sku) || { qty: 0 }).qty;
+  // ตะกร้าและปุ่มขาย ใช้ร่วมกันทั้งหน้าแตะเลือกสินค้าและหน้าสแกน redraw คือวิธีวาดตะกร้าใหม่หลังเปลี่ยนจำนวน
+  function cartView(bySku, redraw) {
     const lines = cart.filter((l) => bySku.has(l.sku));
     const total = lines.reduce((n, l) => n + priceOf(bySku.get(l.sku)) * l.qty, 0);
-    const redraw = () => { render(); };
-    const bump = (sku, by) => {
-      const line = cart.find((l) => l.sku === sku);
-      if (line) line.qty += by; else cart.push({ sku, qty: by });
-      cart = cart.filter((l) => l.qty > 0);
-      redraw();
-    };
-    const sellable = shop.products.filter((p) => p.active);
     const members = shop.members || [];
     const who = h('select', { id: 'cart-member', onchange: () => { cartMember = who.value; } }, h('option', { value: '' }, 'ไม่ระบุสมาชิก'),
       members.map((m) => h('option', { value: m.id }, `${m.name} ${m.room}`)));
     who.value = cartMember;
+    if (!lines.length) return [];
+    return [h('section', {}, h('h2', {}, 'ตะกร้า'),
+      h('ul', { className: 'list' }, lines.map((l) => {
+        const p = bySku.get(l.sku);
+        return h('li', { className: 'row' }, h('span', {}, h('b', {}, p.name), h('small', {}, `${baht(priceOf(p))} × ${l.qty}`)),
+          h('span', { className: 'qty' }, h('button', { type: 'button', 'aria-label': 'ลด', onclick: () => { addToCart(l.sku, -1); redraw(); } }, '−'), h('b', {}, String(l.qty)),
+            h('button', { type: 'button', 'aria-label': 'เพิ่ม', disabled: p.stock - l.qty <= 0, onclick: () => { addToCart(l.sku, 1); redraw(); } }, '+')));
+      })),
+      h('p', { className: 'big' }, baht(total)),
+      members.length > 0 && field('สมาชิก (ไม่ใส่ก็ได้)', who),
+      h('button', { className: 'primary', onclick: () => confirmSale(lines, bySku, total) }, 'ดูสรุปก่อนขาย'),
+      h('button', { className: 'link danger', onclick: () => { cart = []; redraw(); } }, 'ล้างตะกร้า'))];
+  }
+
+  function addToCart(sku, by) {
+    const line = cart.find((l) => l.sku === sku);
+    if (line) line.qty += by; else cart.push({ sku, qty: by });
+    cart = cart.filter((l) => l.qty > 0);
+  }
+
+  const inCart = (sku) => (cart.find((l) => l.sku === sku) || { qty: 0 }).qty;
+
+  function sellPanel() {
+    const bySku = new Map(shop.products.map((p) => [p.sku, p]));
+    const sellable = shop.products.filter((p) => p.active);
     return [
       sellable.length ? h('div', { className: 'tiles' }, sellable.map((p) => h('button', {
-        type: 'button', className: 'tile', disabled: p.stock - inCart(p.sku) <= 0, onclick: () => bump(p.sku, 1)
+        type: 'button', className: 'tile', disabled: p.stock - inCart(p.sku) <= 0, onclick: () => { addToCart(p.sku, 1); render(); }
       }, h('b', {}, p.name), h('span', {}, baht(priceOf(p))), h('small', {}, p.stock - inCart(p.sku) <= 0 ? 'หมด' : `เหลือ ${p.stock - inCart(p.sku)}`))))
         : emptyState('ยังไม่มีสินค้าที่ขายได้ เพิ่มสินค้าที่เมนู "สินค้า"'),
-      lines.length ? h('section', {}, h('h2', {}, 'ตะกร้า'),
-        h('ul', { className: 'list' }, lines.map((l) => {
-          const p = bySku.get(l.sku);
-          return h('li', { className: 'row' }, h('span', {}, h('b', {}, p.name), h('small', {}, `${baht(priceOf(p))} × ${l.qty}`)),
-            h('span', { className: 'qty' }, h('button', { type: 'button', 'aria-label': 'ลด', onclick: () => bump(l.sku, -1) }, '−'), h('b', {}, String(l.qty)),
-              h('button', { type: 'button', 'aria-label': 'เพิ่ม', disabled: p.stock - l.qty <= 0, onclick: () => bump(l.sku, 1) }, '+')));
-        })),
-        h('p', { className: 'big' }, baht(total)),
-        members.length > 0 && field('สมาชิก (ไม่ใส่ก็ได้)', who),
-        h('button', { className: 'primary', onclick: () => confirmSale(lines, bySku, total) }, 'ดูสรุปก่อนขาย'),
-        h('button', { className: 'link danger', onclick: () => { cart = []; redraw(); } }, 'ล้างตะกร้า')) : null
+      ...cartView(bySku, render)
     ];
+  }
+
+  /* ---------- สแกนบาร์โค้ดด้วยกล้อง ---------- */
+
+  // กล่องกล้องสร้างครั้งเดียวแล้วใช้ต่อ เพราะวาดหน้าใหม่ทุกครั้งที่ขายเสร็จ ถ้าสร้างใหม่กล้องจะดับต้องกดเปิดซ้ำ
+  let scanUI = null; // { box, video, view, status, button, torch, input, handle, ctx }
+
+  function setScanStatus(text, kind = '') {
+    if (!scanUI) return;
+    scanUI.status.textContent = text;
+    scanUI.status.className = 'scan-status ' + kind;
+  }
+
+  function stopScan() {
+    if (!scanUI || !scanUI.handle) return;
+    try { scanUI.handle.stop(); } catch { /* ปิดอยู่แล้ว */ }
+    scanUI.handle = null;
+    scanUI.view.hidden = true;
+    scanUI.torch.hidden = true;
+    scanUI.button.textContent = 'เปิดกล้อง';
+  }
+
+  // รับรหัสจากกล้อง หรือจากเครื่องสแกนแบบต่อ USB/บลูทูธ (ทำงานเหมือนคีย์บอร์ด) หรือที่พิมพ์เอง
+  function scanned(raw) {
+    const code = String(raw || '').trim();
+    const ctx = scanUI && scanUI.ctx;
+    if (!code || !ctx) return;
+    const p = ctx.byCode.get(code);
+    const fail = (text) => { setScanStatus(text, 'error'); WRBLScan.beep(false); };
+    if (!p) return fail(`ไม่พบสินค้าที่มีบาร์โค้ด ${code}`);
+    if (!p.active) return fail(`${p.name} ปิดการขายแล้ว`);
+    if (p.stock - inCart(p.sku) <= 0) return fail(`${p.name} หมดสต็อกแล้ว`);
+    addToCart(p.sku, 1);
+    setScanStatus(`เพิ่ม ${p.name} แล้ว (ในตะกร้า ${inCart(p.sku)})`, 'ok');
+    WRBLScan.beep(true);
+    ctx.draw();
+  }
+
+  async function toggleCamera() {
+    if (scanUI.handle) { stopScan(); setScanStatus('ปิดกล้องแล้ว'); return; }
+    scanUI.button.disabled = true;
+    setScanStatus('กำลังเปิดกล้อง...');
+    try {
+      scanUI.view.hidden = false;
+      scanUI.handle = await WRBLScan.start(scanUI.video, scanned, { onError: () => {} });
+      scanUI.button.textContent = 'ปิดกล้อง';
+      scanUI.torch.hidden = !scanUI.handle.hasTorch;
+      setScanStatus('ถือโทรศัพท์ให้บาร์โค้ดอยู่ในกรอบ');
+      WRBLScan.beep(true);
+    } catch (err) {
+      scanUI.view.hidden = true;
+      setScanStatus(err.message, 'error');
+    } finally { scanUI.button.disabled = false; }
+  }
+
+  function buildScanUI() {
+    const video = h('video', { className: 'scan-video', playsInline: true, muted: true, 'aria-label': 'ภาพจากกล้อง' });
+    const view = h('div', { className: 'scan-view', hidden: true }, video, h('div', { className: 'scan-frame', 'aria-hidden': 'true' }));
+    const status = h('p', { className: 'scan-status', 'aria-live': 'polite' }, 'กดเปิดกล้อง แล้วถือโทรศัพท์ให้บาร์โค้ดอยู่ในกรอบ');
+    const button = h('button', { type: 'button', className: 'primary', onclick: () => toggleCamera() }, 'เปิดกล้อง');
+    let lit = false;
+    const torch = h('button', { type: 'button', hidden: true, onclick: async () => { lit = !lit; try { await scanUI.handle.setTorch(lit); torch.textContent = lit ? 'ปิดไฟฉาย' : 'เปิดไฟฉาย'; } catch { lit = !lit; } } }, 'เปิดไฟฉาย');
+    const input = h('input', { id: 'scan-manual', inputMode: 'numeric', autocomplete: 'off', placeholder: 'พิมพ์หรือยิงบาร์โค้ดที่นี่', enterKeyHint: 'done',
+      onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); scanned(input.value); input.value = ''; } } });
+    const manual = h('div', { className: 'scan-manual' }, field('บาร์โค้ด (เครื่องสแกนต่อ USB ใช้ช่องนี้ได้เลย)', input),
+      h('button', { type: 'button', onclick: () => { scanned(input.value); input.value = ''; input.focus(); } }, 'เพิ่มสินค้า'));
+    const box = h('section', { className: 'scan-box' }, h('h2', {}, 'สแกนบาร์โค้ด'), view, status, h('div', { className: 'pair' }, button, torch), manual);
+    return { box, video, view, status, button, torch, input, handle: null, ctx: null };
+  }
+
+  function scanPanel() {
+    scanUI = scanUI || buildScanUI();
+    const bySku = new Map(shop.products.map((p) => [p.sku, p]));
+    // สแกนด้วยบาร์โค้ด หรือรหัสสินค้า (sku) ก็ได้
+    const byCode = new Map(shop.products.map((p) => [p.sku, p]));
+    for (const p of shop.products) if (p.barcode) byCode.set(p.barcode, p);
+    const cartBox = h('div');
+    const draw = () => cartBox.replaceChildren(...cartView(bySku, draw));
+    scanUI.ctx = { byCode, draw };
+    draw();
+    const withBarcode = shop.products.filter((p) => p.barcode).length;
+    return [scanUI.box, cartBox,
+      withBarcode === 0 && h('p', { className: 'hint' }, 'ยังไม่มีสินค้าที่ตั้งบาร์โค้ด ตั้งได้ที่เมนู "สินค้า" (ช่องบาร์โค้ด หรือกดสแกนเพื่อกรอก) หรือสแกนรหัสสินค้า (sku) ก็ได้')];
+  }
+
+  // สแกนครั้งเดียวในกล่องข้อความ ใช้กรอกบาร์โค้ดตอนตั้งสินค้า
+  function showScanDialog(onCode, onCancel) {
+    const video = h('video', { className: 'scan-video', playsInline: true, muted: true });
+    const status = h('p', { className: 'scan-status', 'aria-live': 'polite' }, 'กำลังเปิดกล้อง...');
+    let handle = null, closed = false;
+    const stop = () => { closed = true; if (handle) { try { handle.stop(); } catch { /* ปิดอยู่แล้ว */ } handle = null; } };
+    openDialogWith({ back: 'ยกเลิก', onBack: () => { stop(); if (onCancel) onCancel(); else $('dialog').close(); } }, 'สแกนบาร์โค้ด', h('div', { className: 'scan-view' }, video, h('div', { className: 'scan-frame', 'aria-hidden': 'true' })), status);
+    $('dialog').addEventListener('close', stop, { once: true });
+    WRBLScan.start(video, (code) => { WRBLScan.beep(true); stop(); $('dialog').close(); onCode(code); }).then((started) => {
+      if (closed) started.stop(); else { handle = started; status.textContent = 'ถือโทรศัพท์ให้บาร์โค้ดอยู่ในกรอบ'; }
+    }).catch((err) => { status.textContent = err.message; status.className = 'scan-status error'; });
   }
 
   function confirmSale(lines, bySku, total) {
@@ -1064,24 +1167,32 @@
     return [h('section', {}, h('h2', {}, `สินค้า ${shop.products.length} รายการ`),
       canEdit && h('button', { onclick: () => showProduct(null) }, '+ เพิ่มสินค้า'),
       shop.products.length ? h('ul', { className: 'list' }, shop.products.map((p) => h('li', {}, h(canEdit ? 'button' : 'div', canEdit ? { className: 'row', onclick: () => showProduct(p) } : { className: 'row' },
-        h('span', { className: p.active ? '' : 'void' }, h('b', {}, p.name), h('small', {}, p.sku + (p.active ? '' : ' · ปิดการขาย'))),
+        h('span', { className: p.active ? '' : 'void' }, h('b', {}, p.name), h('small', {}, p.sku + (p.barcode ? ` · บาร์โค้ด ${p.barcode}` : '') + (p.active ? '' : ' · ปิดการขาย'))),
         h('span', {}, h('b', {}, baht(priceOf(p))), h('small', {}, p.unit))))))
         : emptyState('ยังไม่มีสินค้า', canEdit && 'เพิ่มสินค้าชิ้นแรก', () => showProduct(null)))];
   }
 
-  function showProduct(p) {
-    const sku = h('input', { id: 'product-sku', maxLength: 32, autocomplete: 'off', value: p ? p.sku : '', disabled: Boolean(p), placeholder: 'เช่น PEN01' });
-    const name = h('input', { id: 'product-name', maxLength: 60, autocomplete: 'off', value: p ? p.name : '', placeholder: 'เช่น ปากกาลูกลื่น' });
-    const price = h('input', { id: 'product-price', inputMode: 'decimal', autocomplete: 'off', value: p ? String(p.price) : '', placeholder: '0' });
-    const unit = h('input', { id: 'product-unit', maxLength: 10, autocomplete: 'off', value: p ? p.unit : 'ชิ้น' });
-    const reorder = h('input', { id: 'product-reorder', inputMode: 'numeric', autocomplete: 'off', value: p ? String(p.reorder || 0) : '0', placeholder: '0' });
+  // draftProduct คือค่าที่พิมพ์ไว้ก่อนไปสแกน (กล่องสแกนใช้กล่องข้อความเดียวกัน จึงต้องวาดฟอร์มใหม่หลังสแกนเสร็จ)
+  function showProduct(p, draftProduct = null) {
+    const pick = (key, fallback) => (draftProduct ? draftProduct[key] : fallback);
+    const sku = h('input', { id: 'product-sku', maxLength: 32, autocomplete: 'off', value: pick('sku', p ? p.sku : ''), disabled: Boolean(p), placeholder: 'เช่น PEN01' });
+    const name = h('input', { id: 'product-name', maxLength: 60, autocomplete: 'off', value: pick('name', p ? p.name : ''), placeholder: 'เช่น ปากกาลูกลื่น' });
+    const price = h('input', { id: 'product-price', inputMode: 'decimal', autocomplete: 'off', value: pick('price', p ? String(p.price) : ''), placeholder: '0' });
+    const unit = h('input', { id: 'product-unit', maxLength: 10, autocomplete: 'off', value: pick('unit', p ? p.unit : 'ชิ้น') });
+    const barcode = h('input', { id: 'product-barcode', inputMode: 'numeric', autocomplete: 'off', maxLength: 40, value: (draftProduct ? draftProduct.barcode : p ? p.barcode : '') || '', placeholder: 'ไม่ใส่ก็ได้' });
+    const reorder = h('input', { id: 'product-reorder', inputMode: 'numeric', autocomplete: 'off', value: pick('reorder', p ? String(p.reorder || 0) : '0'), placeholder: '0' });
+    const typed = (code) => ({ sku: sku.value, name: name.value, price: price.value, unit: unit.value, reorder: reorder.value, barcode: code });
+    const scanFill = h('button', { type: 'button', onclick: () => showScanDialog((code) => showProduct(p, typed(code)), () => showProduct(p, typed(barcode.value))) }, 'สแกนเพื่อกรอกบาร์โค้ด');
     const active = h('select', { id: 'product-active' }, h('option', { value: 'on' }, 'ขายอยู่'), h('option', { value: 'off' }, 'ปิดการขาย'));
     active.value = !p || p.active ? 'on' : 'off';
     openDialogWith({ back: 'กลับ' }, p ? p.name : 'เพิ่มสินค้า',
-      form([field('รหัสสินค้า', sku), field('ชื่อสินค้า', name), field('ราคา (บาท)', price), field('หน่วย', unit), field('เตือนเมื่อเหลือไม่เกิน (0 = ไม่เตือน)', reorder), p && field('สถานะ', active)], 'บันทึก', async () => {
+      form([field('รหัสสินค้า', sku), field('ชื่อสินค้า', name), field('ราคา (บาท)', price), field('หน่วย', unit), field('บาร์โค้ด (สำหรับสแกนตอนขาย)', barcode), scanFill, field('เตือนเมื่อเหลือไม่เกิน (0 = ไม่เตือน)', reorder), p && field('สถานะ', active)], 'บันทึก', async () => {
+        if (barcode.value.trim() && !/^[A-Za-z0-9._-]{3,40}$/.test(barcode.value.trim())) throw new Error('บาร์โค้ดต้องเป็นตัวอักษรอังกฤษหรือตัวเลข 3-40 ตัว');
         if (!validAmount(price.value)) throw new Error('กรุณาใส่ราคาเป็นตัวเลข');
         if (!/^\d+$/.test(reorder.value.trim() || '0')) throw new Error('จำนวนที่เตือนต้องเป็นตัวเลขจำนวนเต็ม');
-        await call('saveProducts', { products: [{ sku: sku.value.trim(), name: name.value, price: cleanAmount(price.value), unit: unit.value, active: active.value === 'on', reorder: Number(reorder.value.trim() || '0') }] });
+        await call('saveProducts', { products: [{ sku: sku.value.trim(), name: name.value, price: cleanAmount(price.value), unit: unit.value, active: active.value === 'on', reorder: Number(reorder.value.trim() || '0'),
+          // ส่งบาร์โค้ดเมื่อมีการเปลี่ยนเท่านั้น ไม่เช่นนั้นการแก้ราคาธรรมดาจะติดเงื่อนไขรุ่นของ Apps Script
+          ...(barcode.value.trim() !== (p ? p.barcode || '' : '') ? { barcode: barcode.value.trim() } : {}) }] });
         $('dialog').close();
         toast('บันทึกสินค้าแล้ว');
         shopChanged();

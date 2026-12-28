@@ -1188,7 +1188,7 @@ async function runApi(request, url, env, entry) {
 /* ---------- สินค้าและสต็อก ---------- */
 
 const productsOf = (db) => ((db.extra || {}).products || { rows: [] }).rows.map(({ row, cells: c }) => ({
-  row, sku: String(c[0]), name: String(c[1]), price: satang(c[2]), unit: String(c[3] || ''), active: String(c[4]) !== 'ปิด', uid: String(c[7] || ''), reorder: Number(c[8]) || 0
+  row, sku: String(c[0]), name: String(c[1]), price: satang(c[2]), unit: String(c[3] || ''), active: String(c[4]) !== 'ปิด', uid: String(c[7] || ''), reorder: Number(c[8]) || 0, barcode: String(c[9] || '')
 })).filter((p) => p.sku);
 
 const listOf = (body, name, max = MAX_API_ITEMS) => {
@@ -1202,6 +1202,13 @@ const skuOf = (v, i) => atItem(i, () => {
   const sku = String(v ?? '').trim();
   if (!SKU.test(sku)) fail('รหัสสินค้า (sku) ต้องเป็นตัวอักษรอังกฤษหรือตัวเลข ไม่เกิน 32 ตัว');
   return sku;
+});
+
+// บาร์โค้ดของสินค้า (ไม่บังคับ) ตัวอักษรอังกฤษ ตัวเลข . _ - ยาว 3-40 ตัว ส่งค่าว่างเพื่อลบ
+const barcodeOf = (v, i) => atItem(i, () => {
+  const code = String(v ?? '').trim();
+  if (code && !/^[A-Za-z0-9._-]{3,40}$/.test(code)) fail('บาร์โค้ดต้องเป็นตัวอักษรอังกฤษหรือตัวเลข 3-40 ตัว');
+  return code;
 });
 
 const qtyOf = (v, i, { min = 1, max = 100000 } = {}) => atItem(i, () => {
@@ -1231,7 +1238,7 @@ async function apiInventory(body, { db, env, url }) {
   if (only && !products.length) apiFail(404, 'ไม่พบสินค้านี้');
   return {
     count: products.length,
-    products: products.map((p) => ({ sku: p.sku, name: p.name, price: bahtNumber(p.price), unit: p.unit, active: p.active, reorder: p.reorder, stock: levels[p.sku] || 0, low: p.reorder > 0 && (levels[p.sku] || 0) <= p.reorder }))
+    products: products.map((p) => ({ sku: p.sku, name: p.name, price: bahtNumber(p.price), unit: p.unit, active: p.active, reorder: p.reorder, barcode: p.barcode, stock: levels[p.sku] || 0, low: p.reorder > 0 && (levels[p.sku] || 0) <= p.reorder }))
   };
 }
 
@@ -1243,6 +1250,7 @@ function apiProducts(body, { db, ops, by, events }) {
   let created = 0, updated = 0, same = 0;
   const changes = [];
   const changed = [];
+  const changedNow = [];
   items.forEach((item, i) => {
     if (!item || typeof item !== 'object') apiFail(400, `รายการที่ ${i + 1}: ต้องเป็นออบเจ็กต์`);
     const sku = skuOf(item.sku, i);
@@ -1254,18 +1262,32 @@ function apiProducts(body, { db, ops, by, events }) {
     const unit = item.unit === undefined ? (old ? old.unit : 'ชิ้น') : (text(item.unit, 10) || 'ชิ้น');
     const active = typeof item.active === 'boolean' ? item.active : (old ? old.active : true);
     const reorder = item.reorder === undefined ? (old ? old.reorder : 0) : qtyOf(item.reorder, i, { min: 0 });
+    let barcode = old ? old.barcode : '';
+    if (item.barcode !== undefined) {
+      if (adapterVersion < 7) apiFail(503, `รายการที่ ${i + 1}: ต้องอัปเดต Apps Script เป็นรุ่น 7 ขึ้นไปก่อนจึงจะใช้บาร์โค้ดได้`);
+      barcode = barcodeOf(item.barcode, i);
+    }
+    // บาร์โค้ดต้องไม่ซ้ำกับสินค้าอื่น และไม่ตรงกับรหัสสินค้าของสินค้าอื่น ไม่เช่นนั้นสแกนแล้วไม่รู้ว่าเป็นชิ้นไหน
+    for (const other of have.values()) {
+      if (other.sku === sku) continue;
+      if (barcode && (other.barcode === barcode || other.sku === barcode)) apiFail(400, `รายการที่ ${i + 1}: บาร์โค้ด ${barcode} ซ้ำกับสินค้า ${other.sku}`);
+      if (!old && other.barcode === sku) apiFail(400, `รายการที่ ${i + 1}: รหัสสินค้า ${sku} ซ้ำกับบาร์โค้ดของสินค้า ${other.sku}`);
+    }
+    for (const done of changedNow) if (done.sku !== sku && barcode && done.barcode === barcode) apiFail(400, `รายการที่ ${i + 1}: บาร์โค้ด ${barcode} ซ้ำกับสินค้า ${done.sku} ในคำขอเดียวกัน`);
     if (!old) {
-      ops.push({ op: 'append', sheet: 'products', rows: [[sku, name, bahtNumber(price), unit, active ? 'ใช้งาน' : 'ปิด', at.date, at.date, crypto.randomUUID(), reorder]] });
+      ops.push({ op: 'append', sheet: 'products', rows: [[sku, name, bahtNumber(price), unit, active ? 'ใช้งาน' : 'ปิด', at.date, at.date, crypto.randomUUID(), reorder, barcode]] });
       created++;
-      changed.push({ sku, name, price: bahtNumber(price), unit, active, reorder });
+      changed.push({ sku, name, price: bahtNumber(price), unit, active, reorder, barcode });
+      changedNow.push({ sku, barcode });
       changes.push(`+${sku} ${baht(price)}`);
-    } else if (old.name === name && old.price === price && old.unit === unit && old.active === active && old.reorder === reorder) {
+    } else if (old.name === name && old.price === price && old.unit === unit && old.active === active && old.reorder === reorder && old.barcode === barcode) {
       same++;
     } else {
       ops.push({ op: 'update', sheet: 'products', where: [['รหัสสินค้า', '=', sku]],
-        values: { 'ชื่อสินค้า': name, 'ราคา': bahtNumber(price), 'หน่วย': unit, 'สถานะ': active ? 'ใช้งาน' : 'ปิด', 'แก้ไขล่าสุด': at.date, 'จุดสั่งซื้อ': reorder } });
+        values: { 'ชื่อสินค้า': name, 'ราคา': bahtNumber(price), 'หน่วย': unit, 'สถานะ': active ? 'ใช้งาน' : 'ปิด', 'แก้ไขล่าสุด': at.date, 'จุดสั่งซื้อ': reorder, ...(adapterVersion >= 7 ? { 'บาร์โค้ด': barcode } : {}) } });
       updated++;
-      changed.push({ sku, name, price: bahtNumber(price), unit, active, reorder });
+      changed.push({ sku, name, price: bahtNumber(price), unit, active, reorder, barcode });
+      changedNow.push({ sku, barcode });
       changes.push(old.price !== price ? `${sku} ${baht(old.price)} → ${baht(price)}` : old.active !== active ? `${sku} ${active ? 'เปิด' : 'ปิด'}` : `${sku} แก้ไข`);
     }
   });
@@ -1344,7 +1366,11 @@ async function apiSales(body, { db, ops, env, requestId, key, by, events }) {
     const lines = listOf(sale, 'lines', 30);
     let amount = 0;
     const cleaned = lines.map((line, j) => {
-      const sku = skuOf(line && line.sku, i);
+      // ระบุสินค้าด้วยรหัสสินค้า (sku) หรือบาร์โค้ด (barcode) อย่างใดอย่างหนึ่ง เครื่องสแกนหน้าร้านส่งบาร์โค้ดมาได้เลย
+      const given = line && line.sku === undefined && line.barcode !== undefined ? String(line.barcode).trim() : '';
+      const byCode = given ? [...products.values()].find((x) => x.barcode === given) : null;
+      if (given && !byCode) apiFail(400, `รายการที่ ${i + 1}: ไม่พบสินค้าที่มีบาร์โค้ด ${given}`);
+      const sku = byCode ? byCode.sku : skuOf(line && line.sku, i);
       const p = products.get(sku);
       if (!p) apiFail(400, `รายการที่ ${i + 1}: ไม่พบสินค้า ${sku}`);
       if (!p.active) apiFail(400, `รายการที่ ${i + 1}: สินค้า ${sku} ปิดการขายแล้ว`);

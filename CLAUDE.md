@@ -41,11 +41,13 @@ Keep diagrams readable: short labels, one idea per diagram, English text with Th
 
 ## Where things are
 
-- `index.html`, `app.js`, `style.css`: the website (plain JavaScript, no build step). Thai text.
+- `index.html`, `app.js`, `style.css`: the website (plain JavaScript, no build step). Thai text. `scanner.js`: camera barcode scanning (native `BarcodeDetector`, otherwise
+  the Apache-2.0 ZXing decoder in `vendor/`, loaded only when needed). The camera is allowed by `_headers` (`Permissions-Policy: camera=(self)`).
 - `worker/index.js`: all rules (logins, permissions, amounts, balances, stock, refunds, API, webhooks). `worker/schema.js`: the Sheet tabs and columns.
 - `apps-script/Code.gs`: generic reader/writer for the Google Sheet (pasted by the owner into Apps Script). Bump `ADAPTER` when it gains an ability, and keep the
   Worker working with older versions.
-- `test/`: tests. `docs/`: documentation. `scripts/`: documentation tools. `_headers`: browser security headers. `wrangler.jsonc`: Cloudflare config.
+- `test/`: tests. `docs/`: documentation. `scripts/`: documentation tools, and `scripts/scan-e2e.mjs`, an optional check of the scanner in a real Chromium with a fake camera
+  (`npm i --no-save playwright bwip-js pngjs`, then `node scripts/scan-e2e.mjs`; not part of `npm test`). Run it after changing `scanner.js` or the scan screens. `_headers`: browser security headers. `wrangler.jsonc`: Cloudflare config.
 
 ## Style
 
