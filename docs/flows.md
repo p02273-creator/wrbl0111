@@ -701,3 +701,52 @@ Rules: the copy goes one way (SQLite to Sheet); edits made by hand in the Sheet 
 the chained request-log signatures come out identical in both places. If the Sheet refuses an item, the queue stops, the screen shows the error, and an admin can retry, or skip that item and then run *verify*.
 Counts per sheet can be compared with *Check against Google Sheets*. Sessions, PINs and permissions carry over because users and keys are copied with the data and `API_SECRET` is unchanged.
 
+## 20. Clearing a requisition, daily summary, reorder list, cost, discounts, alerts, sign-out
+
+Every feature here has its own switch in the Admin tab (all on by default): `requisitionClearing`, `shareChart`, `dayReport`, `reorderList`, `profit`, `discounts`, `alerts`, `sessions`.
+
+<!-- diagram:requisition-clearing -->
+<!-- diagram:requisition-clearing -->
+![requisition clearing](img/flows-requisition-clearing.png)
+
+<details><summary>Diagram source (Mermaid; GitHub's website also draws it)</summary>
+
+```mermaid
+%% name: requisition-clearing
+flowchart TD
+  A["Approved requisition:<br/>cash is out of the shop box"] --> B["Requester spends it<br/>and brings receipt and change"]
+  B --> C["A different person with<br/>requisition.approve opens the request"]
+  C --> D["Enter what was really spent<br/>and what it was (receipt no.)"]
+  D --> E{"Spent more than<br/>the approved amount?"}
+  E -- "yes" --> X["Refuse: ask for a new<br/>requisition for the extra"]
+  E -- "no" --> F{"Any change left?"}
+  F -- "yes, and day is open" --> G["Money entry คืนเงินเบิก<br/>puts the change back in the shop box"]
+  F -- "no" --> H["No money entry"]
+  G --> I["Event เคลียร์เงิน saved<br/>(spent, returned, receipt note)"]
+  H --> I
+  I --> J["Reports and charts count only<br/>the amount really spent"]
+```
+
+</details>
+<!-- /diagram -->
+<!-- /diagram -->
+
+**Clearing (`requisitionClearing`).** The person who clears must not be the requester. Spent can be 0 up to the approved amount; a receipt or item note is required. Each approved request shows *not cleared* or *cleared* in its list.
+The two new columns of the requisition tab (`ใช้จริง`, `เงินคืน`) are filled by the clearing event.
+
+**Share chart (`shareChart`).** In the monthly report, each member's share of all shares as a percentage. Only people who may see the member list get it (it contains names).
+
+**Daily summary (`dayReport`, permission `report.view`).** Reports tab, *รายวัน*: sales (bills, cancelled, cash, transfer, by seller), other income and expense, requisitions and returned change, savings and shares movements, cash that should be in each box at the end of the day, and that day's closings. Printable for a teacher or committee.
+
+**Reorder list (`reorderList`).** Shop > Stock: products at or below their reorder point with a suggested quantity (enough to reach twice the reorder point), printable, with a rough budget when costs are set.
+
+**Cost and estimated profit (`profit`).** Products get a cost per unit (column `ต้นทุนต่อหน่วย`, set with permission `shop.products`; it is not sent through the external API). The monthly shop report shows an *estimate*: (current price minus current cost) times units sold, only for products with a cost, before discounts. It is not an accounting profit.
+
+**Discounts (`discounts`, permission `shop.discount`).** The POS cart can take a discount in baht, smaller than the total. The sale is stored for the amount after the discount (the note says how much was discounted); stock and unit prices are unchanged. The same `discount` field works in `POST /v1/sales` and is sent on the outgoing `sales` event.
+
+**Alerts (`alerts`).** When on, the connected apps can receive one-line messages: `alert.requisition`, `alert.refund` (a new request is waiting) and `alert.stock` (a product has just reached its reorder point; sent once per crossing). They are posted to the connection's address as `POST /v1/alerts` (outgoing only; there is no matching inbound route). Body: `{ "requestId": "...", "alerts": [{ "type": "...", "text": "..." , ...details }] }`, signed like every other outgoing message,
+so a chat bot or any notifier can forward `text`. Choose the alert kinds on the connection (Admin tab > connections).
+
+**Sessions (`sessions`).** Admin tab, *การเข้าใช้งาน*: each user's last sign-in time, a button to sign one person out, and one to sign everyone out (including yourself). Signed-out devices must enter the PIN again (the PIN is unchanged).
+Sessions carry an issue time; sign-out stores a cut-off time and every older session stops working. Sessions issued before this feature existed count as oldest.
+

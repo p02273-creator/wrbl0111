@@ -512,7 +512,7 @@ test('an old Apps Script keeps working: no UUID column and no log rows are sent 
   const loggedBefore = google.rows(LOG).length;
   const made = (await txn('deposit', '10', staff)).data;
   assert.equal(made.uid, '');
-  assert.equal(google.rows('รายการเงิน').at(-1).length, 14);
+  assert.deepEqual(google.rows('รายการเงิน').at(-1).slice(14), ['', '']); // ตัวเชื่อมเติมช่องว่างให้ครบความกว้างแผ่น แต่ไม่เขียนคอลัมน์ใหม่ (รหัสรายการและช่องทางชำระ) ให้สคริปต์รุ่นเก่า
   assert.equal(google.rows(LOG).length, loggedBefore);
   await ok('load', {}, staff);
   assert.equal(google.rows(LOG).length, loggedBefore);
@@ -1547,7 +1547,7 @@ const setFeature = (key, enabled, token) => api('setFeature', { key, enabled }, 
 test('only an admin can switch features, everything starts on, and the choice is stored and logged', async () => {
   const { admin, staff } = await start();
   const list = (await ok('listFeatures', {}, admin)).features;
-  assert.deepEqual(list.map((f) => [f.key, f.enabled]), [['savings', true], ['shares', true], ['shop', true], ['api', true], ['webhooks', true], ['requisition', true], ['export', true], ['statement', true], ['denominations', true], ['yearEnd', true], ['autoUpdate', true], ['memberLogin', true]]);
+  assert.deepEqual(list.map((f) => [f.key, f.enabled]), [['savings', true], ['shares', true], ['shop', true], ['api', true], ['webhooks', true], ['requisition', true], ['export', true], ['statement', true], ['denominations', true], ['yearEnd', true], ['requisitionClearing', true], ['shareChart', true], ['dayReport', true], ['reorderList', true], ['profit', true], ['discounts', true], ['alerts', true], ['sessions', true], ['autoUpdate', true], ['memberLogin', true]]);
   assert.ok(list.every((f) => f.label && f.description));
   assert.equal((await api('listFeatures', {}, staff)).ok, false);
   assert.equal((await setFeature('shop', false, staff)).ok, false);
@@ -1713,7 +1713,7 @@ test('only an admin manages connections, and the address and choices are checked
   assert.deepEqual(await ok('createHook', good, admin, id), { id: made.id, name: 'ปลายทาง', repeated: true });
   assert.equal((await api('createHook', good, admin)).ok, false);
   assert.ok(!JSON.stringify((await ok('listHooks', {}, admin))).includes(made.secret));
-  assert.deepEqual((await ok('listHooks', {}, admin)).events.map((e) => e.path), ['/v1/products', '/v1/stock', '/v1/sales', '/v1/sales/void']);
+  assert.deepEqual((await ok('listHooks', {}, admin)).events.map((e) => e.path), ['/v1/products', '/v1/stock', '/v1/sales', '/v1/sales/void', '/v1/alerts', '/v1/alerts', '/v1/alerts']);
   // เปลี่ยนความลับ: ได้ค่าใหม่ ค่าเก่าใช้ไม่ได้
   const rotated = await ok('updateHook', { id: made.id, rotateSecret: true }, admin);
   assert.match(rotated.secret, /^whsec_/);
@@ -2816,3 +2816,226 @@ test('the database object calls fetch the way Cloudflare requires, and SQLITE_DI
   } finally { delete env.DB; delete env.SQLITE_DISABLED; }
 });
 
+/* ---------- batch 2: เคลียร์เงินเบิก, สัดส่วนหุ้น, สรุปประจำวัน, สั่งซื้อ, ต้นทุน, ส่วนลด, แจ้งเตือน, การเข้าใช้งาน ---------- */
+
+test('clearing a requisition: a different person records what was really spent, the change goes back into the shop box, and the rules hold', async () => {
+  const { admin } = await start();
+  await ok('addTxn', { type: 'opening', amount: '1000' }, admin);
+  const asker = await userWith(admin, 'asker5', ['requisition.request']);
+  const boss = await userWith(admin, 'boss5', ['requisition.approve']);
+  const boss2 = await userWith(admin, 'boss6', ['requisition.approve']);
+  const req = await ok('requestRequisition', { amount: '300', purpose: 'ซื้อวัตถุดิบ' }, asker.token);
+  // ยังไม่อนุมัติ เคลียร์ไม่ได้
+  assert.match((await api('clearRequisition', { id: req.id, spent: '100', note: 'ใบเสร็จ 1' }, boss.token)).error, /อนุมัติและจ่ายเงินแล้ว/);
+  await ok('decideRequisition', { id: req.id, decision: 'approve' }, boss.token);
+  assert.equal((await ok('load', {}, admin)).cash.shop, 70000);
+  // ผู้ขอเคลียร์เองไม่ได้ ใช้จริงเกินที่เบิกไม่ได้ ต้องมีรายการที่ซื้อ
+  const both = await userWith(admin, 'both5', ['requisition.request', 'requisition.approve']);
+  const own = await ok('requestRequisition', { amount: '50', purpose: 'ของ both' }, both.token);
+  await ok('decideRequisition', { id: own.id, decision: 'approve' }, boss.token);
+  assert.match((await api('clearRequisition', { id: own.id, spent: '10', note: 'x' }, both.token)).error, /ไม่ใช่คนเดียวกับผู้ขอ/);
+  assert.match((await api('clearRequisition', { id: req.id, spent: '300.01', note: 'x' }, boss.token)).error, /มากกว่าที่เบิก/);
+  assert.equal((await api('clearRequisition', { id: req.id, spent: '100', note: '' }, boss.token)).ok, false);
+  assert.equal((await api('clearRequisition', { id: req.id, spent: '100', note: 'ใบเสร็จ' }, asker.token)).ok, false);
+  const done = await ok('clearRequisition', { id: req.id, spent: '240.50', note: 'ใบเสร็จ 8812' }, boss2.token);
+  assert.equal(done.label, 'คืนเงินเบิก');
+  assert.equal(done.cash, 5950);
+  assert.equal(done.request.spent, 24050);
+  assert.equal((await ok('load', {}, admin)).cash.shop, 70000 - 5000 + 5950);
+  const shown = (await ok('load', {}, asker.token)).requisitions.find((r) => r.id === req.id);
+  assert.deepEqual([shown.cleared, shown.spent, shown.returned, shown.clearedBy], [true, 24050, 5950, 'boss6']);
+  assert.match((await api('clearRequisition', { id: req.id, spent: '1', note: 'x' }, boss.token)).error, /เคลียร์แล้ว/);
+  // ใช้จริงเท่าที่เบิก: ไม่มีเงินทอน ไม่มีรายการเงินเพิ่ม
+  const exact = await ok('clearRequisition', { id: own.id, spent: '50', note: 'ครบ' }, boss2.token);
+  assert.equal(exact.request.returned, 0);
+  assert.equal(exact.cash, undefined);
+  // รายงานนับเฉพาะที่ใช้จริง: เบิก 300 คืน 59.50 และ เบิก 50 ใช้ครบ
+  const month = (await ok('load', {}, admin)).today.slice(0, 7);
+  const rep = await ok('report', { month }, admin);
+  assert.equal(rep.totals.find((t) => t.key === 'requisitionReturn').cash, 5950);
+  const chart = await ok('chartData', { range: 'today' }, admin);
+  assert.equal(chart.categories.find((c) => c.label === 'เบิกเงิน').expense, 30000 + 5000 - 5950);
+  // เงินวันที่ปิดยอดแล้วรับเงินทอนไม่ได้
+  const late = await ok('requestRequisition', { amount: '20', purpose: 'ค่าน้ำ' }, asker.token);
+  await ok('decideRequisition', { id: late.id, decision: 'approve' }, boss.token);
+  await ok('closeDay', { box: 'shop', counted: String((await ok('load', {}, admin)).cash.shop / 100) }, admin);
+  assert.match((await api('clearRequisition', { id: late.id, spent: '5', note: 'x' }, boss2.token)).error, /ปิดยอด/);
+  assert.equal((await ok('clearRequisition', { id: late.id, spent: '20', note: 'ครบ' }, boss2.token)).request.returned, 0);
+  await ok('setFeature', { key: 'requisitionClearing', enabled: false }, admin);
+  assert.equal((await api('clearRequisition', { id: req.id, spent: '1', note: 'x' }, boss.token)).ok, false);
+});
+
+test('share ownership percentages are in the report only with the switches on and the permission to see members', async () => {
+  const { admin, txn } = await start();
+  await ok('addMembers', { members: [{ name: 'สอง', room: 'ป.5/1' }, { name: 'สาม', room: 'ป.5/1' }] }, admin);
+  await ok('addTxn', { type: 'buyShare', amount: '300', memberId: 'M001' }, admin);
+  await ok('addTxn', { type: 'buyShare', amount: '100', memberId: 'M002' }, admin);
+  assert.ok(txn);
+  const month = (await ok('load', {}, admin)).today.slice(0, 7);
+  const rep = await ok('report', { month }, admin);
+  assert.equal(rep.holders.total, 40000);
+  assert.deepEqual(rep.holders.members.map((m) => [m.id, m.percent]), [['M001', 75], ['M002', 25]]);
+  const viewer = await userWith(admin, 'viewer5', ['report.view']);
+  assert.equal((await ok('report', { month }, viewer.token)).holders, null);
+  await ok('setFeature', { key: 'shareChart', enabled: false }, admin);
+  assert.equal((await ok('report', { month }, admin)).holders, null);
+});
+
+test('the day report adds up one day: sales by seller, cash and transfer, other money, closings, and refuses future days', async () => {
+  const { admin } = await shop();
+  await ok('sellItems', { lines: [{ sku: 'PEN', qty: 2 }] }, admin);
+  const t = await ok('sellItems', { lines: [{ sku: 'BK1', qty: 1 }], payment: 'transfer' }, admin);
+  await ok('addTxn', { type: 'income', amount: '100', note: 'บริจาค' }, admin);
+  await ok('addTxn', { type: 'expense', amount: '10', note: 'ค่าถุง' }, admin);
+  await ok('addTxn', { type: 'deposit', amount: '40', memberId: 'M001' }, admin);
+  const seller = await userWith(admin, 'seller5', ['shop.sell']);
+  await ok('sellItems', { lines: [{ sku: 'PEN', qty: 1 }] }, seller.token);
+  await ok('voidTxn', { no: t.sales[0].no, reason: 'ผิด' }, admin);
+  const r = await ok('dayReport', {}, admin);
+  assert.deepEqual(r.sales, { bills: 2, cancelled: 1, total: 4500, cash: 4500, transfer: 0 });
+  assert.deepEqual(r.sellers.map((s) => [s.name, s.bills, s.total]), [['ครู', 1, 3000], ['seller5', 1, 1500]]);
+  assert.equal(r.income, 10000);
+  assert.equal(r.expense, 1000);
+  assert.equal(r.savings.deposit, 4000);
+  assert.equal(r.boxes.shop.endOfDay, 4500 + 10000 - 1000 + 4000);
+  await ok('closeDay', { box: 'shop', counted: String(r.boxes.shop.endOfDay / 100) }, admin);
+  assert.equal((await ok('dayReport', {}, admin)).closings[0].diff, 0);
+  assert.equal((await api('dayReport', { date: '2999-01-01' }, admin)).ok, false);
+  assert.equal((await api('dayReport', { date: 'x' }, admin)).ok, false);
+  assert.equal((await ok('dayReport', { date: '2000-01-01' }, admin)).sales.total, 0);
+  const none = await userWith(admin, 'nov5', ['shop.sell']);
+  assert.equal((await api('dayReport', {}, none.token)).ok, false);
+  await ok('setFeature', { key: 'dayReport', enabled: false }, admin);
+  assert.equal((await api('dayReport', {}, admin)).ok, false);
+});
+
+test('the reorder list shows only products at or below their reorder point, with a suggested quantity, and needs a shop permission', async () => {
+  const { admin } = await shop();
+  await ok('saveProducts', { products: [{ sku: 'PEN', name: 'ปากกา', price: '15', reorder: 8 }, { sku: 'BK1', name: 'สมุด', price: '25.5', reorder: 4 }] }, admin);
+  let list = await ok('reorderList', {}, admin);
+  assert.deepEqual(list.items.map((i) => [i.sku, i.stock, i.reorder, i.suggest]), [['BK1', 4, 4, 4]]);
+  await ok('sellItems', { lines: [{ sku: 'PEN', qty: 3 }] }, admin);
+  list = await ok('reorderList', {}, admin);
+  assert.deepEqual(list.items.map((i) => [i.sku, i.stock, i.suggest]), [['BK1', 4, 4], ['PEN', 7, 9]]);
+  assert.equal(list.estimate, 0); // ยังไม่ได้ตั้งต้นทุน
+  assert.equal(list.withoutCost, 2);
+  const none = await userWith(admin, 'noshop5', ['report.view']);
+  assert.equal((await api('reorderList', {}, none.token)).ok, false);
+  await ok('setFeature', { key: 'reorderList', enabled: false }, admin);
+  assert.equal((await api('reorderList', {}, admin)).ok, false);
+});
+
+test('product cost: needs the product permission, shows in the inventory only to those who may set it, feeds the estimated profit and the reorder cost', async () => {
+  const { admin } = await shop();
+  const keeper = await userWith(admin, 'keeper5', ['shop.products', 'shop.stock', 'shop.view']);
+  const seller = await userWith(admin, 'seller6', ['shop.sell']);
+  assert.equal((await api('setCost', { sku: 'PEN', cost: '9' }, seller.token)).ok, false);
+  assert.equal((await api('setCost', { sku: 'NOPE', cost: '9' }, keeper.token)).ok, false);
+  assert.equal((await api('setCost', { sku: 'PEN', cost: 'abc' }, keeper.token)).ok, false);
+  await ok('setCost', { sku: 'PEN', cost: '9' }, keeper.token);
+  assert.equal(google.rows('สินค้า').find((r) => r[0] === 'PEN')[10], 9);
+  assert.equal((await ok('inventory', {}, keeper.token)).products.find((p) => p.sku === 'PEN').cost, 9);
+  assert.equal((await ok('inventory', {}, seller.token)).products.find((p) => p.sku === 'PEN').cost, undefined);
+  assert.equal((await v1Inventory(admin)).find((p) => p.sku === 'PEN').cost, undefined); // ส่งออกทาง API ไม่มีต้นทุน
+  // ขาย 4 ปากกา (ราคา 15 ต้นทุน 9) และสมุดที่ยังไม่ตั้งต้นทุน
+  await ok('sellItems', { lines: [{ sku: 'PEN', qty: 4 }, { sku: 'BK1', qty: 1 }] }, admin);
+  const month = (await ok('load', {}, admin)).today.slice(0, 7);
+  const rep = await ok('report', { month }, admin);
+  assert.deepEqual(rep.shop.profit, { estimated: (1500 - 900) * 4, withCost: 1, withoutCost: 1 });
+  await ok('saveProducts', { products: [{ sku: 'PEN', name: 'ปากกา', price: '15', reorder: 8 }] }, admin);
+  await ok('sellItems', { lines: [{ sku: 'PEN', qty: 2 }] }, admin);
+  const list = await ok('reorderList', {}, admin);
+  const pen = list.items.find((i) => i.sku === 'PEN');
+  assert.deepEqual([pen.stock, pen.suggest, pen.cost, pen.total], [4, 12, 900, 900 * 12]);
+  await ok('setCost', { sku: 'PEN', cost: '' }, keeper.token);
+  assert.equal(google.rows('สินค้า').find((r) => r[0] === 'PEN')[10], 0);
+  await ok('setFeature', { key: 'profit', enabled: false }, admin);
+  assert.equal((await ok('report', { month }, admin)).shop.profit, null);
+  assert.equal((await api('setCost', { sku: 'PEN', cost: '5' }, keeper.token)).ok, false);
+});
+async function v1Inventory(admin) {
+  const key = (await ok('createApiKey', { name: 'อ่าน', scopes: ['inventory.read'] }, admin)).key;
+  return (await v1('GET', '/v1/inventory', undefined, key)).data.products;
+}
+
+test('discounts: only with the permission and the switch, smaller than the total, stored as the amount after discount, and sent on the sale event', async () => {
+  const { admin, key } = await shop();
+  const seller = await userWith(admin, 'seller7', ['shop.sell']);
+  const giver = await userWith(admin, 'giver7', ['shop.sell', 'shop.discount']);
+  const lines = [{ sku: 'PEN', qty: 2 }]; // 30 บาท
+  assert.equal((await api('sellItems', { lines, discount: '5' }, seller.token)).ok, false);
+  assert.equal((await api('sellItems', { lines, discount: '30' }, giver.token)).ok, false);
+  assert.equal((await api('sellItems', { lines, discount: '31' }, giver.token)).ok, false);
+  assert.equal((await api('sellItems', { lines, discount: 'x' }, giver.token)).ok, false);
+  const sold = (await ok('sellItems', { lines, discount: '5.50' }, giver.token)).sales[0];
+  assert.equal(sold.amount, 24.5);
+  assert.equal(sold.discount, 5.5);
+  const row = google.rows('รายการเงิน').at(-1);
+  assert.deepEqual([row[6], row[9]], [24.5, 24.5]);
+  assert.match(row[7], /ส่วนลด 5.50 บาท/);
+  const state = await ok('load', {}, admin);
+  assert.equal(state.cash.shop, 2450);
+  assert.equal((await ok('inventory', {}, admin)).today.total, 2450);
+  const via = await v1('POST', '/v1/sales', { requestId: rid(), sales: [{ externalId: 'D1', lines: [{ sku: 'PEN', qty: 1 }], discount: 5 }] }, key);
+  assert.equal(via.status, 200);
+  assert.equal(via.data.sales[0].amount, 10);
+  await ok('setFeature', { key: 'discounts', enabled: false }, admin);
+  assert.equal((await api('sellItems', { lines, discount: '1' }, admin)).ok, false);
+  assert.equal((await ok('sellItems', { lines }, admin)).sales[0].amount, 30);
+});
+
+test('alerts go out only when the switch is on: a new requisition, a new share refund request, and a product that just reached its reorder point', async () => {
+  const { admin } = await shop();
+  await ok('saveProducts', { products: [{ sku: 'PEN', name: 'ปากกา', price: '15', reorder: 8 }] }, admin);
+  await ok('addTxn', { type: 'opening', amount: '500' }, admin);
+  await ok('addTxn', { type: 'buyShare', amount: '100', memberId: 'M001' }, admin);
+  const hook = await ok('createHook', { name: 'บอท', url: HOOK_URL, events: ['alert.requisition', 'alert.refund', 'alert.stock'] }, admin);
+  assert.ok(hook.id);
+  const out = outside(() => new Response('ok'));
+  const asker = await userWith(admin, 'asker7', ['requisition.request', 'txn.refundShare']);
+  try {
+    const sent = async () => { const jobs = []; await worker.scheduled({}, env, { waitUntil: (p) => jobs.push(p) }); await Promise.all(jobs); return out.calls.map((c) => c.json); };
+    await ok('requestRequisition', { amount: '40', purpose: 'ซื้อถุง' }, asker.token);
+    await ok('requestRefund', { memberId: 'M001', amount: '10', note: 'x' }, asker.token);
+    await ok('sellItems', { lines: [{ sku: 'PEN', qty: 1 }] }, admin); // 10 -> 9 ยังไม่ถึงจุด
+    await ok('sellItems', { lines: [{ sku: 'PEN', qty: 1 }] }, admin); // 9 -> 8 ถึงจุด
+    await ok('sellItems', { lines: [{ sku: 'PEN', qty: 1 }] }, admin); // 8 -> 7 ผ่านจุดไปแล้ว ไม่แจ้งซ้ำ
+    const bodies = await sent();
+    const types = bodies.flatMap((b) => (b.alerts || []).map((a) => a.type)).sort();
+    assert.deepEqual(types, ['alert.refund', 'alert.requisition', 'alert.stock']);
+    const text = bodies.flatMap((b) => b.alerts || []).map((a) => a.text).join(' | ');
+    assert.match(text, /ซื้อถุง/);
+    assert.match(text, /ปากกา เหลือ 8/);
+    // ปิดฟีเจอร์แล้วไม่ส่ง
+    out.calls.length = 0;
+    await ok('setFeature', { key: 'alerts', enabled: false }, admin);
+    await ok('requestRequisition', { amount: '10', purpose: 'อีกอย่าง' }, asker.token);
+    assert.equal((await sent()).filter((b) => b.alerts).length, 0);
+  } finally { out.restore(); }
+});
+
+test('sessions: last login is recorded, an admin can sign everyone or one person out, and old tokens stop working', async () => {
+  const { admin, staff } = await start();
+  const users = (await ok('listUsers', {}, admin));
+  const list = users.users || users;
+  assert.ok(list.find((u) => u.name === 'เจ้าหน้าที่').lastLogin > 0);
+  assert.equal((await api('signOutUser', { name: 'เจ้าหน้าที่' }, staff)).ok, false);
+  assert.equal((await api('signOutEveryone', {}, staff)).ok, false);
+  const helper = await userWith(admin, 'mgr5', ['users.manage']);
+  assert.equal((await api('signOutEveryone', {}, helper.token)).ok, false); // ต้องเป็นผู้ดูแลระบบเท่านั้น
+  assert.equal((await api('signOutUser', { name: 'ไม่มีคนนี้' }, admin)).ok, false);
+  await ok('signOutUser', { name: 'เจ้าหน้าที่' }, admin);
+  assert.equal((await api('load', {}, staff)).ok, false);
+  assert.equal((await ok('load', {}, admin)).user.role, 'admin'); // คนอื่นไม่ถูกกระทบ
+  const again = (await ok('login', { name: 'เจ้าหน้าที่', pin: '739104' })).token; // เข้าใหม่ได้ ด้วย PIN เดิม
+  assert.equal((await ok('load', {}, again)).user.name, 'เจ้าหน้าที่');
+  await ok('signOutEveryone', {}, admin);
+  assert.equal((await api('load', {}, again)).code, 'LOGIN');
+  assert.equal((await api('load', {}, admin)).code, 'LOGIN');
+  const fresh = (await ok('login', { name: 'เจ้าหน้าที่', pin: '739104' })).token;
+  assert.equal((await ok('load', {}, fresh)).user.name, 'เจ้าหน้าที่');
+  // ปิดฟีเจอร์: ไม่มีปุ่มบังคับออกจากระบบ (กลไกตรวจโทเคนยังทำงานเสมอ)
+  const admin2 = (await ok('login', { name: 'ครู', pin: '482913' })).token;
+  await ok('setFeature', { key: 'sessions', enabled: false }, admin2);
+  assert.equal((await api('signOutEveryone', {}, admin2)).ok, false);
+});
