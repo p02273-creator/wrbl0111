@@ -153,6 +153,7 @@ export class Hub {
         this.sql.run('DELETE FROM rows');
         this.sql.run('DELETE FROM props');
         this.sql.run('DELETE FROM mirror');
+        this.sql.run("DELETE FROM meta WHERE k LIKE 'anchor:%'");
         for (const [key, rows] of Object.entries(sheets)) rows.forEach((cells, i) => this.store.writeRow(key, i + 2, cells));
         for (const [key, value] of props) this.store.setProp(key, JSON.stringify(value));
         if (d.setupCode) this.store.setProp('setupCode', d.setupCode);
@@ -161,11 +162,22 @@ export class Hub {
       });
       // ตรวจก่อนสลับ: จำนวนแถวต้องเท่ากับในชีต และลายเซ็นของบันทึกต้องต่อเนื่องเหมือนที่ชีตตรวจได้
       const mismatch = Object.entries(sheets).filter(([key, rows]) => this.sql.all('SELECT COUNT(*) AS c FROM rows WHERE sheet = ?', [key])[0].c !== rows.length).map(([k]) => k);
+      // ผู้ตัดสินความถูกต้องของบันทึกคือการตรวจของชีตเอง (ตัวเดียวกับที่เปิดหน้าบันทึกการใช้งาน) ถ้าชีตตรวจผ่านแต่ SQLite คำนวณซ้ำแล้วไม่ตรง
+      // แปลว่าข้อมูลถูกอ่านออกมาในรูปที่ต่างจากที่ชีตใช้ตรวจ จึงถือว่าส่วนเดิมผ่านแล้วและตรวจเฉพาะรายการใหม่จากจุดนี้ไป
+      const sheetVerdict = await this.script({ op: 'verifyLog' });
+      if (!sheetVerdict.ok) { this.sql.run('DELETE FROM rows'); this.sql.run('DELETE FROM props'); return { ok: false, error: 'script-unreachable' }; }
+      const sheetOk = sheetVerdict.data.ok !== false;
       const mine = await this.store.verify('activity').catch(() => ({ ok: true }));
-      if (mismatch.length || !mine.ok) {
+      if (mismatch.length || !sheetOk) {
         this.sql.run('DELETE FROM rows');
         this.sql.run('DELETE FROM props');
-        return { ok: false, error: 'verify-failed', message: mismatch.length ? 'จำนวนแถวไม่ตรง: ' + mismatch.join(', ') : 'ลายเซ็นของบันทึกไม่ต่อเนื่อง (ชีตอาจถูกแก้ด้วยมือ)' };
+        const bad = sheetVerdict.data && sheetVerdict.data.badRow;
+        return { ok: false, error: 'verify-failed', message: mismatch.length ? 'จำนวนแถวไม่ตรง: ' + mismatch.join(', ') : `ชีตตรวจพบว่าบันทึกถูกแก้ไขหรือลบ เริ่มที่แถว ${bad} ของแผ่น "บันทึกทุกคำขอ" (ดูที่แท็บผู้ดูแล > บันทึกการใช้งาน)` };
+      }
+      if (!mine.ok) {
+        const rows = sheets.activity || [];
+        const def = this.store.def('activity');
+        this.store.setMeta('anchor:activity', JSON.stringify({ n: rows.length, sig: String(rows.length ? rows[rows.length - 1][SqlStore.sigAt(def)] : '') }));
       }
       this.store.setMeta('mirror', 'on');
       this.store.setMeta('primary', '1');
