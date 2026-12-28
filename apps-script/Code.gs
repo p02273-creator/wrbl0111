@@ -10,8 +10,9 @@ var TZ = 'Asia/Bangkok';
 // เลข 3 = รู้จักรหัสรายการ (UUID) และบันทึกทุกคำขอ  เลข 4 = Worker กำหนดแผ่นงานและคอลัมน์เองได้ (migrate, query, update)
 // เลข 5 = query รวมยอดตามกลุ่มได้ (groupBy + sum) ใช้คำนวณสต็อกจากรายการเคลื่อนไหวทั้งหมด
 // เลข 6 = ลายเซ็นต่อเนื่องไม่จำเป็นต้องอยู่คอลัมน์สุดท้าย (sigCol) จึงเพิ่มคอลัมน์ต่อท้ายแผ่นบันทึกได้
+// เลข 7 = คอลัมน์ที่เพิ่มต่อท้ายแผ่นเดิมถูกตั้งรูปแบบเป็นข้อความ (กันบาร์โค้ดที่ขึ้นต้นด้วย 0 กลายเป็นตัวเลข)
 // Worker ใช้เลขนี้ตัดสินว่าจะส่งอะไรเพิ่มได้บ้าง จึงอัปเดต Worker ก่อนหรือหลังสคริปต์ก็ไม่ทำให้ระบบล้ม
-var ADAPTER = 6;
+var ADAPTER = 7;
 var MAX_FAILS = 5;
 var LOCKOUT_SECONDS = 15 * 60;
 
@@ -360,7 +361,14 @@ function migrate_(req) {
     if (!sheet) { if (!next.archived) createSheet_(book, next); }
     else {
       var range = sheet.getRange(1, 1, 1, next.head.length), cur = range.getValues()[0], dirty = false;
-      next.head.forEach(function (title, i) { if (!cur[i]) { cur[i] = title; dirty = true; } });
+      next.head.forEach(function (title, i) {
+        if (!cur[i]) {
+          cur[i] = title;
+          dirty = true;
+          // คอลัมน์ใหม่ตั้งรูปแบบตามนิยาม (ตัวเลขหรือข้อความ) ไม่ปล่อยให้ Sheets เดาเอง
+          sheet.getRange(2, i + 1, sheet.getMaxRows() - 1, 1).setNumberFormat(next.numeric.indexOf(i + 1) >= 0 ? '#,##0.00' : '@');
+        }
+      });
       if (dirty) range.setValues([cur]).setFontWeight('bold');
     }
   });
