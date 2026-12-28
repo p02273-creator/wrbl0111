@@ -30,6 +30,10 @@ const TYPES = {
 };
 const VOID_LABEL = 'ยกเลิกรายการ';
 
+// ช่องทางรับเงินของการขาย: โอน/พร้อมเพย์ เข้าบัญชีไม่เข้าลิ้นชัก จึงบันทึกยอดขายเต็มแต่ผลต่อเงินสดเป็น 0 (ยอดนับเงินสดตอนปิดยอดไม่เพี้ยน)
+const PAYMENTS = { cash: 'เงินสด', transfer: 'โอน/พร้อมเพย์' };
+const TRANSFER_LABEL = PAYMENTS.transfer;
+
 // เงินสดแยกเป็นสองกล่อง นับและปิดยอดแยกกัน และเงินกล่องหนึ่งไม่ถูกใช้จ่ายแทนอีกกล่อง
 // รายการเงินทุกประเภทอยู่กล่องร้านค้า ยกเว้นซื้อหุ้นและคืนหุ้นที่อยู่กล่องเงินหุ้น (กำหนดที่ TYPES.box)
 const BOXES = { shop: 'เงินร้านค้า', shares: 'เงินหุ้น' };
@@ -90,6 +94,7 @@ const ACTIONS = {
   changePin: { fn: changePin, write: true, allow: (data, { user, perms }) => perms.has('self.pin') || Boolean(user.mustChange) },
   addTxn: { fn: addTxn, write: true, allow: (data, { perms }) => Object.hasOwn(TYPES, data.type) && perms.has('txn.' + data.type) },
   closeDay: { fn: closeDay, perm: 'day.close', write: true },
+  chartData: { fn: chartData, perm: 'report.view' },
   report: { fn: report, perm: 'report.view', needs: ['products'] },
   // สมาชิกดูประวัติของตัวเองได้เสมอ ของคนอื่นต้องมีสิทธิ์ดูสมาชิก
   memberHistory: { fn: memberHistory, allow: (data, { user, perms }) => perms.has('members.history') || (Boolean(user.memberId) && String(data.id) === user.memberId && perms.has('self.history')) },
@@ -368,13 +373,13 @@ async function readDb(env, extra = {}) {
   const txns = raw.txns.filter((r) => r[0]).map((r) => ({
     no: String(r[0]), date: String(r[1]), time: String(r[2]), label: String(r[3]), memberId: String(r[4]),
     name: String(r[5]), amount: satang(r[6]), note: String(r[7]), by: String(r[8]), cash: satang(r[9]),
-    savings: satang(r[10]), shares: satang(r[11]), voids: String(r[12]), requestId: String(r[13]), uid: String(r[14] || ''), voidedBy: ''
+    savings: satang(r[10]), shares: satang(r[11]), voids: String(r[12]), requestId: String(r[13]), uid: String(r[14] || ''), payment: String(r[15] || ''), voidedBy: ''
   }));
   const byNo = new Map(txns.map((t) => [t.no, t]));
   for (const t of txns) if (t.voids && byNo.has(t.voids)) byNo.get(t.voids).voidedBy = t.no;
   // รายการยกเลิกอยู่กล่องเดียวกับรายการเดิม
   // base = ประเภทของรายการเดิม (รายการยกเลิกใช้ประเภทเดียวกับรายการที่ถูกยกเลิก) ใช้รวมยอดซื้อของสมาชิกและรายงาน
-  for (const t of txns) { t.base = t.voids && byNo.has(t.voids) ? byNo.get(t.voids).label : t.label; t.box = boxOfLabel(t.base); }
+  for (const t of txns) { t.base = t.voids && byNo.has(t.voids) ? byNo.get(t.voids).label : t.label; t.box = boxOfLabel(t.base); deriveSale(t); }
   // row คือเลขแถวจริงในแผ่นงาน จึงต้องจำไว้ก่อนกรองแถวว่าง
   const members = raw.members.map((r, i) => ({
     row: i + 2, id: String(r[0]), name: String(r[1]), room: String(r[2]), active: String(r[3]) !== 'ปิด', savings: 0, shares: 0, purchases: 0
@@ -726,7 +731,7 @@ function memberHome(db, user, perms) {
   return {
     user: identity(user, perms), today: now().date,
     member: perms.has('self.balance')
-      ? { id: m.id, name: m.name, room: m.room, savings: sum(own, 'savings'), shares: sum(own, 'shares'), purchases: sum(own.filter((t) => t.base === TYPES.sale.label), 'cash') }
+      ? { id: m.id, name: m.name, room: m.room, savings: sum(own, 'savings'), shares: sum(own, 'shares'), purchases: sum(own, 'sale') }
       : { id: m.id, name: m.name, room: m.room },
     txns: perms.has('self.history') ? own.map(({ by, ...t }) => publicTxn(t)).reverse().slice(0, 100) : []
   };
@@ -741,7 +746,7 @@ function load(data, { db, user, perms }) {
     if (!m) continue;
     m.savings += t.savings;
     m.shares += t.shares;
-    if (t.base === TYPES.sale.label) m.purchases += t.cash; // ยอดซื้อสินค้าจากร้าน (หักรายการที่ยกเลิกแล้ว)
+    m.purchases += t.sale; // ยอดซื้อสินค้าจากร้าน (หักรายการที่ยกเลิกแล้ว รวมที่จ่ายด้วยการโอน)
   }
   const seesMembers = perms.has('members.view') || ['deposit', 'withdraw', 'buyShare', 'refundShare'].some((k) => perms.has('txn.' + k));
   const seesClosings = perms.has('closings.view');
@@ -778,7 +783,9 @@ function writeTxn(t, { db, user, ops, requestId }) {
   // รหัสรายการ (UUID) สร้างที่เซิร์ฟเวอร์ ไม่ใช่ค่าที่เบราว์เซอร์ส่งมา จึงปลอมหรือซ้ำไม่ได้
   Object.assign(t, { uid: hasLog(db) ? crypto.randomUUID() : '', no: nextNo(db.txns, at.date), date: at.date, time: at.time, by: user.name });
   ops.push({ op: 'append', sheet: 'txns', rows: [[t.no, t.date, t.time, t.label, t.memberId, t.name, t.amount / 100, t.note, t.by,
-    t.cash / 100, t.savings / 100, t.shares / 100, t.voids, requestId, ...(hasLog(db) ? [t.uid] : [])]] });
+    t.cash / 100, t.savings / 100, t.shares / 100, t.voids, requestId, ...(hasLog(db) ? [t.uid, ...(adapterVersion >= 4 ? [t.payment || ''] : [])] : [])]] });
+  t.base = t.base || t.label;
+  deriveSale(t);
   const own = [...db.txns, t].filter((x) => t.memberId && x.memberId === t.memberId);
   return { ...publicTxn(t), savingsAfter: sum(own, 'savings'), sharesAfter: sum(own, 'shares') };
 }
@@ -821,7 +828,7 @@ async function voidTxn(data, ctx) {
   if (old.voidedBy) fail('รายการนี้ถูกยกเลิกไปแล้ว');
   const t = {
     label: VOID_LABEL, memberId: old.memberId, name: old.name, amount: old.amount, note: reason,
-    cash: -old.cash, savings: -old.savings, shares: -old.shares, voids: old.no, voidedBy: '', box: old.box
+    cash: -old.cash, savings: -old.savings, shares: -old.shares, voids: old.no, voidedBy: '', box: old.box, payment: old.payment, base: old.base
   };
   checkBalances(db.txns, t.memberId, t, old.box);
   const out = writeTxn(t, ctx);
@@ -899,6 +906,76 @@ function memberHistory(data, { db, perms }) {
   return perms.has('members.history') ? list : list.map(({ by, ...t }) => t);
 }
 
+/** ยอดขายของรายการ (ติดลบสำหรับรายการยกเลิกการขาย) และส่วนที่จ่ายด้วยการโอน: ใช้คิดยอดขาย ไม่ใช้นับเงินสดในลิ้นชัก */
+function deriveSale(t) {
+  t.sale = t.base === TYPES.sale.label ? (t.voids ? -t.amount : t.amount) : 0;
+  t.transfer = t.payment === TRANSFER_LABEL ? t.sale : 0;
+}
+
+/** สรุปยอดขายวันนี้สำหรับปิดกะ: จำนวนบิล ยอดรวม แยกเงินสดกับโอน (เงินในลิ้นชักตามระบบเห็นเฉพาะผู้มีสิทธิ์ดูเงินสด) */
+function shiftToday(db, seesCash) {
+  const today = now().date;
+  const rows = db.txns.filter((t) => t.date === today);
+  const total = sum(rows, 'sale'), transfer = sum(rows, 'transfer');
+  return {
+    date: today, bills: rows.filter((t) => t.label === TYPES.sale.label && !t.voidedBy).length, total, cash: total - transfer, transfer,
+    drawer: seesCash ? cashIn(db.txns, 'shop') : null, closed: Boolean(closedToday(db, 'shop'))
+  };
+}
+
+/* ---------- กราฟรายรับรายจ่าย ---------- */
+
+const CHART_RANGES = ['today', 'week', '7', '30', 'month', 'year', 'all'];
+const addDays = (date, n) => new Date(Date.parse(date + 'T00:00:00Z') + n * 86400000).toISOString().slice(0, 10);
+
+function chartStart(range, today) {
+  if (range === 'today') return today;
+  if (range === 'week') return addDays(today, -((new Date(today + 'T00:00:00Z').getUTCDay() + 6) % 7)); // เริ่มสัปดาห์วันจันทร์
+  if (range === '7') return addDays(today, -6);
+  if (range === '30') return addDays(today, -29);
+  if (range === 'month') return today.slice(0, 8) + '01';
+  if (range === 'year') return today.slice(0, 5) + '01-01';
+  return '';
+}
+
+/**
+ * รายรับ = ขายสินค้า (รวมที่โอน) + รายรับอื่น  รายจ่าย = รายจ่าย (ซื้อสินค้าเข้ากับอื่น ๆ)
+ * ฝาก ถอน หุ้น เงินตั้งต้น ไม่ใช่รายรับรายจ่ายของสหกรณ์ จึงไม่นับ รายการยกเลิกหักออกจากรายการเดิม
+ */
+function chartData(data, { db }) {
+  const range = CHART_RANGES.includes(String(data.range)) ? String(data.range) : '30';
+  const today = now().date, from = chartStart(range, today);
+  const byNo = new Map(db.txns.map((t) => [t.no, t]));
+  const income = new Map(), expense = new Map(), cats = new Map();
+  const monthly = range === 'year' || range === 'all';
+  const key = (date) => (monthly ? date.slice(0, 7) : date);
+  const bump = (map, k, v) => map.set(k, (map.get(k) || 0) + v);
+  for (const t of db.txns) {
+    if (from && t.date < from) continue;
+    const origin = t.voids && byNo.has(t.voids) ? byNo.get(t.voids) : t;
+    let inc = 0, exp = 0, cat = '';
+    if (t.base === TYPES.sale.label) { inc = t.sale; cat = TYPES.sale.label; }
+    else if (t.base === TYPES.income.label) { inc = t.cash; cat = TYPES.income.label; }
+    else if (t.base === TYPES.expense.label) { exp = -t.cash; cat = String(origin.note || '').startsWith('ซื้อสินค้า') ? 'ซื้อสินค้าเข้า' : 'รายจ่ายอื่น'; }
+    else continue;
+    bump(income, key(t.date), inc);
+    bump(expense, key(t.date), exp);
+    const c = cats.get(cat) || { label: cat, income: 0, expense: 0 };
+    c.income += inc; c.expense += exp; cats.set(cat, c);
+  }
+  // วันที่ไม่มีรายการให้มีจุดศูนย์ เส้นกราฟจึงต่อเนื่องตามวัน (ช่วงรายเดือนแสดงเฉพาะเดือนที่มีรายการ)
+  let keys;
+  if (monthly) keys = [...new Set([...income.keys()])].sort();
+  else { keys = []; for (let d = from; d <= today; d = addDays(d, 1)) keys.push(d); }
+  const points = keys.map((k) => ({ label: k, income: income.get(k) || 0, expense: expense.get(k) || 0 }));
+  const totalIncome = points.reduce((n, p) => n + p.income, 0), totalExpense = points.reduce((n, p) => n + p.expense, 0);
+  return {
+    range, from, to: today, points, categories: [...cats.values()],
+    totals: { income: totalIncome, expense: totalExpense, net: totalIncome - totalExpense, margin: totalIncome > 0 ? Math.round(((totalIncome - totalExpense) / totalIncome) * 1000) / 10 : null },
+    recent: db.txns.filter((t) => !t.voids).slice(-5).reverse().map((t) => { const { by, ...rest } = publicTxn(t); return rest; })
+  };
+}
+
 async function report(data, { db, env }) {
   const month = String(data.month);
   if (!/^\d{4}-\d{2}$/.test(month)) fail('กรุณาเลือกเดือน');
@@ -914,7 +991,8 @@ async function report(data, { db, env }) {
   return {
     month, cashBefore: sum(before, 'cash'), cashAfter: sum(upTo, 'cash'), totals,
     boxes: Object.fromEntries(Object.keys(BOXES).map((b) => [b, { label: BOXES[b], before: cashIn(before, b), after: cashIn(upTo, b) }])),
-    net: cashOf.income + cashOf.expense + cashOf.sale, savings: sum(upTo, 'savings'), shares: sum(upTo, 'shares'),
+    transfer: sum(inMonth, 'transfer'),
+    net: cashOf.income + cashOf.expense + sum(inMonth, 'sale'), savings: sum(upTo, 'savings'), shares: sum(upTo, 'shares'),
     count: inMonth.length,
     closings: db.closings.filter((c) => c.date.slice(0, 7) === month && c.closed),
     shop: await shopReport(db, env, month, inMonth)
@@ -1396,7 +1474,10 @@ async function apiSales(body, { db, ops, env, requestId, key, by, events }) {
       member = atItem(i, () => findMember(db, sale.memberId));
       if (!member.active) apiFail(400, `รายการที่ ${i + 1}: สมาชิกคนนี้ปิดบัญชีแล้ว`);
     }
-    prepared.push({ i, externalId, reqId, cleaned, amount, member });
+    const payment = sale.payment === undefined || sale.payment === '' ? 'cash' : String(sale.payment);
+    if (!Object.hasOwn(PAYMENTS, payment)) apiFail(400, `รายการที่ ${i + 1}: payment ต้องเป็น cash หรือ transfer`);
+    if (payment === 'transfer' && adapterVersion < 4) apiFail(503, 'การขายแบบโอนต้องอัปเดต Apps Script เป็นรุ่น 4 ขึ้นไป', 'OLD_SCRIPT');
+    prepared.push({ i, externalId, reqId, cleaned, amount, member, payment });
   });
   if (prepared.length) {
     // ส่งซ้ำรายการเดิมหลังปิดยอดแล้วยังได้ผลเดิม แต่ขายใหม่ไม่ได้ (409 = สถานะของระบบไม่ให้ทำ ไม่ใช่ข้อมูลผิด)
@@ -1411,7 +1492,8 @@ async function apiSales(body, { db, ops, env, requestId, key, by, events }) {
   for (const s of prepared) {
     const t = {
       label: TYPES.sale.label, memberId: s.member ? s.member.id : '', name: s.member ? s.member.name : '',
-      amount: s.amount, note: s.externalId ? 'อ้างอิง ' + s.externalId : '', cash: s.amount, savings: 0, shares: 0, voids: '', voidedBy: '', box: 'shop'
+      amount: s.amount, note: s.externalId ? 'อ้างอิง ' + s.externalId : '', cash: s.payment === 'transfer' ? 0 : s.amount, savings: 0, shares: 0, voids: '', voidedBy: '', box: 'shop',
+      payment: adapterVersion >= 4 ? PAYMENTS[s.payment] : ''
     };
     const saved = writeTxn(t, { db, user: by, ops, requestId: s.reqId });
     t.requestId = s.reqId;
@@ -1419,7 +1501,7 @@ async function apiSales(body, { db, ops, env, requestId, key, by, events }) {
     for (const line of s.cleaned) ops.push(stockRow('ขาย', line.sku, -line.qty, bahtNumber(line.price), t.uid, by.name, '', at));
     results.push({ externalId: s.externalId, no: t.no, uid: t.uid, amount: bahtNumber(s.amount), lines: s.cleaned.length });
     // ส่งต่อรูปแบบเดียวกับ POST /v1/sales โดยใช้รหัสรายการ (UUID) เป็น externalId ไว้ใช้อ้างถึงตอนยกเลิก
-    sentSales.push({ externalId: t.uid, ...(s.member ? { memberId: s.member.id } : {}), lines: s.cleaned.map((l) => ({ sku: l.sku, qty: l.qty })) });
+    sentSales.push({ externalId: t.uid, ...(s.member ? { memberId: s.member.id } : {}), ...(s.payment === 'transfer' ? { payment: 'transfer' } : {}), lines: s.cleaned.map((l) => ({ sku: l.sku, qty: l.qty })) });
   }
   if (sentSales.length) emit(events, 'sales', { sales: sentSales });
   if (prepared.length) ops.push(auditOp(by, 'บันทึกการขายผ่าน API', `${prepared.length} รายการ รวม ${baht(prepared.reduce((n, s) => n + s.amount, 0))}`));
@@ -1439,7 +1521,7 @@ async function shopReport(db, env, month, inMonth) {
   const nameOf = new Map(products.map((p) => [p.sku, p.name]));
   const levels = await stockLevels(env, null);
   return {
-    sales: { count: sales.length, total: sum(inMonth.filter((t) => t.base === TYPES.sale.label), 'cash') },
+    sales: { count: sales.length, total: sum(inMonth, 'sale'), transfer: sum(inMonth, 'transfer') },
     purchases: sum(purchases, 'amount'),
     topProducts: Object.entries(net).map(([sku, n]) => ({ sku, name: nameOf.get(sku) || sku, sold: -n })).filter((p) => p.sold > 0).sort((a, b) => b.sold - a.sold).slice(0, 10),
     lowStock: products.filter((p) => p.active && p.reorder > 0 && (levels[p.sku] || 0) <= p.reorder).map((p) => ({ sku: p.sku, name: p.name, stock: levels[p.sku] || 0, reorder: p.reorder }))
@@ -1854,6 +1936,7 @@ async function webInventory(data, ctx) {
   needShop();
   const out = await apiInventory({}, { ...ctx, url: new URL('https://x/?') });
   // คนขายเลือกสมาชิกใส่ในใบขายได้ จึงส่งเฉพาะชื่อและชั้น (ไม่มียอดเงิน)
+  out.today = shiftToday(ctx.db, ctx.perms.has('cash.view'));
   out.members = ctx.perms.has('shop.sell') ? ctx.db.members.filter((m) => m.active).map((m) => ({ id: m.id, name: m.name, room: m.room })) : [];
   return out;
 }
@@ -1861,7 +1944,7 @@ async function webInventory(data, ctx) {
 function webSell(data, ctx) {
   needShop();
   const lines = Array.isArray(data.lines) ? data.lines : [];
-  return apiSales({ sales: [{ lines, memberId: data.memberId || undefined }] }, { ...ctx, key: { id: 'web' }, by: { name: ctx.user.name } });
+  return apiSales({ sales: [{ lines, memberId: data.memberId || undefined, payment: data.payment }] }, { ...ctx, key: { id: 'web' }, by: { name: ctx.user.name } });
 }
 
 function webStock(data, ctx) {

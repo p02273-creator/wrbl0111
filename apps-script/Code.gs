@@ -481,7 +481,7 @@ function backfillTxnIds() {
   var sheet = sheet_('txns');
   var last = sheet.getLastRow();
   if (last < 2) return 0;
-  var col = def_('txns').head.length;
+  var col = def_('txns').head.indexOf('รหัสรายการ (UUID)') + 1; // ไม่ใช่คอลัมน์สุดท้ายเสมอไป (มีคอลัมน์ช่องทางชำระต่อท้าย)
   var range = sheet.getRange(2, col, last - 1, 1);
   var made = 0;
   var values = range.getValues().map(function (row) {

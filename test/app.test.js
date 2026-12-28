@@ -1544,7 +1544,7 @@ test('the monthly report has a shop section: sales, purchases, best sellers', as
   await ok('voidTxn', { no: cancelled.no, reason: 'คืน' }, admin);
   const month = (await ok('load', {}, admin)).today.slice(0, 7);
   const r = await ok('report', { month }, admin);
-  assert.deepEqual(r.shop.sales, { count: 2, total: 10050 });
+  assert.deepEqual(r.shop.sales, { count: 2, total: 10050, transfer: 0 });
   assert.equal(r.shop.purchases, 20000);
   assert.deepEqual(r.shop.topProducts, [{ sku: 'PEN', name: 'ปากกา', sold: 5 }, { sku: 'BK1', name: 'สมุด', sold: 1 }]);
   assert.deepEqual(r.shop.lowStock, []);
@@ -2359,4 +2359,78 @@ test('a connect link expires, a wrong secret cannot read the stored token, and d
   google.props.set('google:auth', JSON.stringify({ scriptId: 'S'.repeat(30), sealed, by: 'ครู', at: '2026-12-28' }));
   assert.equal((await ok('googleDisconnect', {}, admin)).disconnected, true);
   assert.equal(google.props.has('google:auth'), false);
+});
+
+/* ---------- ช่องทางชำระ (เงินสด/โอน), สรุปปิดกะ และกราฟ ---------- */
+
+test('a transfer sale records the full sale but not drawer cash, so the day closes on the real cash', async () => {
+  const { admin, key, stockOf } = await shop();
+  const cash = (await ok('sellItems', { lines: [{ sku: 'PEN', qty: 1 }] }, admin)).sales[0];
+  const bank = (await ok('sellItems', { lines: [{ sku: 'BK1', qty: 1 }], payment: 'transfer' }, admin)).sales[0];
+  assert.equal(bank.amount, 25.5);
+  const rows = google.rows(SALES).filter((r) => r[3] === 'ขายสินค้า');
+  assert.deepEqual(rows.map((r) => [r[6], r[9], r[15] || '']), [[15, 15, 'เงินสด'], [25.5, 0, 'โอน/พร้อมเพย์']]);
+  assert.equal((await ok('load', {}, admin)).cash.shop, 1500);
+  let today = (await ok('inventory', {}, admin)).today;
+  assert.deepEqual({ bills: today.bills, total: today.total, cash: today.cash, transfer: today.transfer, drawer: today.drawer }, { bills: 2, total: 4050, cash: 1500, transfer: 2550, drawer: 1500 });
+  // ยกเลิกการขายแบบโอน: ยอดขายและโอนลดลง เงินสดไม่เปลี่ยน สต็อกกลับคืน
+  await ok('voidTxn', { no: bank.no, reason: 'ลูกค้าเปลี่ยนใจ' }, admin);
+  today = (await ok('inventory', {}, admin)).today;
+  assert.deepEqual({ bills: today.bills, total: today.total, transfer: today.transfer, drawer: today.drawer }, { bills: 1, total: 1500, transfer: 0, drawer: 1500 });
+  assert.equal(await stockOf('BK1'), 4);
+  const voidRow = google.rows(SALES).find((r) => r[12] === bank.no);
+  assert.equal(voidRow[9], 0);
+  assert.equal(voidRow[15], 'โอน/พร้อมเพย์');
+  // นับเงินสดได้ 15 บาทก็ปิดยอดได้พอดี
+  assert.equal((await ok('closeDay', { box: 'shop', counted: '15' }, admin)).diff, 0);
+  assert.ok(cash.no);
+  // รายงานเดือนมียอดโอน
+  const month = (await ok('load', {}, admin)).today.slice(0, 7);
+  const rep = await ok('report', { month }, admin);
+  assert.equal(rep.shop.sales.total, 1500);
+  assert.equal(rep.transfer, 0);
+  assert.ok(key);
+});
+
+test('payment must be cash or transfer, the API accepts it too, and a cashier without cash.view does not see the drawer total', async () => {
+  const { admin, key } = await shop();
+  assert.equal((await api('sellItems', { lines: [{ sku: 'PEN', qty: 1 }], payment: 'card' }, admin)).ok, false);
+  assert.equal((await v1('POST', '/v1/sales', { requestId: rid(), sales: [{ lines: [{ sku: 'PEN', qty: 1 }], payment: 'bitcoin' }] }, key)).status, 400);
+  const sold = await v1('POST', '/v1/sales', { requestId: rid(), sales: [{ externalId: 'T1', lines: [{ sku: 'PEN', qty: 2 }], payment: 'transfer' }] }, key);
+  assert.equal(sold.status, 200);
+  assert.equal((await ok('load', {}, admin)).cash.shop, 0);
+  const seller = await userWith(admin, 'seller9', ['shop.sell']);
+  const today = (await ok('inventory', {}, seller.token)).today;
+  assert.equal(today.transfer, 3000);
+  assert.equal(today.drawer, null);
+  assert.equal(google.rows(SALES).at(-1)[15], 'โอน/พร้อมเพย์');
+});
+
+test('chart data: income and expense by day and by category, voids taken off, deposits and shares not counted, and only people who can see reports', async () => {
+  const { admin } = await shop();
+  await ok('sellItems', { lines: [{ sku: 'PEN', qty: 1 }] }, admin);
+  await ok('sellItems', { lines: [{ sku: 'BK1', qty: 1 }], payment: 'transfer' }, admin);
+  await ok('addTxn', { type: 'income', amount: '100', note: 'บริจาค' }, admin);
+  await ok('addTxn', { type: 'expense', amount: '30', note: 'ค่าน้ำ' }, admin);
+  const buy = await ok('addTxn', { type: 'expense', amount: '10', note: 'ซื้อสินค้า ปากกา' }, admin);
+  await ok('addTxn', { type: 'deposit', amount: '500', memberId: 'M001' }, admin);
+  const noReports = await userWith(admin, 'noreport', ['shop.sell']);
+  assert.equal((await api('chartData', { range: '30' }, noReports.token)).ok, false);
+  const data = await ok('chartData', { range: 'today' }, admin);
+  assert.deepEqual(data.totals, { income: 14050, expense: 4000, net: 10050, margin: 71.5 });
+  const by = Object.fromEntries(data.categories.map((c) => [c.label, [c.income, c.expense]]));
+  assert.deepEqual(by, { 'ขายสินค้า': [4050, 0], 'รายรับอื่น': [10000, 0], 'รายจ่ายอื่น': [0, 3000], 'ซื้อสินค้าเข้า': [0, 1000] });
+  assert.equal(data.points.length, 1);
+  assert.ok(data.recent.length === 5 && data.recent.every((t) => !('by' in t)));
+  await ok('voidTxn', { no: buy.no, reason: 'ผิด' }, admin);
+  assert.deepEqual((await ok('chartData', { range: 'today' }, admin)).totals, { income: 14050, expense: 3000, net: 11050, margin: 78.6 });
+  const days = await ok('chartData', { range: '30' }, admin);
+  assert.equal(days.points.length, 30);
+  assert.equal(days.points.at(-1).income, 14050);
+  assert.equal((await ok('chartData', { range: 'nonsense' }, admin)).range, '30');
+  for (const range of ['week', '7', 'month']) assert.ok((await ok('chartData', { range }, admin)).points.length >= 1);
+  const yearly = await ok('chartData', { range: 'all' }, admin);
+  assert.equal(yearly.points.length, 1);
+  assert.match(yearly.points[0].label, /^\d{4}-\d{2}$/);
+  assert.equal((await ok('chartData', { range: 'all' }, admin)).totals.income, 14050);
 });

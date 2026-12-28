@@ -57,6 +57,16 @@
   }
   const money = (satang) => (satang / 100).toLocaleString('th-TH', { minimumFractionDigits: satang % 100 ? 2 : 0, maximumFractionDigits: 2 });
   const baht = (satang) => money(satang) + ' บาท';
+
+  // สีหน้าจอ (ตั้งได้เองที่เมนูบัญชี เก็บเฉพาะในเครื่องนี้ ไม่กระทบคนอื่นหรือข้อมูล)
+  const PALETTES = [['emerald', 'เขียวมรกต (ปกติ)'], ['navy', 'น้ำเงิน'], ['indigo', 'ม่วง'], ['sunset', 'ส้มทอง'], ['slate', 'เทาเรียบ']];
+  const readPalette = () => { try { return localStorage.getItem('wrbl-palette') || 'emerald'; } catch { return 'emerald'; } };
+  function applyPalette(name) {
+    const ok = PALETTES.some(([key]) => key === name) && name !== 'emerald';
+    if (ok) document.documentElement.setAttribute('data-palette', name); else document.documentElement.removeAttribute('data-palette');
+    try { localStorage.setItem('wrbl-palette', name); } catch { /* ใช้ได้จนกว่าจะปิดหน้า */ }
+  }
+  applyPalette(readPalette());
   const signed = (satang) => (satang > 0 ? '+' : '') + money(satang);
   const thaiDate = (iso, options = { day: 'numeric', month: 'short', year: '2-digit' }) =>
     new Date(iso + 'T12:00:00').toLocaleDateString('th-TH', options);
@@ -638,7 +648,86 @@
 
   /* ---------- รายงาน ---------- */
 
+  let reportMode = 'month';
+  let chartRange = '30';
+
   function reportView() {
+    const seg = h('div', { className: 'seg noprint', role: 'group', 'aria-label': 'มุมมองรายงาน' }, [['month', 'สรุปเดือน'], ['chart', 'กราฟ']].map(([key, label]) => h('button', {
+      type: 'button', 'aria-pressed': String(key === reportMode), onclick: () => { reportMode = key; render(); }
+    }, label)));
+    return [seg, ...(reportMode === 'chart' ? chartView() : monthView())];
+  }
+
+  /* ---------- กราฟรายรับรายจ่าย (วาดเอง ไม่ใช้ไลบรารี) ---------- */
+
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  function svgEl(tag, attrs = {}, ...kids) {
+    const el = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+    el.append(...kids);
+    return el;
+  }
+  const RANGES = [['today', 'วันนี้'], ['week', 'สัปดาห์นี้'], ['7', '7 วันล่าสุด'], ['30', '30 วันล่าสุด'], ['month', 'เดือนนี้'], ['year', 'ปีนี้'], ['all', 'ทั้งหมด']];
+  const pointLabel = (label) => (label.length === 7 ? thaiDate(label + '-01', { month: 'short', year: '2-digit' }) : thaiDate(label, { day: 'numeric', month: 'short' }));
+
+  function lineChart(points) {
+    const W = 320, H = 150, pad = 8, top = 14, bottom = 22;
+    const max = Math.max(1, ...points.flatMap((p) => [p.income, p.expense]));
+    const x = (i) => (points.length > 1 ? pad + (i * (W - 2 * pad)) / (points.length - 1) : W / 2);
+    const y = (v) => H - bottom - (v / max) * (H - top - bottom);
+    const line = (key, cls) => (points.length > 1
+      ? svgEl('polyline', { class: cls, points: points.map((p, i) => `${x(i).toFixed(1)},${y(p[key]).toFixed(1)}`).join(' ') })
+      : svgEl('circle', { class: cls + '-dot', cx: x(0), cy: y(points[0][key]), r: 4 }));
+    const summary = `กราฟเส้นรายรับและรายจ่าย ${points.length} จุด สูงสุด ${baht(max)}`;
+    return svgEl('svg', { class: 'chart', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': summary },
+      svgEl('line', { class: 'axis', x1: pad, y1: H - bottom, x2: W - pad, y2: H - bottom }),
+      svgEl('line', { class: 'axis', x1: pad, y1: top, x2: W - pad, y2: top }),
+      svgEl('text', { x: pad, y: top - 3 }, money(max)),
+      line('income', 'inc'), line('expense', 'exp'),
+      svgEl('text', { x: pad, y: H - 6 }, pointLabel(points[0].label)),
+      points.length > 1 && svgEl('text', { x: W - pad, y: H - 6, 'text-anchor': 'end' }, pointLabel(points[points.length - 1].label)));
+  }
+
+  function chartView() {
+    const pick = h('select', { id: 'chart-range', onchange: load }, RANGES.map(([key, label]) => h('option', { value: key }, label)));
+    pick.value = chartRange;
+    const out = h('div');
+    let latest = 0;
+    async function load() {
+      chartRange = pick.value;
+      const turn = ++latest;
+      out.replaceChildren(skeleton(6));
+      let content;
+      try { content = chartSection(await call('chartData', { range: chartRange })); } catch (err) { content = retryBox(err.message, load); }
+      if (turn === latest) out.replaceChildren(content);
+    }
+    load();
+    return [h('div', { className: 'noprint' }, field('ช่วงเวลา', pick)), out];
+  }
+
+  function chartSection(d) {
+    const kpi = (label, value, cls) => h('div', {}, h('small', {}, label), h('b', { className: cls || '' }, value));
+    const maxCat = Math.max(1, ...d.categories.flatMap((c) => [c.income, c.expense]));
+    const catRow = (c) => {
+      const fill = h('span', { className: c.income ? 'inc-fill' : 'exp-fill' });
+      fill.style.width = Math.max(2, Math.round(((c.income || c.expense) / maxCat) * 100)) + '%'; // ตั้งผ่าน CSSOM เพราะนโยบายความปลอดภัยไม่ให้ใช้ style ในแอตทริบิวต์
+      return h('li', { className: 'cat' }, h('span', { className: 'row' }, h('b', {}, c.label), h('span', {}, c.income ? '+' + money(c.income) : '-' + money(c.expense))),
+        h('span', { className: 'track', 'aria-hidden': 'true' }, fill));
+    };
+    const splitCats = d.categories.flatMap((c) => [c.income !== 0 && { label: c.label, income: c.income, expense: 0 }, c.expense !== 0 && { label: c.label, income: 0, expense: c.expense }]).filter(Boolean);
+    return h('section', {},
+      h('div', { className: 'kpi' }, kpi('รายรับ', baht(d.totals.income), 'good'), kpi('รายจ่าย', baht(d.totals.expense), 'error'),
+        kpi('คงเหลือสุทธิ', baht(d.totals.net)), kpi('อัตรากำไร', d.totals.margin === null ? '-' : d.totals.margin + '%')),
+      h('p', { className: 'hint' }, 'รายรับ = ขายสินค้า (รวมที่โอน) + รายรับอื่น รายจ่าย = รายจ่ายทั้งหมด ไม่นับฝาก ถอน และหุ้น'),
+      d.points.length ? h('div', {}, h('h2', {}, 'แนวโน้มรายรับ-รายจ่าย'),
+        h('p', { className: 'legend' }, h('span', {}, h('i', { className: 'inc-fill' }), 'รายรับ'), h('span', {}, h('i', { className: 'exp-fill' }), 'รายจ่าย')),
+        lineChart(d.points)) : emptyState('ยังไม่มีรายการในช่วงนี้'),
+      splitCats.length > 0 && h('div', {}, h('h2', {}, 'แยกตามหมวด'), h('ul', { className: 'list cats' }, splitCats.map(catRow))),
+      d.recent.length > 0 && h('div', {}, h('h2', {}, 'รายการล่าสุด'),
+        h('ul', { className: 'list' }, d.recent.map((t) => h('li', { className: 'row' }, h('span', {}, h('b', {}, t.label), h('small', {}, `${thaiDate(t.date)} ${t.time}${t.note ? ' · ' + t.note : ''}`)), h('span', {}, money(t.amount)))))));
+  }
+
+  function monthView() {
     const month = h('input', { id: 'report-month', type: 'month', value: state.today.slice(0, 7), max: state.today.slice(0, 7), onchange: loadReport });
     const out = h('div');
     let latest = 0;
@@ -675,7 +764,9 @@
 
   function showAccount() {
     const role = state.user.role === 'admin' ? 'ผู้ดูแลระบบ' : isStaff() ? 'ผู้ใช้งาน' : 'สมาชิก';
-    openDialog(state.user.name, h('p', {}, role),
+    const palette = h('select', { id: 'palette', onchange: () => applyPalette(palette.value) }, PALETTES.map(([key, label]) => h('option', { value: key }, label)));
+    palette.value = readPalette();
+    openDialog(state.user.name, h('p', {}, role), field('สีหน้าจอ', palette),
       can('log.view') && h('button', { onclick: showLog }, 'บันทึกการใช้งาน'),
       state.user.role === 'admin' && on('api') && h('button', { onclick: () => showApiKeys() }, 'กุญแจ API'),
       state.user.role === 'admin' && on('webhooks') && h('button', { onclick: () => showHooks() }, 'เชื่อมต่อแอปอื่น'),
@@ -1019,12 +1110,20 @@
     const modes = [['sell', 'ขาย', can('shop.sell')], ['scan', 'สแกน', can('shop.sell')], ['stock', 'สต็อก', true], ['products', 'สินค้า', true]].filter((m) => m[2]);
     if (!modes.some((m) => m[0] === shopMode)) shopMode = modes[0][0];
     const body = h('div', {}, skeleton(5));
-    const draw = () => body.replaceChildren(...{ sell: sellPanel, scan: scanPanel, stock: stockPanel, products: productsPanel }[shopMode]());
+    const draw = () => body.replaceChildren(...(shop.today && (shopMode === 'sell' || shopMode === 'scan') ? [shiftCard(shop.today)] : []), ...{ sell: sellPanel, scan: scanPanel, stock: stockPanel, products: productsPanel }[shopMode]());
     if (shop) draw();
     else loadShop().then(draw).catch((err) => body.replaceChildren(retryBox(err.message, shopChanged)));
     return [h('div', { className: 'seg', role: 'group', 'aria-label': 'เมนูร้านค้า' }, modes.map(([key, label]) => h('button', {
       type: 'button', 'aria-pressed': String(key === shopMode), onclick: () => { shopMode = key; render(); }
     }, label))), body];
+  }
+
+  // สรุปยอดขายวันนี้ (ปิดกะ): บิล ยอดรวม แยกเงินสดกับโอน เงินในลิ้นชักตามระบบเห็นเฉพาะผู้มีสิทธิ์ดูเงินสด
+  function shiftCard(t) {
+    const cell = (label, value) => h('div', {}, h('small', {}, label), h('b', {}, value));
+    return h('section', { className: 'shift' }, h('h2', {}, 'สรุปยอดขายวันนี้' + (t.closed ? ' (ปิดยอดแล้ว)' : '')),
+      h('div', { className: 'kpi' }, cell('จำนวนบิล', t.bills + ' บิล'), cell('ยอดขายรวม', baht(t.total)), cell('เงินสด', baht(t.cash)), cell('โอน/พร้อมเพย์', baht(t.transfer))),
+      t.drawer !== null && h('p', { className: 'hint' }, `เงินในลิ้นชักตามระบบ (ร้านค้า) ${baht(t.drawer)} รวมเงินตั้งต้นและรายการอื่นของกล่องนี้ ยอดโอนไม่อยู่ในลิ้นชัก`));
   }
 
   // ตะกร้าและปุ่มขาย ใช้ร่วมกันทั้งหน้าแตะเลือกสินค้าและหน้าสแกน redraw คือวิธีวาดตะกร้าใหม่หลังเปลี่ยนจำนวน
@@ -1166,19 +1265,36 @@
   }
 
   function confirmSale(lines, bySku, total) {
+    let pay = 'cash';
+    const received = h('input', { id: 'received', inputMode: 'decimal', autocomplete: 'off', placeholder: '0' });
+    const change = h('p', { className: 'hint', role: 'status' });
+    const cashBox = h('div', {}, field('รับเงินมา (บาท) คิดเงินทอนให้', received), change);
+    const refresh = () => {
+      cashBox.hidden = pay !== 'cash';
+      const v = validAmount(received.value) ? toSatang(received.value) : null;
+      change.textContent = !received.value.trim() ? '' : v === null ? 'ใส่เป็นตัวเลข' : v >= total ? 'เงินทอน ' + baht(v - total) : 'ยังขาด ' + baht(total - v);
+    };
+    received.addEventListener('input', refresh);
+    const choices = [['cash', 'เงินสด'], ['transfer', 'โอน/พร้อมเพย์']].map(([key, label]) => h('button', {
+      type: 'button', 'aria-pressed': String(key === pay), onclick: () => { pay = key; for (const b of choices) b.setAttribute('aria-pressed', String(b === choices[key === 'cash' ? 0 : 1])); refresh(); }
+    }, label));
     openDialogWith({ back: 'กลับไปแก้ไข' }, 'ขายสินค้า', h('p', { className: 'big' }, baht(total)),
+      h('div', { className: 'seg', role: 'group', 'aria-label': 'ช่องทางชำระเงิน' }, choices), cashBox,
       h('ul', { className: 'list' }, lines.map((l) => h('li', { className: 'row' }, h('span', {}, bySku.get(l.sku).name), h('span', {}, `× ${l.qty}`)))),
       cartMember && h('p', {}, state.members.find((m) => m.id === cartMember)?.name),
-      h('p', { className: 'hint' }, 'ราคาคิดจากราคาในระบบ เงินจะเข้ากล่องเงินร้านค้า'),
+      h('p', { className: 'hint' }, 'ราคาคิดจากราคาในระบบ เงินสดเข้ากล่องเงินร้านค้า ส่วนยอดโอนบันทึกเป็นยอดขายแต่ไม่นับเป็นเงินสดในลิ้นชัก'),
       form([], 'บันทึกการขาย', async () => {
         const bought = lines.map((l) => `${bySku.get(l.sku).name} × ${l.qty}`);
         const buyer = (shop.members || []).find((m) => m.id === cartMember);
-        const made = (await call('sellItems', { lines: lines.map((l) => ({ sku: l.sku, qty: l.qty })), memberId: cartMember || undefined })).sales[0];
+        const given = pay === 'cash' && validAmount(received.value) ? toSatang(received.value) : null;
+        if (given !== null && given < total) throw new Error('รับเงินมาไม่พอ ขาดอีก ' + baht(total - given));
+        const made = (await call('sellItems', { lines: lines.map((l) => ({ sku: l.sku, qty: l.qty })), memberId: cartMember || undefined, payment: pay })).sales[0];
+        const how = pay === 'transfer' ? 'ชำระ: โอน/พร้อมเพย์' : given !== null ? `ชำระ: เงินสด รับมา ${baht(given)} ทอน ${baht(given - total)}` : 'ชำระ: เงินสด';
         cart = []; cartMember = ''; shop = null;
-        const receipt = [config.schoolName, `เลขที่ ${made.no}`, ...bought, `รวม ${baht(Math.round(made.amount * 100))}`, buyer && `สมาชิก: ${buyer.name} (${buyer.id})`].filter(Boolean);
+        const receipt = [config.schoolName, `เลขที่ ${made.no}`, ...bought, `รวม ${baht(Math.round(made.amount * 100))}`, how, buyer && `สมาชิก: ${buyer.name} (${buyer.id})`].filter(Boolean);
         openDialog(`ขายแล้ว เลขที่ ${made.no}`, h('p', { className: 'big' }, baht(Math.round(made.amount * 100))),
           h('ul', { className: 'list' }, bought.map((line) => h('li', { className: 'row' }, h('span', {}, line)))),
-          buyer && h('p', {}, `สมาชิก: ${buyer.name}`), h('p', { className: 'hint' }, 'รหัสอ้างอิง: ' + made.uid), copyButton(receipt.join('\n')));
+          h('p', {}, how), buyer && h('p', {}, `สมาชิก: ${buyer.name}`), h('p', { className: 'hint' }, 'รหัสอ้างอิง: ' + made.uid), copyButton(receipt.join('\n')));
         await reload();
       }));
   }
