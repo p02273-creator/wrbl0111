@@ -51,6 +51,7 @@
 | `listFeatures` | permission `users.manage` | - | - | - |
 | `scriptStatus` | permission `users.manage` | - | - | - |
 | `googleConnect` | permission `users.manage` | autoUpdate | - | - |
+| `googleSaveSettings` | permission `users.manage` | - | yes | - |
 | `googleDisconnect` | permission `users.manage` | - | yes | - |
 | `syncScript` | permission `users.manage` | autoUpdate | - | - |
 | `setFeature` | permission `users.manage` | - | yes | refunds |
