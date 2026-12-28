@@ -1,6 +1,7 @@
 // SQLite store ต้องตอบเหมือน Apps Script ตัวจริงทุกคำสั่ง: ส่งลำดับคำสั่งเดียวกันให้ทั้งสองแล้วเทียบคำตอบ
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { fakeGoogle } from './fake-google.js';
 import { SqlStore, nodeSql } from '../worker/sqlite-store.js';
@@ -122,3 +123,27 @@ test('the store survives being reopened and refuses unknown operations like the 
   assert.equal((await again.handle({ op: 'read' })).data.members.length, 2);
   assert.equal((await again.handle({ op: 'info' })).data.version, 1);
 });
+
+test('log entries signed the old way (empty cells kept, signature in the last column of the old layout) still verify, in the script and in SQLite, and new entries continue the chain', async () => {
+  const { both, store, google, secret } = await pair();
+  await both({ op: 'migrate', hash: await schemaHash(7), sheets: schemaFor(7) });
+  const legacy = (prev, cells) => createHmac('sha256', secret).update(prev + '|' + cells.join('|')).digest('base64');
+  // แถวแบบก่อน adapter 6: 11 คอลัมน์ข้อมูล (ช่องสุดท้ายคือรหัสรายการ ว่างเป็นส่วนใหญ่) แล้วตามด้วยลายเซ็น ลายเซ็นคิดจากข้อความที่ไม่ตัดช่องว่างท้ายแถว
+  const make = (i, txnUid) => ['id-' + i, '2026-12-27', '09:0' + i, 'test', 'admin', '1.1.1.1', 'load', 'สำเร็จ', '{}', 'r' + i, txnUid];
+  let prev = 'GENESIS';
+  const old = [make(1, ''), make(2, ''), make(3, 'uuid-3')].map((cells) => { const sig = legacy(prev, cells); prev = sig; return [...cells, sig, '']; });
+  const sheet = google.sheets.get('บันทึกทุกคำขอ');
+  old.forEach((row, i) => { sheet.cells[1 + i] = row; });
+  old.forEach((row, i) => store.sql.run('INSERT INTO rows (sheet, n, cells) VALUES (?, ?, ?)', ['activity', i + 2, JSON.stringify(row)]));
+  assert.deepEqual((await both({ op: 'verifyLog' })).data, { total: 3, ok: true, badRow: 0 });
+  // รายการใหม่ต่อจากลายเซ็นของแถวเดิม ทั้งสองฝั่งได้ผลเดียวกัน และตรวจผ่านทั้งสายเก่าและใหม่
+  const width = schemaFor(7).activity.head.length;
+  const entry = (i) => ['id-new-' + i, '2026-12-28', '10:0' + i, 'ครู', 'admin', '1.1.1.1', 'load', 'สำเร็จ', '{}', 'n' + i, '', '', 'อ่านง่าย'].slice(0, width);
+  await both({ op: 'commit', ops: [{ op: 'append', sheet: 'activity', rows: [entry(1), entry(2)] }] });
+  assert.deepEqual((await both({ op: 'verifyLog' })).data, { total: 5, ok: true, badRow: 0 });
+  // แก้แถวเก่าจริง ๆ ยังตรวจพบที่แถวนั้น
+  sheet.cells[2][7] = 'แก้ไข';
+  store.sql.run("UPDATE rows SET cells = json_set(cells, '$[7]', 'แก้ไข') WHERE sheet = 'activity' AND n = 3");
+  assert.deepEqual((await both({ op: 'verifyLog' })).data, { total: 5, ok: false, badRow: 3 });
+});
+
