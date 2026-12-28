@@ -21,5 +21,6 @@
   "flows/scan-and-sell": "05a15cef31ded8f5",
   "flows/script-auto-update": "0fedb1124175795b",
   "flows/payment-and-shift": "b6bffcf300c69858",
-  "flows/pos-screen": "87280114001f4477"
+  "flows/pos-screen": "87280114001f4477",
+  "flows/requisition-flow": "500c645a57fb298d"
 }

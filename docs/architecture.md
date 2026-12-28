@@ -59,6 +59,7 @@ flowchart TB
 | Payment method of each sale (cash or transfer) | Column `ช่องทางชำระ` of the money tab | Lets transfers count as sales without adding drawer cash |
 | Colour theme | Browser `localStorage` (display only) | A personal screen setting, not data |
 | Products, stock movements | Sheet tabs `สินค้า`, `ความเคลื่อนไหวสต็อก` | Stock is never stored: it is the sum of the movements |
+| Money requisition requests (เบิกเงิน) | Sheet tab `คำขอเบิกเงิน` (events) | Append-only history of ask, approve, reject, cancel; the payout is a normal money entry |
 | Share refund requests | Sheet tab `คำขอคืนหุ้น` (events) | Append-only history of ask, approve, reject, cancel |
 | Outgoing queue | Sheet tab `คิวส่งข้อมูลออก` | Written in the same save as the change it reports |
 | Request log (every call) | Sheet tab `บันทึกทุกคำขอ` | Hash-chained so edits or deleted rows are detected |
