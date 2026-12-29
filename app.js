@@ -585,6 +585,7 @@
     update();
     const name = h('input', { id: 'user-name', autocomplete: 'off', maxLength: 30 });
     const pin = pinInput('user-pin', 'new-password');
+    const roleSel = h('select', { id: 'user-role' }, h('option', { value: 'user' }, 'ผู้ใช้งาน (ทำได้ตามสิทธิ์)'), h('option', { value: 'admin' }, 'ผู้ดูแลระบบ (ทำได้ทุกอย่าง)'));
     const group = h('select', { id: 'user-group' }, h('option', { value: '' }, 'ไม่อยู่ในกลุ่ม'), groups.map((g) => h('option', { value: g.id }, g.name)));
     return [
       h('section', {}, h('h2', {}, `สมาชิก ${active.length} คน`),
@@ -608,8 +609,8 @@
           h('span', { className: 'hint' }, u.name === state.user.name ? 'คุณ' : 'แก้ไข')))))
           : h('p', { className: 'hint' }, 'ยังไม่มี'),
         h('details', {}, h('summary', {}, 'เพิ่มผู้ใช้ใหม่'),
-          form([field('ชื่อผู้ใช้', name), field('PIN ตัวเลข 6 หลักขึ้นไป', pin), field('กลุ่มสิทธิ์', group)], 'เพิ่มผู้ใช้', async () => {
-            await call('saveUser', { name: name.value, pin: pin.value, role: 'user', groupId: group.value });
+          form([field('ชื่อผู้ใช้', name), field('PIN ตัวเลข 6 หลักขึ้นไป', pin), ...(isAdmin() ? [field('บทบาท', roleSel)] : []), field('กลุ่มสิทธิ์ (ใช้กับผู้ใช้งานทั่วไป)', group)], 'เพิ่มผู้ใช้', async () => {
+            await call('saveUser', { name: name.value, pin: pin.value, role: isAdmin() && roleSel.value === 'admin' ? 'admin' : 'user', groupId: group.value });
             toast('เพิ่มผู้ใช้แล้ว');
             accessChanged();
           })))

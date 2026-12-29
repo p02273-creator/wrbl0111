@@ -163,6 +163,9 @@ set(q('#denom-shop-500'), '1'); set(q('#denom-shop-20'), '2'); console.log('coun
 await nav('บันทึก', 100);
 console.log('opening types for admin:', qa('.types button').map((b) => b.textContent).filter((t) => t.includes('ตั้งต้น')).join(' | '));
 await nav('สมาชิก', 400);
+console.log('role choices in add-user form:', [...q('#user-role').options].map((o) => o.textContent).join(' | '));
+set(q('#user-name'), 'สำรอง'); set(q('#user-pin'), '846205'); set(q('#user-role'), 'admin'); submit(q('#user-name').closest('form')); await sleep(400);
+console.log('second admin listed:', qa('main li button.row').map((r) => r.textContent.replace(/\s+/g, ' ')).find((t) => t.includes('สำรอง')));
 qa('main ul.list button.row')[0].click(); await sleep(300);
 await click('ใบสรุปบัญชี', 400);
 console.log('statement:', dlg().textContent.replace(/\s+/g, ' ').slice(0, 220));
