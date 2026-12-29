@@ -3039,3 +3039,18 @@ test('sessions: last login is recorded, an admin can sign everyone or one person
   await ok('setFeature', { key: 'sessions', enabled: false }, admin2);
   assert.equal((await api('signOutEveryone', {}, admin2)).ok, false);
 });
+
+test('an admin can create a second admin, who can do admin things and reset the first admin\'s PIN; a non-admin cannot create one', async () => {
+  const { admin } = await start();
+  const helper = await userWith(admin, 'mgr9', ['users.manage']);
+  assert.equal((await api('saveUser', { name: 'boss9', pin: '918273', role: 'admin' }, helper.token)).ok, false);
+  await ok('saveUser', { name: 'boss9', pin: '918273', role: 'admin' }, admin);
+  const boss = (await ok('login', { name: 'boss9', pin: '918273' })).token;
+  assert.equal((await ok('load', {}, boss)).user.role, 'admin');
+  assert.equal((await ok('listFeatures', {}, boss)).features.length > 10, true);
+  // ผู้ดูแลสำรองตั้ง PIN ใหม่ให้ผู้ดูแลคนแรกได้ (กู้ PIN โดยไม่ต้องใช้รหัสติดตั้ง)
+  await ok('saveUser', { name: 'ครู', pin: '506172' }, boss);
+  assert.equal((await api('login', { name: 'ครู', pin: '482913' })).ok, false);
+  assert.equal((await ok('login', { name: 'ครู', pin: '506172' })).role, 'admin');
+});
+
